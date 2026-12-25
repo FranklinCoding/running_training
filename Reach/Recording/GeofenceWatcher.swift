@@ -30,7 +30,7 @@ final class GeofenceWatcher {
             do {
                 for try await event in await monitor.events {
                     guard event.identifier == Self.anchorID, event.state == .unsatisfied else { continue }
-                    onExit?(event.date)
+                    self.onExit?(event.date)
                 }
             } catch {
                 // The stream only ends if monitoring becomes impossible (e.g. permission
