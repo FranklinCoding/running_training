@@ -59,8 +59,8 @@ GPX files live in `Reach/Simulation` (copies used by the tests are in
 python3 tools/gpx/make_gpx.py
 ```
 
-The Reach scheme plays `WalkBarclaysToGrandArmyPlaza.gpx` by default. To use
-another one, open **Debug › Simulate Location** while the app is running in the simulator.
+To play one, open **Debug › Simulate Location** while the app is running in the
+simulator. Don't do this on a real iPhone: the fake walk would be saved to your map.
 
 The simulator plays back locations only. It has no Core Motion, no geofence
 or visit wakeups, no real GPS dropouts and no battery, so it shows the map and
