@@ -36,7 +36,18 @@ final class PointCodecTests: XCTestCase {
                            horizontalAccuracy: 12, speed: -1, course: -1),
         ]
         let decoded = try PointCodec.decode(PointCodec.encode(samples))
-        XCTAssertEqual(decoded, samples)
+        // The format stores time and position as Float64 and accuracy, speed and
+        // course as Float32, so only the first three survive exactly. 1.4 m/s is
+        // here precisely because it is not representable in Float32.
+        XCTAssertEqual(decoded.count, samples.count)
+        for (got, want) in zip(decoded, samples) {
+            XCTAssertEqual(got.timestamp, want.timestamp)
+            XCTAssertEqual(got.latitude, want.latitude)
+            XCTAssertEqual(got.longitude, want.longitude)
+            XCTAssertEqual(got.horizontalAccuracy, want.horizontalAccuracy, accuracy: 1e-6)
+            XCTAssertEqual(got.speed, want.speed, accuracy: 1e-6)
+            XCTAssertEqual(got.course, want.course, accuracy: 1e-6)
+        }
     }
 
     func testEmptyAndCorrupt() throws {
