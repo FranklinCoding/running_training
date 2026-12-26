@@ -12,6 +12,11 @@ final class AppServices {
     let coverage: CoverageModel
     let permissions: Permissions
     let recorder: LocationRecorder
+    #if DEBUG
+    /// Test mode's own database, created alongside the real one and never
+    /// mixed with it.
+    let testMode: TestModeController
+    #endif
 
     private init() {
         do {
@@ -26,5 +31,8 @@ final class AppServices {
         coverage = CoverageModel(cells: store.allCells())
         permissions = Permissions()
         recorder = LocationRecorder(store: store, coverage: coverage)
+        #if DEBUG
+        testMode = TestModeController()
+        #endif
     }
 }

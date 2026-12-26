@@ -4,9 +4,23 @@ import SwiftUI
 struct ExploredMapScreen: View {
     @Environment(CoverageModel.self) private var coverage
     @Environment(LocationRecorder.self) private var recorder
+    #if DEBUG
+    @Environment(TestModeController.self) private var testMode
+    #endif
+
+    /// What the map draws. Test mode swaps in its own coverage; real recording
+    /// carries on into the real one either way.
+    private var shown: CoverageModel {
+        #if DEBUG
+        return testMode.isOn ? testMode.coverage : coverage
+        #else
+        return coverage
+        #endif
+    }
 
     var body: some View {
-        ExploredMapView(overlay: coverage.overlay, revision: coverage.revision)
+        let coverage = shown
+        return ExploredMapView(overlay: coverage.overlay, revision: coverage.revision)
             .ignoresSafeArea(edges: .top)
             .safeAreaInset(edge: .bottom) {
                 HStack(alignment: .firstTextBaseline) {

@@ -30,10 +30,19 @@ struct ExploredMapView: UIViewRepresentable {
             tracking.topAnchor.constraint(equalTo: map.safeAreaLayoutGuide.topAnchor, constant: 12),
         ])
         context.coordinator.revision = revision
+        context.coordinator.shownOverlay = overlay
         return map
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
+        // Test mode hands over a different overlay object; swap it rather than
+        // redrawing the old one, or the map keeps showing the other database.
+        if context.coordinator.shownOverlay !== overlay {
+            if let previous = context.coordinator.shownOverlay { map.removeOverlay(previous) }
+            context.coordinator.shownOverlay = overlay
+            context.coordinator.renderer = nil
+            map.addOverlay(overlay, level: .aboveRoads)
+        }
         guard context.coordinator.revision != revision else { return }
         context.coordinator.revision = revision
         context.coordinator.renderer?.setNeedsDisplay()
@@ -44,6 +53,8 @@ struct ExploredMapView: UIViewRepresentable {
     final class Coordinator: NSObject, MKMapViewDelegate {
         var revision = 0
         var renderer: HexOverlayRenderer?
+        /// The overlay currently on the map, to notice a swap.
+        var shownOverlay: HexOverlay?
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             guard overlay is HexOverlay else { return MKOverlayRenderer(overlay: overlay) }

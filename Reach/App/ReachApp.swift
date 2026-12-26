@@ -13,6 +13,9 @@ struct ReachApp: App {
                 .environment(services.recorder)
                 .environment(services.coverage)
                 .environment(services.permissions)
+            #if DEBUG
+                .environment(services.testMode)
+            #endif
         }
         .modelContainer(services.container)
         .onChange(of: scenePhase) { _, phase in

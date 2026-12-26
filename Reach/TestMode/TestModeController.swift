@@ -1,0 +1,240 @@
+#if DEBUG
+import Foundation
+import Observation
+import ReachCore
+import SwiftData
+import os
+
+/// Test mode ("god mode"): fake histories to design and test screens against.
+///
+/// Debug builds only. The whole feature, including the way it is unlocked,
+/// is inside `#if DEBUG`, so it does not exist in a Release build. App Review
+/// guideline 2.3.1 forbids hidden features in a shipped app.
+///
+/// Everything it generates goes into its own SwiftData store, in its own file.
+/// Real recording keeps writing to the real store the whole time, so turning
+/// test mode on cannot touch, overwrite or delete a single real fix.
+@Observable
+@MainActor
+final class TestModeController {
+    private static let logger = Logger(subsystem: "Reach", category: "TestMode")
+    private static let unlockedKey = "testModeUnlocked"
+    private static let onKey = "testModeOn"
+    /// The code typed after seven taps on the version number.
+    static let unlockCode = "BODEGA"
+
+    /// Whether the panel is reachable from Settings at all.
+    private(set) var isUnlocked: Bool
+    /// Whether the app is currently showing test data instead of real data.
+    private(set) var isOn: Bool
+    /// Replaced wholesale when test data is cleared, so the map drops the old hexagons.
+    private(set) var coverage: CoverageModel
+    private(set) var activity: Activity?
+
+    struct Activity: Equatable {
+        var label: String
+        var fraction: Double?
+    }
+
+    @ObservationIgnored private let container: ModelContainer
+    @ObservationIgnored private(set) var store: RecordingStore
+    @ObservationIgnored private var job: Task<Void, Never>?
+
+    /// Where the test database lives. A separate file in Application Support,
+    /// deliberately beside the real one rather than inside it.
+    static var storeURL: URL {
+        URL.applicationSupportDirectory.appending(path: "TestMode.store")
+    }
+
+    init() {
+        // A broken or unreadable test store must never stop the app launching,
+        // and must never be papered over by falling back to the real one.
+        // Memory is the safe fallback: test data is disposable by definition.
+        let models: [any PersistentModel.Type] = [PointBatch.self, ExploredCell.self, RecorderLogEntry.self]
+        let schema = Schema(models)
+        if let onDisk = try? ModelContainer(for: schema,
+                                            configurations: ModelConfiguration("TestMode", schema: schema,
+                                                                               url: Self.storeURL)) {
+            container = onDisk
+        } else {
+            Self.logger.error("Test store unavailable; using an in-memory one for this launch")
+            container = try! ModelContainer(for: schema,
+                                            configurations: ModelConfiguration(schema: schema,
+                                                                               isStoredInMemoryOnly: true))
+        }
+        let store = RecordingStore(context: ModelContext(container))
+        self.store = store
+        coverage = CoverageModel(cells: store.allCells())
+        isUnlocked = UserDefaults.standard.bool(forKey: Self.unlockedKey)
+        isOn = UserDefaults.standard.bool(forKey: Self.onKey)
+    }
+
+    var isBusy: Bool { activity != nil }
+
+    /// Rough size of the test history, for the panel.
+    var cellCount: Int { coverage.cellCount }
+
+    // MARK: Unlocking
+
+    @discardableResult
+    func unlock(withCode code: String) -> Bool {
+        let typed = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard typed == Self.unlockCode else { return false }
+        isUnlocked = true
+        UserDefaults.standard.set(true, forKey: Self.unlockedKey)
+        return true
+    }
+
+    func lock() {
+        setOn(false)
+        isUnlocked = false
+        UserDefaults.standard.set(false, forKey: Self.unlockedKey)
+    }
+
+    func setOn(_ on: Bool) {
+        guard isUnlocked || !on else { return }
+        isOn = on
+        UserDefaults.standard.set(on, forKey: Self.onKey)
+    }
+
+    // MARK: Generating
+
+    /// Replaces the test history with a preset. Real data is untouched.
+    func apply(_ preset: TestPreset) {
+        run(label: "Building \(preset.title.lowercased())") { [self] report in
+            clearStoreContents()
+            let outings = preset.outings(endingOn: Date())
+            guard !outings.isEmpty else { return }
+            await ingest(outings, report: report)
+        }
+    }
+
+    /// Plays a drawn path. `speed` is how fast to feed fixes in: the fix
+    /// timestamps always come from `start`, whatever the playback rate.
+    func play(path: [GeoCoordinate], mode: TravelMode, start: Date, speed: PlaybackSpeed) {
+        guard path.count > 1 else { return }
+        run(label: "Walking the path") { [self] report in
+            let samples = SyntheticWalk.samples(along: path, mode: mode, startingAt: start)
+            await ingest(samples, pacing: speed, report: report)
+        }
+    }
+
+    /// Everything in the test store, gone. Real recording is unaffected.
+    func clearTestData() {
+        run(label: "Clearing test data") { [self] _ in
+            clearStoreContents()
+        }
+    }
+
+    func cancel() {
+        job?.cancel()
+    }
+
+    // MARK: Plumbing
+
+    private func run(label: String, _ work: @escaping @MainActor (@MainActor (Double) -> Void) async -> Void) {
+        guard job == nil else { return }
+        activity = Activity(label: label, fraction: 0)
+        job = Task { @MainActor [weak self] in
+            await work { fraction in
+                self?.activity = Activity(label: label, fraction: fraction)
+            }
+            self?.store.flush()
+            self?.activity = nil
+            self?.job = nil
+        }
+    }
+
+    private func ingest(_ outings: [Outing], report: @MainActor (Double) -> Void) async {
+        let total = max(1, outings.count)
+        for (index, outing) in outings.enumerated() {
+            if Task.isCancelled { return }
+            // Each outing is a separate trip: never trace a line from the end
+            // of one to the start of the next.
+            await ingest(outing.samples, pacing: .instant, report: { _ in }, startsNewTrip: true)
+            report(Double(index + 1) / Double(total))
+            await Task.yield()
+        }
+    }
+
+    private func ingest(_ samples: [LocationSample],
+                        pacing: PlaybackSpeed,
+                        report: @MainActor (Double) -> Void,
+                        startsNewTrip: Bool = true) async {
+        guard !samples.isEmpty else { return }
+        if startsNewTrip {
+            tracer.breakTrace()
+            filter.reset()
+        }
+
+        let total = Double(samples.count)
+        var previous: Double?
+        for (index, sample) in samples.enumerated() {
+            if Task.isCancelled { break }
+
+            if let divisor = pacing.divisor, let last = previous {
+                let wait = (sample.timestamp - last) / divisor
+                if wait > 0.001 {
+                    try? await Task.sleep(nanoseconds: UInt64(min(wait, 2) * 1_000_000_000))
+                }
+            }
+            previous = sample.timestamp
+
+            // The real filter, the real tracer, the real store.
+            guard filter.accept(sample) else { continue }
+            store.append(sample)
+            let touches = tracer.add(sample)
+            if !touches.isEmpty {
+                coverage.add(store.record(touches))
+            }
+
+            if index % 500 == 0 {
+                report(Double(index) / total)
+                await Task.yield()
+            }
+        }
+        report(1)
+        store.flush()
+    }
+
+    @ObservationIgnored private var filter = PointFilter()
+    @ObservationIgnored private var tracer = CoverageTracer()
+
+    /// Empties the test store and resets what the map is showing.
+    private func clearStoreContents() {
+        let context = store.context
+        do {
+            try context.delete(model: PointBatch.self)
+            try context.delete(model: ExploredCell.self)
+            try context.delete(model: RecorderLogEntry.self)
+            try context.save()
+        } catch {
+            Self.logger.error("Clearing test data failed: \(error.localizedDescription, privacy: .public)")
+        }
+        // A fresh store and coverage model, so no stale hexagons or cached
+        // cells survive into the next preset.
+        store = RecordingStore(context: ModelContext(container))
+        coverage = CoverageModel(cells: [])
+        filter = PointFilter()
+        tracer = CoverageTracer()
+    }
+}
+
+/// How fast to feed generated fixes in. Only affects what you watch happen;
+/// the timestamps written are the same either way.
+enum PlaybackSpeed: String, CaseIterable, Identifiable {
+    case realTime = "1x"
+    case fast = "20x"
+    case instant = "Instantly"
+
+    var id: String { rawValue }
+
+    var divisor: Double? {
+        switch self {
+        case .realTime: return 1
+        case .fast: return 20
+        case .instant: return nil
+        }
+    }
+}
+#endif

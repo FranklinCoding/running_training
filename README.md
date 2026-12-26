@@ -24,16 +24,36 @@ xcodegen generate
 open Reach.xcodeproj
 ```
 
-Then in Xcode:
+### Signing, and why it survives `xcodegen generate`
 
-1. Select the **Reach** target, open **Signing & Capabilities** and pick your Team.
-   A free Apple ID works for running on your own iPhone (see below).
-2. Change the bundle identifier from `com.example.reach.app` to something of your
-   own (or edit `bundleIdPrefix` / `PRODUCT_BUNDLE_IDENTIFIER` in `project.yml`).
-3. Run on a simulator or your iPhone.
+`Reach.xcodeproj` is generated and git-ignored, so anything set in Xcode's
+Signing & Capabilities tab is thrown away the next time the project is
+regenerated. Signing therefore lives in a git-ignored `Local.xcconfig` instead:
 
-`Reach.xcodeproj` is generated and git-ignored; edit `project.yml` instead and
-re-run `xcodegen generate` after adding or removing files.
+```bash
+cp Local.xcconfig.example Local.xcconfig
+```
+
+Then put your own values in it:
+
+```
+REACH_DEVELOPMENT_TEAM = ABCDE12345
+REACH_BUNDLE_ID = com.yourname.reach
+```
+
+`Config/Reach.xcconfig` is committed, pulls that file in with an optional
+`#include?`, and feeds `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER` to the
+target. Without a `Local.xcconfig` the project still generates and builds for
+the simulator, using `com.example.reach.app` and no team.
+
+A free Apple ID works for running on your own iPhone (see below).
+
+> **Keep `REACH_BUNDLE_ID` the same once the app is on a phone.** iOS keys an
+> app's container to its bundle identifier, so changing it installs a second,
+> empty copy of Reach rather than updating the one you have, and your recorded
+> history stays behind in the old container.
+
+Edit `project.yml` and re-run `xcodegen generate` after adding or removing files.
 
 ## Tests
 
@@ -47,8 +67,45 @@ cd ReachCore && swift test
 Or open `ReachCore/Package.swift` in Xcode and press ⌘U.
 
 Covered so far: H3 cell maths, the fix filter, coverage tracing (including not
-drawing across subway GPS gaps), the packed point format, GPX parsing, and the
-tracking state machine, including a replay of a walk–stop–walk GPX file.
+drawing across subway GPS gaps), the packed point format, GPX parsing, the
+tracking state machine, including a replay of a walk–stop–walk GPX file, and
+test mode's path geometry and preset generation.
+
+## Test mode ("god mode")
+
+Debug builds only. Fake histories to design and test screens against, so later
+work has realistic data to look at.
+
+**To unlock:** Settings > tap the **Version** row seven times > type `BODEGA`.
+
+Once unlocked, Settings gains a **Test mode** row with:
+
+- **Show test data** — swaps what the map draws. A red border and a `TEST` tab
+  stay on screen the whole time it is on.
+- **Draw a path** — drag a route on the map, pick walk/bike/drive, a start date
+  and time, and play it back at 1x, 20x or instantly.
+- **Presets** — new user, one month, one year, one-borough loyalist, off the
+  beaten path, and unlock every title.
+- **Clear test data** — one tap.
+
+Two things to know:
+
+- **Test data lives in its own database** (`TestMode.store`, beside the real
+  `default.store`). Generated walks can never reach your real map, and real
+  background recording carries on writing to the real store while test mode is
+  on. Clearing test data does not touch it.
+- **Generated fixes go through the real code.** `SyntheticWalk` produces
+  timestamped `LocationSample`s which are fed through the same `PointFilter`,
+  `CoverageTracer` and `RecordingStore` as a real walk, so test mode exercises
+  the recording path rather than a copy of it.
+
+Everything above, including the unlock, is inside `#if DEBUG` — in the app and
+in `ReachCore` — because App Review guideline 2.3.1 forbids hidden features.
+There are no test-mode symbols or strings in a Release build.
+
+The preset routes are generated on a rotated street grid around a handful of
+hand-picked NYC landmarks (`TestCity`); they are not a geographic dataset, and
+real borough and neighborhood boundaries arrive in a later stage.
 
 ## Simulating walks
 
@@ -109,8 +166,11 @@ and are traced into H3 resolution-11 hexagons (~43 m across) by
 
 ```
 project.yml              XcodeGen spec for the app
+Config/Reach.xcconfig    build settings; includes git-ignored Local.xcconfig
+Local.xcconfig.example   template for your team ID and bundle ID
 Reach/                   iOS app (SwiftUI, MapKit, Core Location, Core Motion, SwiftData)
-  App/  Recording/  Map/  Onboarding/  Storage/  Resources/  Simulation/
+  App/  Recording/  Map/  Onboarding/  Settings/  Storage/  Resources/
+  Simulation/  TestMode/   (TestMode is #if DEBUG only)
 ReachCore/               Swift package: platform-independent logic + tests
   Sources/CH3/           Uber H3 v4.1.0 C library (Apache-2.0), vendored
 reference/reach.html     the Range web prototype (ported in Phase 4)
