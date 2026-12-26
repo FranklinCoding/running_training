@@ -17,12 +17,23 @@ struct DesignPreviewScreen: View {
     struct Shown: Identifiable {
         let direction: DesignDirection
         let section: PreviewSection
-        let boroughID: String
+        /// Nil opens the chooser: which borough you are in is worked out on
+        /// the phone, and when it cannot be, all five are offered.
+        var boroughID: String?
         /// Opens the map with the last stretch of new ground held back, then
         /// paints it in along the path a second later.
         var replay: Bool = false
-        var id: String { direction.rawValue + section.rawValue + boroughID + (replay ? "+" : "") }
+        var style: MapStyle = .veil
+        var zoom: DesignMapView.Zoom = .neighborhood
+        var oneWalkOnly: Bool = false
+        var id: String {
+            direction.rawValue + section.rawValue + (boroughID ?? "-")
+                + style.rawValue + zoom.rawValue + (replay ? "+" : "")
+        }
     }
+
+    @State private var style: MapStyle = .veil
+    @State private var zoom: DesignMapView.Zoom = .neighborhood
 
     private var selectedBorough: String {
         boroughID ?? data.busiestBorough?.id ?? PreviewGeography.brooklyn.id
@@ -36,7 +47,7 @@ struct DesignPreviewScreen: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("\(Figures.count(data.totalCells)) hexagons · \(Figures.squareKilometres(data.squareKilometres)) km² of generated data.")
+                    Text("\(Figures.count(data.totalCells)) hexagons · \(Figures.area(squareMetres: data.squareMetres).value) \(Figures.area(squareMetres: data.squareMetres).symbol.lowercased()) of generated data.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -50,23 +61,46 @@ struct DesignPreviewScreen: View {
                 Text("Test data")
             }
 
+            Section {
+                Picker("Explored layer", selection: $style) {
+                    ForEach(MapStyle.allCases) { Text($0.name).tag($0) }
+                }
+                Picker("Zoom", selection: $zoom) {
+                    ForEach(DesignMapView.Zoom.allCases) { Text($0.name).tag($0) }
+                }
+            } header: {
+                Text("Map")
+            } footer: {
+                Text("Hexagons still do the counting. These are two ways of showing the ground they stand for.")
+            }
+
             ForEach(DesignDirection.allCases) { direction in
                 Section {
                     Button("Map") {
-                        shown = Shown(direction: direction, section: .map, boroughID: selectedBorough)
+                        shown = Shown(direction: direction, section: .map,
+                                      boroughID: selectedBorough, style: style, zoom: zoom)
                     }
                     .accessibilityIdentifier("\(direction.rawValue)-map")
                     if direction == .enamel {
                         Button("Map, painting the last walk in") {
                             shown = Shown(direction: direction, section: .map,
-                                          boroughID: selectedBorough, replay: true)
+                                          boroughID: selectedBorough, replay: true,
+                                          style: style, zoom: zoom)
                         }
                         .accessibilityIdentifier("\(direction.rawValue)-replay")
                     }
                     Button("Borough page") {
-                        shown = Shown(direction: direction, section: .boroughs, boroughID: selectedBorough)
+                        shown = Shown(direction: direction, section: .boroughs,
+                                      boroughID: selectedBorough, style: style, zoom: zoom)
                     }
                     .accessibilityIdentifier("\(direction.rawValue)-borough")
+                    if direction == .enamel {
+                        Button("Borough page, as it opens on the phone") {
+                            shown = Shown(direction: direction, section: .boroughs,
+                                          boroughID: nil, style: style, zoom: zoom)
+                        }
+                        .accessibilityIdentifier("enamel-borough-located")
+                    }
                 } header: {
                     Text(direction.name)
                 } footer: {
@@ -97,9 +131,25 @@ struct DesignScreenHost: View {
     let close: () -> Void
     /// Holds everything but the last walk, until the last walk is added.
     @State private var replay: CoverageModel?
+    /// The soft layer's own overlay: cells for the veil, lines for the
+    /// ribbon. One object for the life of the screen, swapped only when the
+    /// replay hands over a different set of ground.
+    @State private var soft: SoftOverlay?
+    @State private var located = CurrentBorough()
+    /// Set when the chooser has been used, or the plate tapped to go back.
+    @State private var chosen: String??
+
+    /// Which borough the page is on: the one asked for, the one the phone
+    /// says it is in, or none at all, which opens the chooser.
+    private var boroughID: String? {
+        if let chosen { return chosen }
+        if let asked = shown.boroughID { return asked }
+        if case let .inside(id) = located.place { return id }
+        return nil
+    }
 
     private var progress: PreviewGeography.BoroughProgress? {
-        data.borough(shown.boroughID)
+        boroughID.flatMap { data.borough($0) }
     }
 
     /// What the map draws: the real test coverage, or the replay.
@@ -107,14 +157,25 @@ struct DesignScreenHost: View {
 
     var body: some View {
         content
+            .onAppear { located.resolve() }
             .task(id: shown.id) {
-                guard shown.replay else { return }
                 // The store is read on appear, which can land after this
-                // does; wait for it rather than giving up.
+                // does; wait for it rather than drawing an empty map.
                 var waited = 0
-                while data.replayCells.isEmpty, waited < 60, !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                while !data.isLoaded, waited < 80, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
                     waited += 1
+                }
+                guard shown.replay else {
+                    if shown.oneWalkOnly {
+                        // One walk on its own, so it can be looked for at
+                        // city scale.
+                        soft = SoftOverlay(hexes: HexOverlay.of(data.replayCells),
+                                           lines: data.replayRoutes)
+                    } else {
+                        soft = SoftOverlay(hexes: coverage.overlay, lines: data.routes)
+                    }
+                    return
                 }
                 guard !data.replayCells.isEmpty else { return }
 
@@ -123,9 +184,12 @@ struct DesignScreenHost: View {
                 // map paints new ground in once, as you walk it.
                 while !Task.isCancelled {
                     let held = CoverageModel(cells: data.restCells)
+                    let overlay = SoftOverlay(hexes: held.overlay, lines: data.restRoutes)
                     replay = held
+                    soft = overlay
                     try? await Task.sleep(nanoseconds: 900_000_000)
                     held.add(data.replayCells)
+                    overlay.add(data.replayRoutes, over: 2.6)
                     try? await Task.sleep(nanoseconds: 4_000_000_000)
                 }
             }
@@ -144,7 +208,14 @@ struct DesignScreenHost: View {
     private var content: some View {
         switch (shown.direction, shown.section) {
         case (.enamel, .map):
-            EnamelMapScreen(data: data, coverage: shownCoverage, isRecording: isRecording)
+            // The map waits for its overlay rather than being given an
+            // empty one: MapKit stops asking a renderer that draws nothing.
+            if let soft {
+                EnamelMapScreen(data: data, coverage: shownCoverage, isRecording: isRecording,
+                                style: shown.style, overlay: soft, zoom: shown.zoom)
+            } else {
+                Color(light: 0xF2EFE6, dark: 0x0B100E).ignoresSafeArea()
+            }
         case (.countdown, .map):
             CountdownMapScreen(data: data, coverage: coverage, isRecording: isRecording)
         case (.atlas, .map):
@@ -152,8 +223,19 @@ struct DesignScreenHost: View {
         case (.enamel, _):
             if let progress {
                 EnamelBoroughScreen(progress: progress,
-                                    cells: data.cellsByBorough[progress.id] ?? [])
-            } else { missing }
+                                    cells: data.cellsByBorough[progress.id] ?? [],
+                                    lines: data.routesByBorough[progress.id] ?? [],
+                                    style: shown.style,
+                                    chooseAgain: { chosen = .some(nil) })
+            } else if data.boroughs.isEmpty {
+                missing
+            } else {
+                EnamelBoroughChooser(boroughs: data.boroughs,
+                                     reason: located.place == .elsewhere
+                                        ? .outsideTheCity : .locationUnavailable) { id in
+                    chosen = .some(id)
+                }
+            }
         case (.countdown, _):
             if let progress { CountdownBoroughScreen(progress: progress) } else { missing }
         case (.atlas, _):
@@ -183,20 +265,36 @@ struct DesignScreenHost: View {
 ///
 ///     -designPreview enamel-map
 ///     -designPreview countdown-borough
+///     -designPreview enamel-map-replay -mapStyle ribbon -mapZoom city
+///
+/// `-boroughFrom located` leaves the borough to the phone, which is how it
+/// behaves in the hand.
 ///
 /// Debug builds only, like everything else here.
 struct DesignPreviewRequest {
     let direction: DesignDirection
     let section: PreviewSection
     var replay = false
+    var style: MapStyle = .veil
+    var zoom: DesignMapView.Zoom = .neighborhood
+    var locateBorough = false
+    /// Shows only the most recent stretch of walking, to see whether one
+    /// short walk can be found at city scale.
+    var oneWalkOnly = false
 
     static func fromDefaults() -> DesignPreviewRequest? {
-        guard let raw = UserDefaults.standard.string(forKey: "designPreview") else { return nil }
+        let defaults = UserDefaults.standard
+        guard let raw = defaults.string(forKey: "designPreview") else { return nil }
         let parts = raw.split(separator: "-")
         guard parts.count >= 2, let direction = DesignDirection(rawValue: String(parts[0])) else { return nil }
-        return DesignPreviewRequest(direction: direction,
-                                    section: parts[1] == "map" ? .map : .boroughs,
-                                    replay: parts.count > 2 && parts[2] == "replay")
+        return DesignPreviewRequest(
+            direction: direction,
+            section: parts[1] == "map" ? .map : .boroughs,
+            replay: parts.count > 2 && parts[2] == "replay",
+            style: defaults.string(forKey: "mapStyle").flatMap(MapStyle.init) ?? .veil,
+            zoom: defaults.string(forKey: "mapZoom").flatMap(DesignMapView.Zoom.init) ?? .neighborhood,
+            locateBorough: defaults.string(forKey: "boroughFrom") == "located",
+            oneWalkOnly: defaults.string(forKey: "mapData") == "lastWalk")
     }
 }
 
@@ -209,8 +307,12 @@ struct DesignPreviewStandalone: View {
     var body: some View {
         DesignScreenHost(shown: .init(direction: request.direction,
                                       section: request.section,
-                                      boroughID: data.busiestBorough?.id ?? PreviewGeography.brooklyn.id,
-                                      replay: request.replay),
+                                      boroughID: request.locateBorough
+                                        ? nil : data.busiestBorough?.id,
+                                      replay: request.replay,
+                                      style: request.style,
+                                      zoom: request.zoom,
+                                      oneWalkOnly: request.oneWalkOnly),
                          data: data,
                          coverage: testMode.coverage,
                          isRecording: recorder.isRunning,

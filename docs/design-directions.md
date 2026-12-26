@@ -237,6 +237,113 @@ staggered in the order you walked them, so the paint runs along your path.
 The run is capped at a second and a half however many cells arrive at once,
 and Reduce Motion turns the stagger off entirely.
 
+## The explored layer: A or B
+
+The hexagon mesh is gone from the map. Hexagons are still the counting
+system, unchanged — same resolution, same tracer, same stored cells — they
+are just not what gets drawn any more. Two ways of drawing instead, both
+built, both in the app behind Test mode → Design directions → Explored
+layer.
+
+**A, "Colour comes back".** A pale veil over the whole city, with smooth
+holes cut in it where you have been, so the real map shows through in full
+colour. Plain transparency throughout: the holes are erased inside the
+overlay's own layer, nothing is blended against the map, and the map
+underneath is Apple's full-colour style.
+
+**B, "Painted streets".** A see-through green band along the paths you
+walked, soft-edged, as wide on screen as a street and never wider on the
+ground than one hexagon across.
+
+Both obey the same rules. Soft edges, no honeycomb anywhere. New ground
+flows in along the path as it is walked. Neither joins up a GPS gap: both
+are built from the tracer's own `CoverageTracer.Configuration` — 120 seconds,
+500 metres, 40 metres of accuracy — so the paint covers exactly the legs the
+counter counted along, and nothing claims ground that was not counted.
+
+### What the two look like
+
+| | A, colour comes back | B, painted streets |
+| --- | --- | --- |
+| Street zoom | Holes read clearly; street names crisp | Reads as walked streets, one per line |
+| Neighbourhood | Weak: the hole is hard to find | Clear shape, names still readable |
+| Whole city | The worked area is a faint pale smudge | Two solid dark-green masses |
+| One short walk at city zoom | Essentially invisible | Small but findable |
+| Brand new user | **The whole city is washed out** | New York in full colour |
+| Panning, one year of data | 10 drags in 10.3 s | 10 drags in 9.8 s |
+
+### The recommendation: B, painted streets
+
+Three reasons, in order of weight.
+
+**A has almost nothing to reveal.** "Colour comes back" assumes the map
+underneath is colourful. In the dense parts of Brooklyn and Manhattan — the
+parts anyone will actually have walked — Apple's map is white buildings,
+grey streets and a little yellow. Lift a veil off that and what comes back
+is white. The only place A really sings is the edge of Prospect Park, where
+there is green to restore. The whole idea works where you need it least.
+
+**A makes the city worse before you have done anything.** On a new install,
+A veils the entire city: street names go faint, the map goes flat, and the
+app's first impression is of New York with the lights turned down. That is
+the same complaint that got us here — a busy layer making place names hard
+to read — arriving from the other direction. B's new user sees New York as
+it is, with one line inviting them out of the door.
+
+**B says the true thing.** Reach records streets walked. B draws streets
+walked. You can look at it and recognise the route home. A draws a region,
+which is a claim about area rather than about going somewhere, and a region
+is also the easier thing to confuse with a park.
+
+A is genuinely better at night, and this is worth saying plainly. The dark
+map has real colour and structure of its own, so veiling it and then cutting
+it back open does reveal something. If Reach were a night-time app, A would
+be a closer call. By day it is not close.
+
+A's other advantage is that it never hides the map: it only ever
+removes. B does lay paint over the city, and in the densest block of a year's
+commuting it builds into a mass. That is held in check three ways — the band
+is sized like a street rather than like a hexagon, it is 46% opaque, and it
+sits below Apple's labels, so street names and place names stay crisp on top
+of it at every zoom.
+
+### How it is drawn, and why that shape
+
+Worth writing down, because it was not obvious and it will matter again.
+
+- **MapKit stops asking a renderer that drew nothing the first time.** The
+  map must not be shown until the overlay it needs exists.
+- **MapKit abandons a tile whose draw takes too long, silently.** Asking
+  Core Graphics to stroke a year of walking — fifty thousand points, round
+  joins, wide line — is such a draw. It never finishes and nothing appears.
+- So the ribbon is not a stroke. It is round marks placed every 25 metres
+  along the route, deduplicated on a grid, bucketed by position so a tile
+  pays only for the ground it shows, each mark drawn opaque in batches of
+  256 with the transparency applied to the overlay layer as a whole. Drawn
+  mark by mark at 46% each, every overlap would darken the one beneath it;
+  unioned into one path, Core Graphics would not finish. The busiest tile
+  went from "never" to 134 ms in a Debug build this way.
+- Close in, where the band is thinner than the gap between marks, the real
+  lines are stroked instead: few are in view that far in, so it is cheap.
+- The same fix was needed on the borough page, twice over: its drawing
+  stroked every point too, and its placing function was recomputing the
+  bounds of six thousand coordinates on every call.
+
+### Also in this round
+
+- **Units.** Miles and square miles where the phone's region uses them
+  (`Locale.measurementSystem` is `.us` or `.uk`), kilometres otherwise.
+  Short distances drop to feet or metres. `ReachCore/Format/Units.swift`,
+  six tests.
+- **Borough default.** The page opens on the borough the phone says you are
+  in, worked out on the device. Outside the city, or with no location, it
+  shows all five and lets you choose, and says which of the two it is. It
+  never defaults to Manhattan — with nothing walked and no location, there
+  is no default at all, only the chooser. The containment test is still
+  provisional (within 12 km of a borough centre); Stage 3's real boundaries
+  replace it.
+- The borough page's drawing follows whichever style wins.
+
 ## Not done yet
 
 - The borough numbers are provisional. `PreviewGeography` divides a borough's
@@ -247,7 +354,7 @@ and Reduce Motion turns the stagger off entirely.
   app icon follow once a direction is chosen.
 - Hexagons filling in along the path you walked is built; a borough lifting
   out of the city is not.
-- Countdown and Atlas are still in the tree. They come out once Enamel is
-  signed off.
+- Countdown and Atlas are still in the tree. They come out once the
+  explored layer is picked.
 - VoiceOver labels are written on every element in all three, but have not
   been driven end to end with VoiceOver running.

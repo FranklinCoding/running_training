@@ -292,6 +292,108 @@ final class StyledHexRenderer: MKOverlayRenderer {
     }
 }
 
+/// The map with the soft explored layer: either candidate A, a veil with
+/// holes cut in it, or candidate B, a ribbon along the streets walked.
+///
+/// The city underneath is Apple's full-colour map, not the muted one: for A
+/// the whole point is that colour comes back where you have been, and there
+/// is nothing to come back to if the city has been drained first.
+struct SoftMapView: UIViewRepresentable {
+    let overlay: SoftOverlay
+    let revision: Int
+    let style: MapStyle
+    let paint: SoftPaint
+    var dark: Bool
+    var region: MKCoordinateRegion = DesignMapView.brooklynAndManhattan
+    var bottomInset: CGFloat = 0
+
+    func makeUIView(context: Context) -> MKMapView {
+        let map = MKMapView()
+        map.delegate = context.coordinator
+        let configuration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .default)
+        configuration.pointOfInterestFilter = .excludingAll
+        map.preferredConfiguration = configuration
+        map.showsCompass = false
+        map.showsScale = false
+        map.showsUserLocation = false
+        map.overrideUserInterfaceStyle = dark ? .dark : .light
+        map.setRegion(region, animated: false)
+        // Under the labels, both of them. Street names are the thing that
+        // was hardest to read before, and leaving them on top means neither
+        // the veil nor the ribbon can touch them.
+        map.addOverlay(overlay, level: .aboveRoads)
+        context.coordinator.shown = overlay
+        context.coordinator.revision = revision
+        map.layoutMargins.bottom = bottomInset
+        return map
+    }
+
+    func updateUIView(_ map: MKMapView, context: Context) {
+        map.overrideUserInterfaceStyle = dark ? .dark : .light
+        map.layoutMargins.bottom = bottomInset
+        if context.coordinator.shown !== overlay || context.coordinator.style != style {
+            if let previous = context.coordinator.shown { map.removeOverlay(previous) }
+            context.coordinator.shown = overlay
+            context.coordinator.style = style
+            map.addOverlay(overlay, level: .aboveRoads)
+        }
+        if context.coordinator.revision != revision {
+            context.coordinator.revision = revision
+            context.coordinator.redraw()
+        }
+        if overlay.isAnimating { context.coordinator.keepDrawing(overlay) }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(style: style, paint: paint) }
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        var style: MapStyle
+        let paint: SoftPaint
+        var revision = 0
+        var shown: SoftOverlay?
+        private weak var renderer: MKOverlayRenderer?
+        private weak var drawing: SoftOverlay?
+        private var link: CADisplayLink?
+
+        init(style: MapStyle, paint: SoftPaint) {
+            self.style = style
+            self.paint = paint
+        }
+
+        deinit { link?.invalidate() }
+
+        func redraw() { renderer?.setNeedsDisplay() }
+
+        func keepDrawing(_ overlay: SoftOverlay) {
+            drawing = overlay
+            guard link == nil else { return }
+            let link = CADisplayLink(target: self, selector: #selector(tick))
+            // Rebuilding a blurred mask every frame is wasted work; the
+            // paint flows on smoothly enough at a third of that.
+            link.preferredFramesPerSecond = 20
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+
+        @objc private func tick() {
+            guard let drawing, drawing.isAnimating else {
+                link?.invalidate()
+                link = nil
+                return
+            }
+            renderer?.setNeedsDisplay()
+        }
+
+        func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            guard let soft = overlay as? SoftOverlay else { return MKOverlayRenderer(overlay: overlay) }
+            let made = SoftCoverageRenderer(overlay: soft, style: style, paint: paint)
+            renderer = made
+            if soft.isAnimating { keepDrawing(soft) }
+            return made
+        }
+    }
+}
+
 /// The map, styled. Separate from `ExploredMapView` so the shipping map is
 /// untouched while three directions are on the table.
 struct DesignMapView: UIViewRepresentable {
@@ -308,6 +410,41 @@ struct DesignMapView: UIViewRepresentable {
     static let brooklynAndManhattan = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 40.6830, longitude: -73.9720),
         span: MKCoordinateSpan(latitudeDelta: 0.040, longitudeDelta: 0.040))
+
+    /// The three zooms the explored layer has to work at.
+    enum Zoom: String, CaseIterable, Identifiable {
+        case street
+        case neighborhood
+        case city
+
+        var id: String { rawValue }
+
+        var name: String {
+            switch self {
+            case .street: return "Street"
+            case .neighborhood: return "Neighborhood"
+            case .city: return "Whole city"
+            }
+        }
+
+        var region: MKCoordinateRegion {
+            switch self {
+            case .street:
+                // A few blocks of Park Slope: close enough to see which side
+                // of the street the paint is on.
+                return MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(latitude: 40.6730, longitude: -73.9800),
+                    span: MKCoordinateSpan(latitudeDelta: 0.0045, longitudeDelta: 0.0045))
+            case .neighborhood:
+                return DesignMapView.brooklynAndManhattan
+            case .city:
+                // All five boroughs in one frame.
+                return MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(latitude: 40.7120, longitude: -73.9350),
+                    span: MKCoordinateSpan(latitudeDelta: 0.30, longitudeDelta: 0.30))
+            }
+        }
+    }
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()

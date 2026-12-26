@@ -108,6 +108,26 @@ final class PreviewGeographyTests: XCTestCase {
         XCTAssertEqual(brooklyn.hexagons, 3)
         XCTAssertEqual(brooklyn.hexagonsThisWeek, 2)
     }
+
+    func testBoroughContainingIsNilOutsideTheCity() {
+        // Prospect Heights.
+        XCTAssertEqual(PreviewGeography.borough(
+            containing: GeoCoordinate(latitude: 40.6770, longitude: -73.9680))?.id,
+                       PreviewGeography.brooklyn.id)
+        // Philadelphia.
+        XCTAssertNil(PreviewGeography.borough(
+            containing: GeoCoordinate(latitude: 39.9526, longitude: -75.1652)))
+        // Yonkers, just north of the city.
+        XCTAssertNil(PreviewGeography.borough(
+            containing: GeoCoordinate(latitude: 40.9800, longitude: -73.8600)))
+    }
+
+    func testEveryBoroughCentreIsInsideItself() {
+        for borough in PreviewGeography.boroughs {
+            XCTAssertEqual(PreviewGeography.borough(containing: borough.centre)?.id, borough.id,
+                           "\(borough.name) did not contain its own centre")
+        }
+    }
 }
 #endif
 

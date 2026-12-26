@@ -157,6 +157,18 @@ public enum PreviewGeography {
     /// Which borough a coordinate belongs to. Inside a neighborhood circle the
     /// answer is that neighborhood's borough; outside, the nearest borough
     /// centre, which is crude near the water and good enough for test data.
+    /// The borough you are standing in, or nil if you are not in the city.
+    ///
+    /// Provisional, like everything else here: a point counts as inside when
+    /// it is within 12 km of a borough's centre, which covers all five and
+    /// keeps out New Jersey, Westchester and anyone on holiday. Stage 3
+    /// replaces it with the real boundaries.
+    public static func borough(containing coordinate: GeoCoordinate) -> Borough? {
+        let nearest = boroughs.min { Geo.distance(coordinate, $0.centre) < Geo.distance(coordinate, $1.centre) }
+        guard let nearest, Geo.distance(coordinate, nearest.centre) <= 12_000 else { return nil }
+        return nearest
+    }
+
     public static func borough(at coordinate: GeoCoordinate) -> Borough {
         if let area = neighborhood(at: coordinate), let found = borough(area.boroughID) {
             return found

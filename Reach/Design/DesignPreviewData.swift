@@ -1,6 +1,7 @@
 #if DEBUG
 import Foundation
 import Observation
+import MapKit
 import ReachCore
 import SwiftData
 
@@ -21,6 +22,9 @@ final class DesignPreviewData {
         var hexagons: Int
     }
 
+    /// True once the store has been read, so views that have to wait for
+    /// the data know when to stop waiting.
+    private(set) var isLoaded = false
     private(set) var boroughs: [PreviewGeography.BoroughProgress] = []
     private(set) var totalCells = 0
     private(set) var latest: Discovery?
@@ -36,9 +40,16 @@ final class DesignPreviewData {
     private(set) var replayCells: [H3Cell] = []
     /// Everything else, which is already on the map when it opens.
     private(set) var restCells: [H3Cell] = []
+    /// The walked route, broken wherever the recording has a hole in it.
+    private(set) var routes: [RouteLine] = []
+    /// The route of the most recent stretch, held back for the replay.
+    private(set) var replayRoutes: [RouteLine] = []
+    private(set) var restRoutes: [RouteLine] = []
+    /// Per borough, for the drawing on the borough page.
+    private(set) var routesByBorough: [String: [RouteLine]] = [:]
 
-    var squareKilometres: Double {
-        Double(totalCells) * H3.averageArea() / 1_000_000
+    var squareMetres: Double {
+        Double(totalCells) * H3.averageArea()
     }
 
     /// The whole city, for the map screen.
@@ -53,9 +64,11 @@ final class DesignPreviewData {
     }
 
     /// The borough with the most explored cells, so the preview opens on one
-    /// that has something in it.
+    /// that has something in it. Nothing walked anywhere means no answer,
+    /// not the first name on the list: the page then opens the chooser
+    /// rather than putting someone in Manhattan who has never been.
     var busiestBorough: PreviewGeography.BoroughProgress? {
-        boroughs.max { $0.hexagons < $1.hexagons }
+        boroughs.filter { $0.hexagons > 0 }.max { $0.hexagons < $1.hexagons }
     }
 
     func reload(from context: ModelContext, now: Date = Date()) {
@@ -89,6 +102,9 @@ final class DesignPreviewData {
         replayCells = recent.map(\.cell)
         restCells = ordered.filter { !recentIDs.contains($0.cellID) }.map(\.cell)
 
+        loadRoutes(from: context, replayFrom: recent.map(\.firstVisited).min())
+        isLoaded = true
+
         guard let newest = rows.max(by: { $0.firstVisited < $1.firstVisited }) else {
             latest = nil
             return
@@ -104,6 +120,38 @@ final class DesignPreviewData {
                            boroughName: borough?.name ?? "",
                            date: newest.firstVisited,
                            hexagons: sameDay)
+    }
+
+    /// Reads the raw fixes back out of the store and turns them into
+    /// drawable lines. The fixes are the record of where you actually were;
+    /// the hexagons are only how they are counted.
+    private func loadRoutes(from context: ModelContext, replayFrom: Date?) {
+        let batches = (try? context.fetch(
+            FetchDescriptor<PointBatch>(sortBy: [SortDescriptor(\.start)]))) ?? []
+        var all: [RouteLine] = []
+        var held: [RouteLine] = []
+        var rest: [RouteLine] = []
+        var byBorough: [String: [RouteLine]] = [:]
+        for batch in batches {
+            let lines = RouteBuilder.lines(from: batch.samples())
+            all.append(contentsOf: lines)
+            if let replayFrom, batch.end >= replayFrom {
+                held.append(contentsOf: lines)
+            } else {
+                rest.append(contentsOf: lines)
+            }
+            for line in lines {
+                guard let first = line.points.first else { continue }
+                let centre = first.coordinate
+                let id = PreviewGeography.borough(at: GeoCoordinate(latitude: centre.latitude,
+                                                                    longitude: centre.longitude)).id
+                byBorough[id, default: []].append(line)
+            }
+        }
+        routes = all
+        replayRoutes = held
+        restRoutes = rest
+        routesByBorough = byBorough
     }
 }
 

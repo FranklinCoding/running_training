@@ -153,7 +153,7 @@ struct CountdownMapScreen: View {
             .padding(.vertical, 18)
         } else {
             HStack(alignment: .lastTextBaseline, spacing: 10) {
-                Text(Figures.squareKilometres(data.squareKilometres))
+                Text(Figures.area(squareMetres: data.squareMetres).value)
                     .font(ReachFont.display(direction, size: 58))
                     .foregroundStyle(palette.signature)
                     .lineLimit(1)
@@ -183,7 +183,7 @@ struct CountdownMapScreen: View {
             .padding(.top, 14)
             .padding(.bottom, 12)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(Figures.squareKilometres(data.squareKilometres)) square kilometres explored, \(Figures.count(data.totalCells)) hexagons")
+            .accessibilityLabel("\(Figures.area(squareMetres: data.squareMetres).value) square kilometres explored, \(Figures.count(data.totalCells)) hexagons")
         }
     }
 
@@ -284,7 +284,7 @@ struct CountdownBoroughScreen: View {
             }
             if typeSize.isAccessibilitySize { thisWeek?.padding(.top, 4) }
 
-            Text("\(Figures.count(progress.hexagons)) OF \(Figures.count(progress.borough.hexagonTotal)) HEXAGONS · \(Figures.squareKilometres(progress.squareKilometres)) KM²")
+            Text("\(Figures.count(progress.hexagons)) OF \(Figures.count(progress.borough.hexagonTotal)) HEXAGONS · \(Figures.area(squareMetres: progress.squareKilometres * 1_000_000).value) \(Figures.area(squareMetres: progress.squareKilometres * 1_000_000).symbol)")
                 .font(ReachFont.label(direction, size: 11))
                 .tracking(1.1)
                 .foregroundStyle(palette.inkOnSurfaceDim)

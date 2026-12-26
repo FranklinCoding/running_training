@@ -104,6 +104,13 @@ struct EnamelMapScreen: View {
     let data: DesignPreviewData
     let coverage: CoverageModel
     let isRecording: Bool
+    /// Which explored layer is on trial. Hexagons still do the counting.
+    var style: MapStyle = .veil
+    /// Built once by the host. Rebuilding it per update would take the
+    /// layer off the map and put it back on between every pair of frames,
+    /// and each freshly drawn tile would be thrown away with it.
+    let overlay: SoftOverlay
+    var zoom: DesignMapView.Zoom = .neighborhood
     @State private var section = PreviewSection.map
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .caption) private var railWidth: CGFloat = 52
@@ -111,12 +118,15 @@ struct EnamelMapScreen: View {
     @State private var barHeight: CGFloat = 0
 
     var body: some View {
-        DesignMapView(overlay: coverage.overlay,
-                      revision: coverage.revision,
-                      treatment: .enamel(dark: scheme == .dark),
-                      // Pushes Apple's logo and Legal link up above the
-                      // readout instead of letting the sign cover them.
-                      bottomInset: barHeight)
+        SoftMapView(overlay: overlay,
+                    revision: coverage.revision,
+                    style: style,
+                    paint: scheme == .dark ? .night : .day,
+                    dark: scheme == .dark,
+                    region: zoom.region,
+                    // Pushes Apple's logo and Legal link up above the
+                    // readout instead of letting the sign cover them.
+                    bottomInset: barHeight)
             .ignoresSafeArea()
             .overlay(alignment: .topLeading) { lamp.padding(.horizontal, 16).padding(.top, 8) }
             .overlay(alignment: .bottom) {
@@ -205,13 +215,13 @@ struct EnamelMapScreen: View {
                             .tracking(1.8)
                             .foregroundStyle(palette.inkOnSurfaceDim)
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(Figures.squareKilometres(data.squareKilometres))
+                            Text(Figures.area(squareMetres: data.squareMetres).value)
                                 .font(ReachFont.display(direction, size: 62))
                                 .foregroundStyle(palette.inkOnSurface)
                                 .lineLimit(1)
                                 .fixedSize()
                                 .heroNumeral()
-                            Text("KM²")
+                            Text(Figures.area(squareMetres: data.squareMetres).symbol)
                                 .font(ReachFont.display(direction, size: 22, relativeTo: .title2))
                                 .foregroundStyle(palette.inkOnSurface.opacity(0.85))
                                 .lineLimit(1)
@@ -234,7 +244,7 @@ struct EnamelMapScreen: View {
                 }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(Figures.squareKilometres(data.squareKilometres)) square kilometres explored, \(Figures.count(data.totalCells)) hexagons")
+            .accessibilityLabel("\(Figures.area(squareMetres: data.squareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres") explored, \(Figures.count(data.totalCells)) hexagons")
         }
     }
 
@@ -293,6 +303,11 @@ struct EnamelMapScreen: View {
 /// shape of the borough; until it arrives the tiles are fitted on their own.
 struct ExploredShape: View {
     let cells: [H3Cell]
+    /// The walked route, for the ribbon style.
+    var lines: [RouteLine] = []
+    /// Drawn the same way as the map, so the page and the map agree about
+    /// what explored ground looks like.
+    var style: MapStyle = .veil
     var outline: [GeoCoordinate]? = nil
     /// Sign green on the page. Night needs a brighter mix: the deep green
     /// of a real sign disappears into a dark background.
@@ -302,16 +317,33 @@ struct ExploredShape: View {
     var body: some View {
         Canvas(rendersAsynchronously: false) { context, size in
             let shape = outline ?? []
-            let all = shape + cells.compactMap { H3.center(of: $0) }
+            // Every eighth fix is plenty to find the edges of the walking,
+            // and fifty thousand conversions is not.
+            let routePoints = lines.flatMap { line in
+                stride(from: 0, to: line.points.count, by: 8).map { index -> GeoCoordinate in
+                    let coordinate = line.points[index].coordinate
+                    return GeoCoordinate(latitude: coordinate.latitude,
+                                         longitude: coordinate.longitude)
+                }
+            }
+            let all = shape + (style == .ribbon && !routePoints.isEmpty
+                               ? routePoints
+                               : cells.compactMap { H3.center(of: $0) })
             guard all.count > 1 else { return }
 
             let latitudes = all.map(\.latitude)
             let longitudes = all.map(\.longitude)
-            let midLatitude = (latitudes.min()! + latitudes.max()!) / 2
+            // Worked out once. Asking for the smallest of six thousand
+            // numbers inside the placing function, which runs tens of
+            // thousands of times, is enough on its own to stop the page
+            // ever appearing.
+            let westEdge = longitudes.min()!, eastEdge = longitudes.max()!
+            let southEdge = latitudes.min()!, northEdge = latitudes.max()!
+            let midLatitude = (southEdge + northEdge) / 2
             let perDegreeLatitude = 111_320.0
             let perDegreeLongitude = perDegreeLatitude * cos(midLatitude * .pi / 180)
-            let widthMetres = max(1, (longitudes.max()! - longitudes.min()!) * perDegreeLongitude)
-            let heightMetres = max(1, (latitudes.max()! - latitudes.min()!) * perDegreeLatitude)
+            let widthMetres = max(1, (eastEdge - westEdge) * perDegreeLongitude)
+            let heightMetres = max(1, (northEdge - southEdge) * perDegreeLatitude)
             let inset: CGFloat = 14
             let scale = min((size.width - inset * 2) / widthMetres,
                             (size.height - inset * 2) / heightMetres)
@@ -319,8 +351,8 @@ struct ExploredShape: View {
             let originY = (size.height - heightMetres * scale) / 2
 
             func place(_ point: GeoCoordinate) -> CGPoint {
-                CGPoint(x: originX + (point.longitude - longitudes.min()!) * perDegreeLongitude * scale,
-                        y: originY + (latitudes.max()! - point.latitude) * perDegreeLatitude * scale)
+                CGPoint(x: originX + (point.longitude - westEdge) * perDegreeLongitude * scale,
+                        y: originY + (northEdge - point.latitude) * perDegreeLatitude * scale)
             }
 
             if !shape.isEmpty {
@@ -330,22 +362,70 @@ struct ExploredShape: View {
                 context.fill(border, with: .color(ghost.opacity(0.5)))
             }
 
-            // Real hexagon boundaries, shrunk towards their centres so the
-            // grout shows, exactly as the map paints them.
-            var tiles = Path()
-            for cell in cells {
-                let corners = H3.boundary(of: cell).map(place)
-                guard corners.count >= 3 else { continue }
-                let centre = CGPoint(x: corners.map(\.x).reduce(0, +) / CGFloat(corners.count),
-                                     y: corners.map(\.y).reduce(0, +) / CGFloat(corners.count))
-                let shrink: CGFloat = 0.84
-                tiles.addLines(corners.map {
-                    CGPoint(x: centre.x + ($0.x - centre.x) * shrink,
-                            y: centre.y + ($0.y - centre.y) * shrink)
-                })
-                tiles.closeSubpath()
+            // The same shape the map draws, by the same rule: a soft blob
+            // for the veil, a ribbon for the streets. No honeycomb.
+            switch style {
+            case .veil:
+                // A little past the cell's outer radius, so neighbours
+                // overlap instead of leaving diamonds of gap between them.
+                // Never below a point, or a short walk would vanish here.
+                let radius = max(1.1, 31 * scale)
+                var blob = Path()
+                for cell in cells {
+                    guard let centre = H3.center(of: cell) else { continue }
+                    let point = place(centre)
+                    blob.addEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
+                                               width: radius * 2, height: radius * 2))
+                }
+                context.fill(blob, with: .color(tile))
+            case .ribbon:
+                // Round marks along the route, one per point of the page,
+                // filled a few hundred at a time. Stroking the whole
+                // year's walking as one path is work Core Graphics will
+                // not finish, and the page would never appear.
+                let radius = max(0.9, 12 * scale)
+                let spacing = max(0.8, radius)
+                var placed = Set<Int32>()
+                var batch = Path()
+                var inBatch = 0
+                func mark(_ point: CGPoint) {
+                    let key = Int32(point.x / spacing) &* 7919 &+ Int32(point.y / spacing)
+                    guard placed.insert(key).inserted else { return }
+                    batch.addEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
+                                                width: radius * 2, height: radius * 2))
+                    inBatch += 1
+                    if inBatch >= 256 {
+                        context.fill(batch, with: .color(tile))
+                        batch = Path()
+                        inBatch = 0
+                    }
+                }
+                let metresPerPoint = 1 / max(scale, .leastNonzeroMagnitude)
+                for line in lines {
+                    var previous: CGPoint?
+                    for point in line.points {
+                        let coordinate = point.coordinate
+                        let here = place(GeoCoordinate(latitude: coordinate.latitude,
+                                                       longitude: coordinate.longitude))
+                        defer { previous = here }
+                        guard let last = previous else {
+                            mark(here)
+                            continue
+                        }
+                        // Along the leg too: fixes can be fifty metres
+                        // apart, and the band must not come out dotted.
+                        let dx = here.x - last.x, dy = here.y - last.y
+                        let length = (dx * dx + dy * dy).squareRoot()
+                        guard length * metresPerPoint < 500 else { continue }
+                        let steps = min(40, max(1, Int((length / spacing).rounded(.up))))
+                        for step in 1...steps {
+                            let t = CGFloat(step) / CGFloat(steps)
+                            mark(CGPoint(x: last.x + dx * t, y: last.y + dy * t))
+                        }
+                    }
+                }
+                if inBatch > 0 { context.fill(batch, with: .color(tile)) }
             }
-            context.fill(tiles, with: .color(tile))
         }
         .accessibilityHidden(true)
     }
@@ -354,6 +434,10 @@ struct ExploredShape: View {
 struct EnamelBoroughScreen: View {
     let progress: PreviewGeography.BoroughProgress
     let cells: [H3Cell]
+    var lines: [RouteLine] = []
+    var style: MapStyle = .veil
+    /// Tapping the borough plate goes back to the five.
+    var chooseAgain: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .body) private var hexColumn: CGFloat = 64
     @ScaledMetric(relativeTo: .body) private var percentColumn: CGFloat = 62
@@ -378,7 +462,7 @@ struct EnamelBoroughScreen: View {
     private var figure: some View {
         ZStack(alignment: .bottomLeading) {
             if hasWalked {
-                ExploredShape(cells: cells)
+                ExploredShape(cells: cells, lines: lines, style: style)
                     .frame(height: 250)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 6)
@@ -399,7 +483,25 @@ struct EnamelBoroughScreen: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // The one plate on the page, posted on the picture.
+            // The one plate on the page, posted on the picture. It is also
+            // the way back to the other four.
+            boroughPlate
+        }
+    }
+
+    @ViewBuilder
+    private var boroughPlate: some View {
+        if let chooseAgain {
+            Button(action: chooseAgain) { plateFace }
+                .buttonStyle(SignPress())
+                .accessibilityLabel("\(progress.name). Change borough")
+        } else {
+            plateFace.accessibilityLabel(progress.name)
+        }
+    }
+
+    private var plateFace: some View {
+        Group {
             EnamelPlate(corner: 8) {
                 HStack(spacing: 10) {
                     Text(progress.name.uppercased())
@@ -421,9 +523,8 @@ struct EnamelBoroughScreen: View {
             .fixedSize()
             .padding(.leading, 16)
             .padding(.bottom, -14)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(progress.name)
         }
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: The number
@@ -591,13 +692,82 @@ struct EnamelBoroughScreen: View {
     }
 }
 
-/// "1.9 KM NORTH-WEST", shared by all three directions.
+
+/// All five, when the phone cannot say which one you are in. No default,
+/// and never Manhattan just because it comes first.
+struct EnamelBoroughChooser: View {
+    let boroughs: [PreviewGeography.BoroughProgress]
+    let reason: Reason
+    let choose: (String) -> Void
+
+    enum Reason {
+        case outsideTheCity
+        case locationUnavailable
+
+        var line: String {
+            switch self {
+            case .outsideTheCity: return "You're not in New York right now."
+            case .locationUnavailable: return "Reach can't tell where you are."
+            }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(reason.line)
+                        .font(ReachFont.display(direction, size: 26, relativeTo: .title2))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Pick a borough.")
+                        .font(ReachFont.body(15))
+                        .foregroundStyle(palette.inkDim)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 70)
+                .padding(.bottom, 26)
+
+                ForEach(boroughs) { borough in
+                    Button { choose(borough.id) } label: {
+                        EnamelPlate(corner: 8) {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(borough.name.uppercased())
+                                    .font(ReachFont.display(direction, size: 22, relativeTo: .title3))
+                                    .foregroundStyle(palette.inkOnSurface)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.6)
+                                Spacer(minLength: 8)
+                                Text(borough.hexagons > 0 ? "\(Figures.percent(borough.fraction))%" : "—")
+                                    .font(ReachFont.display(direction, size: 18, relativeTo: .body))
+                                    .foregroundStyle(palette.inkOnSurfaceDim)
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 15)
+                        }
+                        .modifier(SinkOnPress())
+                    }
+                    .buttonStyle(SignPress())
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .accessibilityLabel(borough.hexagons > 0
+                                        ? "\(borough.name), \(Figures.percent(borough.fraction)) percent walked"
+                                        : "\(borough.name), not walked yet")
+                }
+            }
+            .padding(.bottom, 24)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.canvas)
+    }
+}
+
+/// "1.9 MI NORTH-WEST", in the region's own units.
 func distanceLine(_ progress: PreviewGeography.BoroughProgress, uppercased: Bool = true) -> String {
     guard let metres = progress.nearestUnvisitedDistance,
           let bearing = progress.nearestUnvisitedBearing else { return "" }
-    let km = String(format: metres < 10_000 ? "%.1f" : "%.0f", metres / 1_000)
-    let line = "\(km) km \(PreviewGeography.compassPoint(bearing))"
-    return uppercased ? line.uppercased() : line
+    let line = "\(Figures.distance(metres: metres)) \(PreviewGeography.compassPoint(bearing))"
+    return uppercased ? line.uppercased() : line.lowercased()
 }
 
 /// The three places a direction has to get you to. Stage 3 and 4 fill the

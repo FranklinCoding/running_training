@@ -5,6 +5,7 @@
 // on your phone. When a direction is picked, the other two files go and this
 // one loses the `#if DEBUG`.
 #if DEBUG
+import ReachCore
 import SwiftUI
 import UIKit
 
@@ -306,8 +307,21 @@ enum Figures {
         value.formatted(.number.grouping(.automatic))
     }
 
-    static func squareKilometres(_ value: Double) -> String {
-        String(format: "%.2f", value)
+    /// An explored area in whatever the phone's region uses, as the number
+    /// and its symbol. Square miles in the US and the UK, square kilometres
+    /// elsewhere; the store is metres either way.
+    static func area(squareMetres: Double) -> (value: String, symbol: String) {
+        let (value, symbol) = Units.area(squareMetres: squareMetres)
+        return (String(format: value < 100 ? "%.2f" : "%.1f", value), symbol)
+    }
+
+    /// "1.9 MI NORTH-WEST".
+    static func distance(metres: Double) -> String {
+        let (value, symbol) = Units.distance(metres: metres)
+        let number = Units.isWholeNumber(symbol: symbol)
+            ? String(format: "%.0f", value)
+            : String(format: value < 10 ? "%.1f" : "%.0f", value)
+        return "\(number) \(symbol)"
     }
 }
 #endif

@@ -191,7 +191,7 @@ struct AtlasMapScreen: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(Figures.squareKilometres(data.squareKilometres))
+                        Text(Figures.area(squareMetres: data.squareMetres).value)
                             .font(ReachFont.display(direction, size: 46))
                             .foregroundStyle(palette.ink)
                             .lineLimit(1)
@@ -223,7 +223,7 @@ struct AtlasMapScreen: View {
         }
         .fixedSize()
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(Figures.squareKilometres(data.squareKilometres)) square kilometres explored, \(Figures.count(data.totalCells)) hexagons")
+        .accessibilityLabel("\(Figures.area(squareMetres: data.squareMetres).value) square kilometres explored, \(Figures.count(data.totalCells)) hexagons")
     }
 
     private var hatchSwatch: some View {

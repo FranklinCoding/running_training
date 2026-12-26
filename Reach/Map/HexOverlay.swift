@@ -33,6 +33,13 @@ final class HexOverlay: NSObject, MKOverlay, @unchecked Sendable {
     private var known: Set<H3Cell> = []
     private var paintingUntil: CFTimeInterval?
 
+    /// An overlay holding just these cells.
+    static func of(_ cells: [H3Cell]) -> HexOverlay {
+        let overlay = HexOverlay()
+        overlay.add(cells)
+        return overlay
+    }
+
     /// How long one cell takes to go from first fleck of paint to settled.
     static let paintDuration: CFTimeInterval = 1.2
 
