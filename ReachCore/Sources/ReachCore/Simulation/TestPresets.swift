@@ -39,6 +39,7 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
     case boroughLoyalist
     case explorer
     case everyTitle
+    case realStreets
 
     public var id: String { rawValue }
 
@@ -53,6 +54,7 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
         case .boroughLoyalist: return "One-borough loyalist"
         case .explorer: return "Off the beaten path"
         case .everyTitle: return "Unlock every title"
+        case .realStreets: return "Real streets"
         }
     }
 
@@ -64,6 +66,8 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
         case .boroughLoyalist: return "Almost everything in Brooklyn, barely anywhere else."
         case .explorer: return "Thin coverage spread over all five boroughs."
         case .everyTitle: return "Engineered to satisfy as many Street Names rules as the data layer can express yet."
+        case .realStreets:
+            return "A fortnight of walks that follow real Brooklyn streets, for judging how the map looks."
         }
     }
 
@@ -99,6 +103,8 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
             return Self.explorer(endingOn: end, seed: seed &+ 3)
         case .everyTitle:
             return Self.everyTitle(endingOn: end, seed: seed &+ 4)
+        case .realStreets:
+            return Self.realStreets(endingOn: end, seed: seed &+ 5)
         }
     }
 }
@@ -109,14 +115,31 @@ extension TestPreset {
     private static let home = TestCity.brooklyn
     private static let work = TestCity.manhattan
 
+    /// A generator for one calendar day, so that day's walks are the same
+    /// whenever the preset is built.
+    ///
+    /// One stream shared by every day looked fine until a preset was
+    /// rebuilt a week later: the generators branch on whether a day is a
+    /// weekend, so a different end date takes a different branch on day
+    /// one, the stream diverges, and every route after it is re-rolled.
+    /// A year's totals moved by a third between two builds of the same
+    /// preset. Keyed by the date itself, a day is stable and only the ends
+    /// of the window move.
+    private static func generator(for day: Date, seed: UInt64, calendar: Calendar) -> SplitMix64 {
+        let parts = calendar.dateComponents([.year, .month, .day], from: day)
+        let key = UInt64((parts.year ?? 0) * 10_000 + (parts.month ?? 0) * 100 + (parts.day ?? 0))
+        return SplitMix64(seed: seed &+ key &* 2_654_435_761)
+    }
+
+
     /// Commute-and-errands daily rhythm, the shape most real histories take.
     private static func history(days: Int, endingOn end: Date, seed: UInt64) -> [Outing] {
         let calendar = calendar
-        var rng = SplitMix64(seed: seed)
         var outings: [Outing] = []
 
         for dayOffset in stride(from: days - 1, through: 0, by: -1) {
             guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: end) else { continue }
+            var rng = generator(for: day, seed: seed, calendar: calendar)
             let weekday = calendar.component(.weekday, from: day)
             let isWeekend = weekday == 1 || weekday == 7
 
@@ -149,15 +172,51 @@ extension TestPreset {
         return outings
     }
 
+
+    /// A fortnight of walks along streets that exist, for judging how an
+    /// explored layer reads. The generated grids are fine for volume but
+    /// they cut across blocks, so a ribbon drawn on them can only ever look
+    /// like a stain. These go where a person could walk.
+    private static func realStreets(endingOn end: Date, seed: UInt64) -> [Outing] {
+        let calendar = calendar
+        var outings: [Outing] = []
+        let walks = BrooklynStreets.all
+
+        for dayOffset in stride(from: 13, through: 0, by: -1) {
+            guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: end) else { continue }
+            var rng = generator(for: day, seed: seed, calendar: calendar)
+            // One walk most days, two now and then, so some streets are
+            // walked several times and others once: the repeats are what
+            // make a layer look heavy or stay readable.
+            let times = rng.nextInt(in: 0...4) == 0 ? 2 : 1
+            for turn in 0..<times {
+                let walk = walks[rng.nextInt(in: 0...(walks.count - 1))]
+                guard let start = at(hour: turn == 0 ? rng.nextInt(in: 8...10) : rng.nextInt(in: 17...19),
+                                     minute: rng.nextInt(in: 0...55), on: day, calendar: calendar)
+                else { continue }
+                outings.append(Outing(start: start, mode: .walk, path: walk.path,
+                                      samplingMetres: 10))
+            }
+        }
+        // The last outing is a single plain mile, so "one walk" always has
+        // something ordinary to show.
+        if let day = calendar.date(byAdding: .day, value: 0, to: end),
+           let start = at(hour: 19, minute: 20, on: day, calendar: calendar), start <= end {
+            outings.append(Outing(start: start, mode: .walk,
+                                  path: BrooklynStreets.eveningMile.path, samplingMetres: 10))
+        }
+        return outings
+    }
+
     /// Brooklyn almost exclusively: over 60% of everything, which is what the
     /// loyalty rules look for.
     private static func loyalist(endingOn end: Date, seed: UInt64) -> [Outing] {
         let calendar = calendar
-        var rng = SplitMix64(seed: seed)
         var outings: [Outing] = []
 
         for dayOffset in stride(from: 119, through: 0, by: -1) {
             guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: end) else { continue }
+            var rng = generator(for: day, seed: seed, calendar: calendar)
             let area = rng.nextInt(in: 0...9) == 0 ? TestCity.southBrooklyn : TestCity.brooklyn
             var router = GridRouter(area: area, seed: rng.next())
             if let start = at(hour: rng.nextInt(in: 8...19), minute: rng.nextInt(in: 0...59),
@@ -180,12 +239,12 @@ extension TestPreset {
     /// Thin coverage everywhere rather than deep coverage anywhere.
     private static func explorer(endingOn end: Date, seed: UInt64) -> [Outing] {
         let calendar = calendar
-        var rng = SplitMix64(seed: seed)
         var outings: [Outing] = []
 
         for dayOffset in stride(from: 179, through: 0, by: -1) {
             guard dayOffset % 2 == 0,
                   let day = calendar.date(byAdding: .day, value: -dayOffset, to: end) else { continue }
+            var rng = generator(for: day, seed: seed, calendar: calendar)
             let area = TestCity.all[rng.nextInt(in: 0...(TestCity.all.count - 1))]
             var router = GridRouter(area: area, seed: rng.next())
             let mode: TravelMode = rng.nextInt(in: 0...4) == 0 ? .bike : .walk

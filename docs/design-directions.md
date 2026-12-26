@@ -265,23 +265,65 @@ counter counted along, and nothing claims ground that was not counted.
 
 | | A, colour comes back | B, painted streets |
 | --- | --- | --- |
-| Street zoom | Holes read clearly; street names crisp | Reads as walked streets, one per line |
-| Neighbourhood | Weak: the hole is hard to find | Clear shape, names still readable |
-| Whole city | The worked area is a faint pale smudge | Two solid dark-green masses |
-| One short walk at city zoom | Essentially invisible | Small but findable |
-| Brand new user | **The whole city is washed out** | New York in full colour |
+| Street zoom | The opening follows the street | Reads as the street itself |
+| Neighbourhood | A warm, open shape in a cool wash | Separate streets, map between them |
+| Whole city | An outlined pale shape | A green network |
+| One short walk at city zoom | Findable, by its outline | Findable, as a line |
+| Brand new user | The city cools, but keeps its colour | New York untouched |
 | Panning, one year of data | 10 drags in 10.3 s | 10 drags in 9.8 s |
+
+### A correction to the first round
+
+Four things in the first set of pictures were wrong, and the conclusions
+drawn from two of them were wrong with them.
+
+- **The whole-city pictures showed no layer at all.** Not a faint smudge:
+  nothing. The harness took them five seconds after launch, before MapKit
+  had finished, and at that zoom the veil's erasing was built as one path
+  per tile holding every cell in view — five and a half seconds of work,
+  which MapKit abandons without a word. Both were fixed: the erasing is
+  batched like everything else, and the captures wait. The note calling
+  A's city view "a faint pale smudge" was describing an empty map.
+- **"One short walk" was not one walk.** It loaded every saved batch that
+  overlapped the last day, and a batch can hold several days. It is now
+  one outing — everything between two twenty-minute quiets — and the sign
+  beside it quotes that walk's own distance and hexagons, counted by the
+  same tracer the app records with.
+- **The ribbon was built one stored batch at a time,** so a walk saved
+  across a seam showed a gap that never happened. The fixes are sorted
+  into one list first and split once, by the tracer's rules.
+- **The walks cut across buildings,** because the generated presets lay
+  routes on an invented grid. There is now a Real streets preset: a
+  fortnight of walks along Prospect Park West, Ninth Street, Seventh
+  Avenue, Flatbush, Atlantic and Vanderbilt. The A-versus-B pictures are
+  taken on those.
+
+**And the two borough numbers did not come from the same data.** Brooklyn
+read 3,084 hexagons in one picture and 2,042 in another, with the map
+still saying 5,937. The presets generate against today's date, and the
+generators branch on whether a day is a weekend. Rebuild on a different
+weekday and the first branch differs, the random stream diverges, and
+every route after it is re-rolled — a third of a year's coverage moved.
+The 5,937 picture was from a store built days earlier; the 2,042 one from
+a store rebuilt that afternoon. Nothing was lost or miscounted; two
+different generated years were being compared. Each day now draws from a
+generator keyed to its own date, so a day's walks are the same whenever
+the preset is built and only the ends of the window move.
 
 ### The recommendation: B, painted streets
 
 Three reasons, in order of weight.
 
-**A has almost nothing to reveal.** "Colour comes back" assumes the map
-underneath is colourful. In the dense parts of Brooklyn and Manhattan — the
-parts anyone will actually have walked — Apple's map is white buildings,
-grey streets and a little yellow. Lift a veil off that and what comes back
-is white. The only place A really sings is the edge of Prospect Park, where
-there is green to restore. The whole idea works where you need it least.
+**A has little to reveal, so it has to be helped.** "Colour comes back"
+assumes the map underneath is colourful. In the dense parts of Brooklyn
+and Manhattan — the parts anyone will actually have walked — Apple's map
+is white buildings, grey streets and a little yellow. Lift a cream veil
+off that and what comes back is cream. Two changes make A work at all:
+the veil is a cool grey rather than a warm one, so the warm ground inside
+the opening reads against it; and once the cells are smaller than a few
+points on screen the opening grows a rim, which is what makes one walk
+findable from across the city. Both are the layer compensating for the
+idea rather than the idea carrying the layer.
 
 **A makes the city worse before you have done anything.** On a new install,
 A veils the entire city: street names go faint, the map goes flat, and the
@@ -329,6 +371,39 @@ Worth writing down, because it was not obvious and it will matter again.
   stroked every point too, and its placing function was recomputing the
   bounds of six thousand coordinates on every call.
 
+### The tuning, second round
+
+- **A is much lighter** — 46% of a cool grey rather than 90% of a warm
+  cream — so the unexplored city keeps its yellow avenues, its parks and
+  its water, and a new install looks like New York rather than New York
+  with the lights off.
+
+  Lightening it alone did not work: at 46% the opening all but vanished,
+  because A says what it says by contrast with the veil, and a light veil
+  has less to say. So the edge now carries what the fill no longer does.
+  A thin dark-green rim is painted around the opening at every zoom and
+  grows as the cells shrink, which is what makes the walked corridors read
+  as drawn shapes close in and a single walk findable from across the
+  city. The opening is cut at the cell's circumscribed circle rather than
+  its inscribed one, so neighbouring cells merge instead of leaving
+  diamonds of veil between them — otherwise that rim would trace every
+  cell and the honeycomb would be back.
+
+  **This is the honest cost of A.** Each of the two things asked of it —
+  keep the city's colour, make the walks obvious — takes the other away,
+  and the rim is a third element brought in to hold them apart. B needs no
+  such help.
+- **B is half a street wide on the ground** — eleven metres either side,
+  well inside the hexagon it stands for — instead of a whole hexagon.
+  That is what stops a year of the same few blocks filling in as one
+  mass: at neighbourhood zoom you can see the map between the streets.
+  At night it is a quieter green (`#2FA97E` at 42%, down from a mint
+  `#3FD69E`), which stops it glowing.
+- **Both are drawn by batched round marks**, 256 to a fill, every mark
+  opaque with the transparency on the renderer instead. That is what makes
+  overlapping paint stop compounding, and what brought a whole-city tile
+  down from five and a half seconds to a third of one.
+
 ### Also in this round
 
 - **Units.** Miles and square miles where the phone's region uses them
@@ -343,6 +418,63 @@ Worth writing down, because it was not obvious and it will matter again.
   provisional (within 12 km of a borough centre); Stage 3's real boundaries
   replace it.
 - The borough page's drawing follows whichever style wins.
+- **Both layers stay.** The pick is being made on a real walk, not on
+  these pictures, so Countdown and Atlas are gone but A and B are both
+  still in the app.
+- **Your own walks, read-only.** Test mode → Design directions → *Draw my
+  own walks* opens the real database with SwiftData's `allowsSave: false`,
+  so a write is refused by the framework rather than merely not attempted.
+  It is off at every launch. No screenshot of it belongs in this repo.
+- **You, Settings, onboarding and the app icon** are drawn. The You card
+  is built from borough names and proportions with no geometry in it at
+  all, so it cannot show a street, a route or where anybody lives, and it
+  is the only thing the share sheet is handed.
+
+## The rest of the Enamel screens
+
+They are built against both layers and depend on neither, so the pick
+changes nothing here.
+
+### You
+
+The brief's rule for the shareable image is shapes and totals, never
+streets, never home, never a recent route. The card holds a big area
+number, the hexagon count, and a bar per borough — and no geometry
+whatsoever. There is nothing in it to locate anybody with. It is rendered
+at 3× by `ImageRenderer` and that picture is the only thing `ShareLink` is
+given; the screen around it is not in the share.
+
+Below it: ALL TIME — first walk, days with new ground, best day, boroughs
+stood in, share of the city — every figure counted from the stored cells,
+none estimated. Then STREET NAMES, four locked plates with the hint for
+each. No title is shown as earned, because Stage 4 has not built them yet
+and inventing one would be a lie on the only page that is about what you
+have actually done.
+
+### Settings
+
+The one screen the brief allows to be a list, because a list is what
+settings are. The Recording tab folds in: the switch, the permission
+states, the Today figures, and the whole battery log, unchanged — that log
+is how the recorder gets debugged and it keeps its times and percentages.
+
+### Onboarding
+
+Four pages, restyled as signs with the title on an enamel plate and the
+two buttons as plates rather than a tinted capsule and a grey link. The
+Always-location and Motion explanations are kept word for word, including
+the "Allow While Using App" then "Change to Always Allow" sequence, which
+is the part that makes the iOS prompts make sense. The page studs differ
+in width as well as colour, so the current page is never signalled by
+colour alone.
+
+### Icon
+
+A sign-green field with the white keyline an enamel sign has, and one
+walked route crossing it in sign-lettering cream — with its last stretch
+in the signature yellow, because yellow means new ground everywhere else
+in the app and should mean it here too. `tools/make-app-icon.swift`
+redraws it.
 
 ## Not done yet
 
@@ -350,11 +482,14 @@ Worth writing down, because it was not obvious and it will matter again.
   published land area by one hexagon's area and treats each neighbourhood as
   a circle. Stage 3 replaces all of it with the 2020 Neighborhood Tabulation
   Areas, water and airports and cemeteries excluded.
-- Only Map and the borough page are drawn. You, Settings, onboarding and the
-  app icon follow once a direction is chosen.
+- Street Names are Stage 4. The You page shows the shape the collection
+  will take and the hint each locked plate carries; no title is claimed as
+  earned, because none can be yet.
+- The restyled Settings is drawn but not yet wired into the running app's
+  own Settings tab; the real one still carries the controls.
 - Hexagons filling in along the path you walked is built; a borough lifting
   out of the city is not.
-- Countdown and Atlas are still in the tree. They come out once the
-  explored layer is picked.
+- The borough containment test is still "within 12 km of a centre". Stage 3
+  replaces it with real boundaries.
 - VoiceOver labels are written on every element in all three, but have not
   been driven end to end with VoiceOver running.

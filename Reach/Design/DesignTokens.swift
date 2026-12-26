@@ -32,47 +32,38 @@ extension UIColor {
     }
 }
 
-// MARK: - The three directions
+// MARK: - The direction
 
+/// Stage 2 showed three. Enamel was chosen; Countdown and Atlas are gone.
+/// The type stays because every screen is written against it, and because
+/// the next direction, if there ever is one, starts here.
 enum DesignDirection: String, CaseIterable, Identifiable, Sendable {
     /// Sign shop: the city labels itself.
     case enamel
-    /// Transit information design: your city as an arrivals board.
-    case countdown
-    /// Folded paper: a map sheet you fill in by walking.
-    case atlas
 
     var id: String { rawValue }
 
     var name: String {
         switch self {
         case .enamel: return "Enamel"
-        case .countdown: return "Countdown"
-        case .atlas: return "Atlas"
         }
     }
 
     var idea: String {
         switch self {
         case .enamel: return "The streets you've walked, painted on a sign."
-        case .countdown: return "The city as an arrivals board: every number a readout."
-        case .atlas: return "A paper map sheet you fill in by walking."
         }
     }
 
     var palette: Palette {
         switch self {
         case .enamel: return .enamel
-        case .countdown: return .countdown
-        case .atlas: return .atlas
         }
     }
 
     var displayFont: String {
         switch self {
         case .enamel: return "Overpass"
-        case .countdown: return "IBMPlexMono"
-        case .atlas: return "ZillaSlab"
         }
     }
 }
@@ -117,33 +108,6 @@ struct Palette {
         live: Color(light: 0x1F7A4D, dark: 0x4FC98B),
         stopped: Color(light: 0x9A4B30, dark: 0xD67A58))
 
-    static let countdown = Palette(
-        canvas: Color(light: 0xE9EAEC, dark: 0x08090B),
-        // The board is dark in both modes. A departure board does not have a
-        // light mode; the chrome around it does.
-        surface: Color(hex: 0x0A0B0D),
-        ink: Color(light: 0x0A0B0D, dark: 0xF1F3F6),
-        inkDim: Color(light: 0x5C626B, dark: 0x858B95),
-        inkOnSurface: Color(hex: 0xF1F3F6),
-        inkOnSurfaceDim: Color(hex: 0x7B818B),
-        signature: Color(hex: 0xFFB000),
-        support: Color(hex: 0x39D98A),
-        hairline: Color(light: 0xC9CCD2, dark: 0x23262C),
-        live: Color(hex: 0x39D98A),
-        stopped: Color(hex: 0xFF5F57))
-
-    static let atlas = Palette(
-        canvas: Color(light: 0xF0E7D4, dark: 0x141821),
-        surface: Color(light: 0xE6DAC1, dark: 0x1C222D),
-        ink: Color(light: 0x1C1A16, dark: 0xE9E1CF),
-        inkDim: Color(light: 0x6B6252, dark: 0x9A9281),
-        inkOnSurface: Color(light: 0x1C1A16, dark: 0xE9E1CF),
-        inkOnSurfaceDim: Color(light: 0x6B6252, dark: 0x9A9281),
-        signature: Color(light: 0xB23A2B, dark: 0xD1543F),
-        support: Color(light: 0xA8762C, dark: 0xC99A4A),
-        hairline: Color(light: 0xC6B99C, dark: 0x2E3542),
-        live: Color(light: 0x3F6B4E, dark: 0x6FA880),
-        stopped: Color(light: 0x8A5A2B, dark: 0xB08A5A))
 }
 
 // MARK: - Borough colours

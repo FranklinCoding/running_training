@@ -48,6 +48,25 @@ final class DesignPreviewData {
     /// Per borough, for the drawing on the borough page.
     private(set) var routesByBorough: [String: [RouteLine]] = [:]
 
+    /// One real outing: the last time you went out, start to finish, with
+    /// its own numbers. Not "everything saved near the end", which is a
+    /// storage question and can be several days of walking.
+    struct Walk {
+        var routes: [RouteLine] = []
+        var cells: [H3Cell] = []
+        var metres: Double = 0
+        var start: Date = .distantPast
+        var end: Date = .distantPast
+    }
+    private(set) var lastWalk = Walk()
+
+    /// Days on which at least one new hexagon was reached, the best of
+    /// them, and how many boroughs have been stood in. All counted from
+    /// the stored cells, never estimated.
+    private(set) var daysWithNewGround = 0
+    private(set) var bestDay: (date: Date, hexagons: Int)?
+    var boroughsTouched: Int { boroughs.filter { $0.hexagons > 0 }.count }
+
     var squareMetres: Double {
         Double(totalCells) * H3.averageArea()
     }
@@ -69,6 +88,28 @@ final class DesignPreviewData {
     /// rather than putting someone in Manhattan who has never been.
     var busiestBorough: PreviewGeography.BoroughProgress? {
         boroughs.filter { $0.hexagons > 0 }.max { $0.hexagons < $1.hexagons }
+    }
+
+    /// A brand new install, without having to empty the test database:
+    /// the screens are asked to draw nothing explored.
+    func clear() {
+        totalCells = 0
+        boroughs = PreviewGeography.progress(for: [], asOf: Date())
+        firstDay = nil
+        latest = nil
+        centresByBorough = [:]
+        cellsByBorough = [:]
+        replayCells = []
+        restCells = []
+        routes = []
+        replayRoutes = []
+        restRoutes = []
+        routesByBorough = [:]
+        lastWalk = Walk()
+        daysWithNewGround = 0
+        bestDay = nil
+
+        isLoaded = true
     }
 
     func reload(from context: ModelContext, now: Date = Date()) {
@@ -103,6 +144,13 @@ final class DesignPreviewData {
         restCells = ordered.filter { !recentIDs.contains($0.cellID) }.map(\.cell)
 
         loadRoutes(from: context, replayFrom: recent.map(\.firstVisited).min())
+
+        var perDay: [Date: Int] = [:]
+        for row in rows {
+            perDay[TestPreset.calendar.startOfDay(for: row.firstVisited), default: 0] += 1
+        }
+        daysWithNewGround = perDay.count
+        bestDay = perDay.max { $0.value < $1.value }.map { (date: $0.key, hexagons: $0.value) }
         isLoaded = true
 
         guard let newest = rows.max(by: { $0.firstVisited < $1.firstVisited }) else {
@@ -128,14 +176,20 @@ final class DesignPreviewData {
     private func loadRoutes(from context: ModelContext, replayFrom: Date?) {
         let batches = (try? context.fetch(
             FetchDescriptor<PointBatch>(sortBy: [SortDescriptor(\.start)]))) ?? []
+        // Every fix in time order first, then split once. Building the
+        // lines batch by batch put a break at every seam, so a walk saved
+        // across two batches showed a gap it never had.
+        let outings = RouteBuilder.outings(from: RouteBuilder.samples(from: batches))
+
         var all: [RouteLine] = []
         var held: [RouteLine] = []
         var rest: [RouteLine] = []
         var byBorough: [String: [RouteLine]] = [:]
-        for batch in batches {
-            let lines = RouteBuilder.lines(from: batch.samples())
+        for outing in outings {
+            let lines = RouteBuilder.lines(from: outing)
             all.append(contentsOf: lines)
-            if let replayFrom, batch.end >= replayFrom {
+            let reached = Date(timeIntervalSince1970: outing.last?.timestamp ?? 0)
+            if let replayFrom, reached >= replayFrom {
                 held.append(contentsOf: lines)
             } else {
                 rest.append(contentsOf: lines)
@@ -152,6 +206,37 @@ final class DesignPreviewData {
         replayRoutes = held
         restRoutes = rest
         routesByBorough = byBorough
+        lastWalk = Self.walk(from: outings.last ?? [])
+    }
+
+    /// One outing, measured by the same tracer the app records with, so the
+    /// hexagons quoted beside it are the hexagons it actually touched.
+    private static func walk(from outing: [LocationSample]) -> Walk {
+        guard outing.count >= 2 else { return Walk() }
+        var tracer = CoverageTracer()
+        var cells: [H3Cell] = []
+        var seen = Set<H3Cell>()
+        for sample in outing {
+            for touch in tracer.add(sample) where seen.insert(touch.cell).inserted {
+                cells.append(touch.cell)
+            }
+        }
+        var metres = 0.0
+        var previous: LocationSample?
+        for sample in outing {
+            defer { previous = sample }
+            guard let last = previous else { continue }
+            let step = Geo.distance(last.coordinate, sample.coordinate)
+            // The same legs the tracer would join, so the distance quoted
+            // belongs to the line that is drawn.
+            if sample.timestamp - last.timestamp <= RouteBuilder.rules.maxGap,
+               step <= RouteBuilder.rules.maxJump {
+                metres += step
+            }
+        }
+        return Walk(routes: RouteBuilder.lines(from: outing), cells: cells, metres: metres,
+                    start: Date(timeIntervalSince1970: outing.first?.timestamp ?? 0),
+                    end: Date(timeIntervalSince1970: outing.last?.timestamp ?? 0))
     }
 }
 

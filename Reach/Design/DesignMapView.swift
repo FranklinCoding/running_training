@@ -46,32 +46,9 @@ struct MapTreatment {
                      paint: .enamel(dark ? .night : .day))
     }
 
-    static func countdown(dark: Bool) -> MapTreatment {
-        // The board is dark whatever the system is doing.
-        MapTreatment(dark: true,
-                     wash: UIColor(hex: 0x05060A),
-                     washAlpha: dark ? 0.72 : 0.66,
-                     paint: .board(dot: UIColor(hex: 0xFFB000).withAlphaComponent(0.95),
-                                   glow: UIColor(hex: 0xFF9500).withAlphaComponent(0.55)))
-    }
-
-    static func atlas(dark: Bool) -> MapTreatment {
-        MapTreatment(dark: dark,
-                     wash: dark ? UIColor(hex: 0x141821) : UIColor(hex: 0xF0E7D4),
-                     washAlpha: dark ? 0.62 : 0.62,
-                     paint: .print(wash: dark ? UIColor(hex: 0xD1543F).withAlphaComponent(0.34)
-                                              : UIColor(hex: 0xA83224).withAlphaComponent(0.30),
-                                   hatch: dark ? UIColor(hex: 0xF0B3A2).withAlphaComponent(0.70)
-                                               : UIColor(hex: 0x7A1F14).withAlphaComponent(0.65),
-                                   edge: dark ? UIColor(hex: 0xE9E1CF).withAlphaComponent(0.30)
-                                              : UIColor(hex: 0x1C1A16).withAlphaComponent(0.30)))
-    }
-
     static func of(_ direction: DesignDirection, dark: Bool) -> MapTreatment {
         switch direction {
         case .enamel: return .enamel(dark: dark)
-        case .countdown: return .countdown(dark: dark)
-        case .atlas: return .atlas(dark: dark)
         }
     }
 }
@@ -157,8 +134,8 @@ final class StyledHexRenderer: MKOverlayRenderer {
             if progress >= 1 { settled.append(hex) } else if progress > 0 { wet.append((hex, progress)) }
         }
 
-        switch paint {
-        case let .enamel(paint):
+        guard case let .enamel(paint) = paint else { return }
+        do {
             let path = outline(of: settled)
 
             // The keyline is stroked first and then painted over, which
@@ -204,48 +181,6 @@ final class StyledHexRenderer: MKOverlayRenderer {
                 context.fillPath()
             }
 
-        case let .board(dot, glow):
-            context.setFillColor(dot.cgColor)
-            context.setShadow(offset: .zero, blur: 3.5 * unit, color: glow.cgColor)
-            for hex in hexes {
-                let centre = point(for: MKMapPoint(x: hex.bounds.midX, y: hex.bounds.midY))
-                // A dot a little smaller than its cell, so the grid breathes
-                // at close range and fills in from a distance.
-                let radius = rect(for: hex.bounds).width * 0.34
-                context.fillEllipse(in: CGRect(x: centre.x - radius, y: centre.y - radius,
-                                               width: radius * 2, height: radius * 2))
-            }
-            context.setShadow(offset: .zero, blur: 0, color: nil)
-
-        case let .print(wash, hatch, edge):
-            let path = outline(of: hexes)
-            context.addPath(path)
-            context.setFillColor(wash.cgColor)
-            context.fillPath()
-
-            // Hatching, clipped to the explored shape, at 45 degrees.
-            context.saveGState()
-            context.addPath(path)
-            context.clip()
-            let box = rect(for: mapRect).insetBy(dx: -8 * unit, dy: -8 * unit)
-            let spacing = 5.0 * unit
-            context.setStrokeColor(hatch.cgColor)
-            context.setLineWidth(1.0 * unit)
-            var x = box.minX - box.height
-            while x < box.maxX {
-                context.move(to: CGPoint(x: x, y: box.maxY))
-                context.addLine(to: CGPoint(x: x + box.height, y: box.minY))
-                x += spacing
-            }
-            context.strokePath()
-            context.restoreGState()
-
-            if unit < 2.2 {
-                context.addPath(path)
-                context.setStrokeColor(edge.cgColor)
-                context.setLineWidth(0.5 * unit)
-                context.strokePath()
-            }
         }
     }
 
@@ -441,7 +376,7 @@ struct DesignMapView: UIViewRepresentable {
                 // All five boroughs in one frame.
                 return MKCoordinateRegion(
                     center: CLLocationCoordinate2D(latitude: 40.7120, longitude: -73.9350),
-                    span: MKCoordinateSpan(latitudeDelta: 0.30, longitudeDelta: 0.30))
+                    span: MKCoordinateSpan(latitudeDelta: 0.21, longitudeDelta: 0.21))
             }
         }
     }

@@ -26,14 +26,21 @@ struct DesignPreviewScreen: View {
         var style: MapStyle = .veil
         var zoom: DesignMapView.Zoom = .neighborhood
         var oneWalkOnly: Bool = false
+        var newUser: Bool = false
+        var realHistory: Bool = false
         var id: String {
             direction.rawValue + section.rawValue + (boroughID ?? "-")
                 + style.rawValue + zoom.rawValue + (replay ? "+" : "")
+                + (realHistory ? "@" : "") + (newUser ? "0" : "")
         }
     }
 
     @State private var style: MapStyle = .veil
     @State private var zoom: DesignMapView.Zoom = .neighborhood
+    /// Draws your own recorded walks instead of the preset. Read-only: see
+    /// `RealHistory`. Off every launch, deliberately — it is a thing you
+    /// ask for, not a mode to be left in.
+    @State private var realHistory = false
 
     private var selectedBorough: String {
         boroughID ?? data.busiestBorough?.id ?? PreviewGeography.brooklyn.id
@@ -62,6 +69,18 @@ struct DesignPreviewScreen: View {
             }
 
             Section {
+                Toggle("Draw my own walks", isOn: $realHistory)
+                    .disabled(!RealHistory.exists)
+                    .accessibilityIdentifier("realHistoryToggle")
+            } header: {
+                Text("My history")
+            } footer: {
+                Text(RealHistory.exists
+                     ? "Opens your real database read-only — SwiftData refuses writes to it — so the two explored layers can be judged on walks you actually took. Nothing is changed, and nothing leaves the phone. Don't screenshot it into the repo."
+                     : "Nothing recorded on this device yet.")
+            }
+
+            Section {
                 Picker("Explored layer", selection: $style) {
                     ForEach(MapStyle.allCases) { Text($0.name).tag($0) }
                 }
@@ -78,7 +97,8 @@ struct DesignPreviewScreen: View {
                 Section {
                     Button("Map") {
                         shown = Shown(direction: direction, section: .map,
-                                      boroughID: selectedBorough, style: style, zoom: zoom)
+                                      boroughID: selectedBorough, style: style, zoom: zoom,
+                                      realHistory: realHistory)
                     }
                     .accessibilityIdentifier("\(direction.rawValue)-map")
                     if direction == .enamel {
@@ -89,9 +109,27 @@ struct DesignPreviewScreen: View {
                         }
                         .accessibilityIdentifier("\(direction.rawValue)-replay")
                     }
+                    Button("Settings") {
+                        shown = Shown(direction: direction, section: .settings,
+                                      boroughID: selectedBorough, style: style, zoom: zoom,
+                                      realHistory: realHistory)
+                    }
+                    .accessibilityIdentifier("\(direction.rawValue)-settings")
+                    Button("Onboarding") {
+                        shown = Shown(direction: direction, section: .onboarding,
+                                      boroughID: selectedBorough, style: style, zoom: zoom)
+                    }
+                    .accessibilityIdentifier("\(direction.rawValue)-onboarding")
+                    Button("You") {
+                        shown = Shown(direction: direction, section: .you,
+                                      boroughID: selectedBorough, style: style, zoom: zoom,
+                                      realHistory: realHistory)
+                    }
+                    .accessibilityIdentifier("\(direction.rawValue)-you")
                     Button("Borough page") {
                         shown = Shown(direction: direction, section: .boroughs,
-                                      boroughID: selectedBorough, style: style, zoom: zoom)
+                                      boroughID: selectedBorough, style: style, zoom: zoom,
+                                      realHistory: realHistory)
                     }
                     .accessibilityIdentifier("\(direction.rawValue)-borough")
                     if direction == .enamel {
@@ -138,6 +176,7 @@ struct DesignScreenHost: View {
     @State private var located = CurrentBorough()
     /// Set when the chooser has been used, or the plate tapped to go back.
     @State private var chosen: String??
+    @State private var showingSettings = false
 
     /// Which borough the page is on: the one asked for, the one the phone
     /// says it is in, or none at all, which opens the chooser.
@@ -157,8 +196,12 @@ struct DesignScreenHost: View {
 
     var body: some View {
         content
+            .sheet(isPresented: $showingSettings) { settings }
             .onAppear { located.resolve() }
-            .task(id: shown.id) {
+            .task(id: shown.id + (shown.realHistory ? "@real" : "")) {
+                if shown.realHistory, let real = RealHistory.context() {
+                    data.reload(from: real)
+                }
                 // The store is read on appear, which can land after this
                 // does; wait for it rather than drawing an empty map.
                 var waited = 0
@@ -168,10 +211,11 @@ struct DesignScreenHost: View {
                 }
                 guard shown.replay else {
                     if shown.oneWalkOnly {
-                        // One walk on its own, so it can be looked for at
-                        // city scale.
-                        soft = SoftOverlay(hexes: HexOverlay.of(data.replayCells),
-                                           lines: data.replayRoutes)
+                        // One real outing on its own, so it can be looked
+                        // for at city scale, with the cells it touched and
+                        // no others.
+                        soft = SoftOverlay(hexes: HexOverlay.of(data.lastWalk.cells),
+                                           lines: data.lastWalk.routes)
                     } else {
                         soft = SoftOverlay(hexes: coverage.overlay, lines: data.routes)
                     }
@@ -212,14 +256,18 @@ struct DesignScreenHost: View {
             // empty one: MapKit stops asking a renderer that draws nothing.
             if let soft {
                 EnamelMapScreen(data: data, coverage: shownCoverage, isRecording: isRecording,
-                                style: shown.style, overlay: soft, zoom: shown.zoom)
+                                style: shown.style, overlay: soft, zoom: shown.zoom,
+                                oneWalk: shown.oneWalkOnly ? data.lastWalk : nil)
             } else {
                 Color(light: 0xF2EFE6, dark: 0x0B100E).ignoresSafeArea()
             }
-        case (.countdown, .map):
-            CountdownMapScreen(data: data, coverage: coverage, isRecording: isRecording)
-        case (.atlas, .map):
-            AtlasMapScreen(data: data, coverage: coverage, isRecording: isRecording)
+        case (.enamel, .you):
+            EnamelYouScreen(data: data, openSettings: { showingSettings = true })
+        case (.enamel, .settings):
+            settings
+        case (.enamel, .onboarding):
+            EnamelOnboardingPage(step: .location, page: 2, pages: 4,
+                                 primary: "Allow location access", secondary: "Not now")
         case (.enamel, _):
             if let progress {
                 EnamelBoroughScreen(progress: progress,
@@ -236,16 +284,23 @@ struct DesignScreenHost: View {
                     chosen = .some(id)
                 }
             }
-        case (.countdown, _):
-            if let progress { CountdownBoroughScreen(progress: progress) } else { missing }
-        case (.atlas, _):
-            if let progress {
-                AtlasBoroughScreen(progress: progress,
-                                   centres: data.centresByBorough[progress.id] ?? [],
-                                   sheetNumber: (PreviewGeography.boroughs.firstIndex { $0.id == progress.id } ?? 0) + 1,
-                                   sheetCount: PreviewGeography.boroughs.count)
-            } else { missing }
         }
+    }
+
+    /// Settings, with whatever the running app can actually tell us. No
+    /// invented rows: an unknown is an em dash.
+    private var settings: some View {
+        EnamelSettingsScreen(
+            isRecording: .constant(isRecording),
+            locationState: "—",
+            motionState: "—",
+            needsPermission: false,
+            fixesToday: 0,
+            metresToday: data.lastWalk.metres,
+            hexagons: data.totalCells,
+            log: [],
+            version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0",
+            close: { showingSettings = false })
     }
 
     /// Never a blank screen: say what is missing.
@@ -264,7 +319,7 @@ struct DesignScreenHost: View {
 /// screenshot harness never has to find its way back out of a cover.
 ///
 ///     -designPreview enamel-map
-///     -designPreview countdown-borough
+///     -designPreview enamel-borough
 ///     -designPreview enamel-map-replay -mapStyle ribbon -mapZoom city
 ///
 /// `-boroughFrom located` leaves the borough to the phone, which is how it
@@ -281,6 +336,10 @@ struct DesignPreviewRequest {
     /// Shows only the most recent stretch of walking, to see whether one
     /// short walk can be found at city scale.
     var oneWalkOnly = false
+    /// Draws nothing explored, for seeing what a first launch looks like.
+    var newUser = false
+    /// Draws your own recorded walks instead of a preset. Read-only.
+    var realHistory = false
 
     static func fromDefaults() -> DesignPreviewRequest? {
         let defaults = UserDefaults.standard
@@ -289,12 +348,14 @@ struct DesignPreviewRequest {
         guard parts.count >= 2, let direction = DesignDirection(rawValue: String(parts[0])) else { return nil }
         return DesignPreviewRequest(
             direction: direction,
-            section: parts[1] == "map" ? .map : .boroughs,
+            section: PreviewSection(rawValue: String(parts[1])) ?? .map,
             replay: parts.count > 2 && parts[2] == "replay",
             style: defaults.string(forKey: "mapStyle").flatMap(MapStyle.init) ?? .veil,
             zoom: defaults.string(forKey: "mapZoom").flatMap(DesignMapView.Zoom.init) ?? .neighborhood,
             locateBorough: defaults.string(forKey: "boroughFrom") == "located",
-            oneWalkOnly: defaults.string(forKey: "mapData") == "lastWalk")
+            oneWalkOnly: defaults.string(forKey: "mapData") == "lastWalk",
+            newUser: defaults.string(forKey: "mapData") == "none",
+            realHistory: defaults.bool(forKey: "realHistory"))
     }
 }
 
@@ -312,12 +373,24 @@ struct DesignPreviewStandalone: View {
                                       replay: request.replay,
                                       style: request.style,
                                       zoom: request.zoom,
-                                      oneWalkOnly: request.oneWalkOnly),
+                                      oneWalkOnly: request.oneWalkOnly,
+                                      newUser: request.newUser,
+                                      realHistory: request.realHistory),
                          data: data,
                          coverage: testMode.coverage,
                          isRecording: recorder.isRunning,
                          close: {})
-            .onAppear { data.reload(from: testMode.store.context) }
+            .onAppear {
+                // Your own history when asked for, the preset otherwise.
+                // `RealHistory` can only read; see the note on it.
+                if request.newUser {
+                    data.clear()
+                } else if request.realHistory, let real = RealHistory.context() {
+                    data.reload(from: real)
+                } else {
+                    data.reload(from: testMode.store.context)
+                }
+            }
     }
 }
 

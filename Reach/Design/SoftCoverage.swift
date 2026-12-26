@@ -49,6 +49,36 @@ enum RouteBuilder {
     /// Vertices closer together than this add nothing to the shape. This
     /// thins the line; it never changes which stretches are drawn.
     static let keepMetres: Double = 4
+    /// The quiet between one outing and the next. Longer than the tracer's
+    /// gap, which only asks whether two fixes can be joined by a straight
+    /// line; this asks whether you went out twice.
+    static let betweenOutings: TimeInterval = 20 * 60
+
+    /// Every fix in the store, in time order, whatever batch it was saved
+    /// in. Batches are a storage detail: a walk that happens to straddle
+    /// two of them is one walk, and splitting on the seam would draw a gap
+    /// across the street where there was none.
+    static func samples(from batches: [PointBatch]) -> [LocationSample] {
+        batches.flatMap { $0.samples() }.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    /// The fixes grouped into outings: times you went out. Each outing is
+    /// everything between two long quiets, with the tracer's own rules
+    /// still deciding where a line may be drawn inside it.
+    static func outings(from samples: [LocationSample],
+                        rules: CoverageTracer.Configuration = RouteBuilder.rules) -> [[LocationSample]] {
+        var outings: [[LocationSample]] = []
+        var current: [LocationSample] = []
+        for sample in samples {
+            if let last = current.last, sample.timestamp - last.timestamp > betweenOutings {
+                if current.count >= 2 { outings.append(current) }
+                current = []
+            }
+            current.append(sample)
+        }
+        if current.count >= 2 { outings.append(current) }
+        return outings
+    }
 
     static func lines(from samples: [LocationSample],
                       rules: CoverageTracer.Configuration = RouteBuilder.rules) -> [RouteLine] {
@@ -139,22 +169,34 @@ final class SoftOverlay: NSObject, MKOverlay {
     /// nothing at all. And marks can be bucketed by position, so a tile
     /// only pays for the ground it shows.
     private var markBuckets: [Int: [MKMapPoint]] = [:]
+    private var coarseBuckets: [Int: [MKMapPoint]] = [:]
     private(set) var markCount = 0
     /// How far apart marks are placed, in metres: one brush radius, so
     /// neighbours overlap into a continuous band and no more are made than
     /// the band needs. Finer than this and a tile has tens of thousands of
     /// overlapping circles to union, which is slow out of all proportion to
     /// what it adds.
-    static let markSpacing: Double = 25
+    static let markSpacing: Double = 11
+    /// A second, sparser set for zooms where the band is held at its
+    /// minimum width anyway. Far-out tiles cover the most ground, so they
+    /// are the ones that must not pay for detail nobody can see.
+    static let coarseSpacing: Double = 34
 
     private func rebuildMarks() {
         let metre = MKMapPointsPerMeterAtLatitude(coordinate.latitude)
         let spacing = Self.markSpacing * metre
+        let coarse = Self.coarseSpacing * metre
         var placed = Set<Int64>()
+        var placedCoarse = Set<Int64>()
         var buckets: [Int: [MKMapPoint]] = [:]
+        var coarseBucketsBuilt: [Int: [MKMapPoint]] = [:]
         var count = 0
 
         func place(_ point: MKMapPoint) {
+            let cx = Int64((point.x / coarse).rounded()), cy = Int64((point.y / coarse).rounded())
+            if placedCoarse.insert(cx &* 73_856_093 &+ cy &* 19_349_663).inserted {
+                coarseBucketsBuilt[Self.bucket(for: point), default: []].append(point)
+            }
             let gx = Int64((point.x / spacing).rounded()), gy = Int64((point.y / spacing).rounded())
             guard placed.insert(gx &* 73_856_093 &+ gy &* 19_349_663).inserted else { return }
             buckets[Self.bucket(for: point), default: []].append(point)
@@ -181,6 +223,7 @@ final class SoftOverlay: NSObject, MKOverlay {
             }
         }
         markBuckets = buckets
+        coarseBuckets = coarseBucketsBuilt
         markCount = count
     }
 
@@ -188,15 +231,16 @@ final class SoftOverlay: NSObject, MKOverlay {
         Int(point.x / bucketSize) &* 73_856_093 &+ Int(point.y / bucketSize) &* 19_349_663
     }
 
-    /// The marks inside a rectangle.
-    func marks(in rect: MKMapRect) -> [MKMapPoint] {
+    /// The marks inside a rectangle, at the detail asked for.
+    func marks(in rect: MKMapRect, coarse: Bool = false) -> [MKMapPoint] {
+        let source = coarse ? coarseBuckets : markBuckets
         let lowX = Int(rect.minX / Self.bucketSize), highX = Int(rect.maxX / Self.bucketSize)
         let lowY = Int(rect.minY / Self.bucketSize), highY = Int(rect.maxY / Self.bucketSize)
         guard lowX <= highX, lowY <= highY else { return [] }
         var found: [MKMapPoint] = []
         for x in lowX...highX {
             for y in lowY...highY {
-                for mark in markBuckets[x &* 73_856_093 &+ y &* 19_349_663] ?? []
+                for mark in source[x &* 73_856_093 &+ y &* 19_349_663] ?? []
                 where rect.contains(mark) {
                     found.append(mark)
                 }
@@ -288,13 +332,19 @@ struct SoftPaint {
     var ribbon: UIColor
     /// Ground reached while you are watching.
     var fresh: UIColor
+    /// A line around the edge of ground you have been, for the veil.
+    /// Without it, a hole in a pale veil over a pale city is invisible from
+    /// any distance, and one short walk cannot be found at all.
+    var rim: UIColor
 
-    static let day = SoftPaint(veil: UIColor(hex: 0xEFECE2).withAlphaComponent(0.90),
-                               ribbon: UIColor(hex: 0x12624C).withAlphaComponent(0.46),
-                               fresh: UIColor(hex: 0xF2B705).withAlphaComponent(0.85))
-    static let night = SoftPaint(veil: UIColor(hex: 0x04080A).withAlphaComponent(0.88),
-                                 ribbon: UIColor(hex: 0x3FD69E).withAlphaComponent(0.48),
-                                 fresh: UIColor(hex: 0xF2B705).withAlphaComponent(0.85))
+    static let day = SoftPaint(veil: UIColor(hex: 0xD2D8D7).withAlphaComponent(0.46),
+                               ribbon: UIColor(hex: 0x14694F).withAlphaComponent(0.42),
+                               fresh: UIColor(hex: 0xF2B705).withAlphaComponent(0.85),
+                               rim: UIColor(hex: 0x0E4A38))
+    static let night = SoftPaint(veil: UIColor(hex: 0x05090B).withAlphaComponent(0.46),
+                                 ribbon: UIColor(hex: 0x2FA97E).withAlphaComponent(0.42),
+                                 fresh: UIColor(hex: 0xF2B705).withAlphaComponent(0.85),
+                                 rim: UIColor(hex: 0x5FE3B0))
 }
 
 // MARK: - The renderer
@@ -322,6 +372,9 @@ final class SoftCoverageRenderer: MKOverlayRenderer {
     /// between neighbouring centres. Brush marks never go below this, or the
     /// shape breaks into the honeycomb of dots this layer exists to remove.
     static let cellInradiusMetres = cellRadiusMetres * 3.0.squareRoot() / 2
+    /// Half the ribbon's width on the ground: a street and its pavements,
+    /// well inside the hexagon that was counted.
+    static let ribbonHalfWidthMetres: Double = 11
 
     init(overlay: MKOverlay, style: MapStyle, paint: SoftPaint) {
         self.style = style
@@ -366,8 +419,19 @@ final class SoftCoverageRenderer: MKOverlayRenderer {
         let inradius = Self.cellInradiusMetres * metre
         let brush: Double
         switch style {
-        case .veil: brush = max(inradius, Self.minimumBrushPoints * unit)
-        case .ribbon: brush = max(min(inradius, 3.5 * unit), Self.minimumBrushPoints * unit)
+        case .veil:
+            // The cell's circumscribed circle, not its inscribed one.
+            // Neighbouring cells are 49.8 m apart, so circles of the inner
+            // radius only touch, leaving diamonds of veil between them —
+            // and the rim then traces every cell instead of the edge of
+            // where you have been, which is the honeycomb all over again.
+            brush = max(Self.cellRadiusMetres * metre, Self.minimumBrushPoints * unit)
+        case .ribbon:
+            // Half a street wide on the ground, and no more: at a full
+            // hexagon across, a year of walking the same few blocks fills
+            // in as one solid mass instead of reading as streets.
+            brush = max(min(Self.ribbonHalfWidthMetres * metre, 3.5 * unit),
+                        Self.minimumBrushPoints * unit)
         }
         let feather = min(max(brush * 0.45, 1.2 * unit), 7 * unit)
 
@@ -391,6 +455,29 @@ final class SoftCoverageRenderer: MKOverlayRenderer {
             // is blended against the map.
             context.setFillColor(paint.veil.withAlphaComponent(1).cgColor)
             context.fill(rect(for: mapRect))
+            // A line around the edge of the opening, drawn before the
+            // opening is made, so only the boundary is tinted and the
+            // ground inside stays the city's own colour. It is what makes
+            // a single walk findable from across the city.
+            //
+            // It has to sit outside the soft edge of the opening, or the
+            // erasing takes the rim with it and nothing is left to see.
+            //
+            // There is always some of it, because the veil was made light
+            // enough that the unexplored city keeps its colour — and the
+            // lighter the veil, the less the opening alone can say. The
+            // edge carries what the fill no longer does.
+            //
+            // It grows as the cells shrink. Close in, a thin edge reads as
+            // a drawn boundary; far out, where the opening is a few points
+            // across, the edge is the only thing that makes one walk
+            // visible from the other side of the city.
+            let tooSmall = 3.5 * unit
+            let rimStrength = max(0.3, min(1, (tooSmall - brush) / tooSmall))
+            let rimRadius = brush + feather * 0.9
+                + max(1.3 * unit, feather * 0.6) * rimStrength
+            paint(shape, in: context, colour: paint.rim, brush: rimRadius)
+            if let wet { paint(wet, in: context, colour: paint.rim, brush: rimRadius) }
             context.setBlendMode(.clear)
             erase(shape, in: context, brush: brush, feather: feather)
             if let wet { erase(wet, in: context, brush: brush, feather: feather) }
@@ -449,10 +536,12 @@ final class SoftCoverageRenderer: MKOverlayRenderer {
                 let metre = MKMapPointsPerMeterAtLatitude(
                     MKMapPoint(x: padded.midX, y: padded.midY).coordinate.latitude)
                 if brush * 1.5 >= SoftOverlay.markSpacing * metre {
-                    // Wide enough that round marks every twenty-five metres
-                    // overlap into one band, and cheap: the marks are
-                    // already made and bucketed.
-                    for mark in overlay.marks(in: padded) {
+                    // Wide enough that the round marks overlap into one
+                    // band, and cheap: they are already made and bucketed.
+                    // The sparser set once the band is wide enough to hide
+                    // the gaps between them.
+                    let coarse = brush >= SoftOverlay.coarseSpacing * metre
+                    for mark in overlay.marks(in: padded, coarse: coarse) {
                         shape.marks.append(CGPoint(x: mark.x * Double(transform.a) + Double(transform.tx),
                                                    y: mark.y * Double(transform.d) + Double(transform.ty)))
                     }
@@ -585,21 +674,13 @@ final class SoftCoverageRenderer: MKOverlayRenderer {
     /// layer, softly: a partial ring first, then a clean core.
     private func erase(_ shape: Shape, in context: CGContext, brush: Double, feather: Double) {
         guard !shape.isEmpty else { return }
-        context.setLineCap(.round)
-        context.setLineJoin(.round)
-        for (extra, strength) in [(feather * 1.6, 0.22), (feather * 0.8, 0.5), (0, 1.0)] {
-            context.setFillColor(UIColor(white: 0, alpha: strength).cgColor)
-            context.setStrokeColor(UIColor(white: 0, alpha: strength).cgColor)
-            context.setLineWidth((brush + extra) * 2)
-            let path = self.path(of: shape, brush: brush + extra)
-            if !shape.marks.isEmpty {
-                context.addPath(path)
-                context.fillPath()
-            }
-            if !shape.lines.isEmpty || shape.ready != nil {
-                context.addPath(path)
-                context.strokePath()
-            }
+        // Batched, like laying colour, and for the same reason: one path
+        // holding every cell in a tile takes Core Graphics seconds to work
+        // out, and MapKit abandons a tile that slow without a word. At
+        // whole-city zoom that was the whole veil, missing.
+        for (extra, strength) in [(feather * 0.9, 0.45), (0, 1.0)] {
+            paint(shape, in: context, colour: UIColor(white: 0, alpha: strength),
+                  brush: brush + extra)
         }
     }
 }

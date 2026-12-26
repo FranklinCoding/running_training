@@ -17,7 +17,7 @@ private let direction = DesignDirection.enamel
 
 /// Darkens a plate while it is held down, reading the state the button style
 /// put in the environment.
-private struct SinkOnPress: ViewModifier {
+struct SinkOnPress: ViewModifier {
     @Environment(\.signIsPressed) private var pressed
 
     func body(content: Content) -> some View {
@@ -111,6 +111,10 @@ struct EnamelMapScreen: View {
     /// and each freshly drawn tile would be thrown away with it.
     let overlay: SoftOverlay
     var zoom: DesignMapView.Zoom = .neighborhood
+    /// Set when the map is showing one outing on its own, so the sign can
+    /// quote that walk's own distance and hexagons instead of a lifetime
+    /// total that has nothing to do with what is drawn.
+    var oneWalk: DesignPreviewData.Walk?
     @State private var section = PreviewSection.map
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .caption) private var railWidth: CGFloat = 52
@@ -182,6 +186,40 @@ struct EnamelMapScreen: View {
     @ViewBuilder
     private var readout: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let walk = oneWalk { oneWalkPlate(walk) } else { lifetimePlate }
+        }
+    }
+
+    /// What is on the map is one outing, so this is what the sign says.
+    private func oneWalkPlate(_ walk: DesignPreviewData.Walk) -> some View {
+        EnamelPlate {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("ONE WALK · \(walk.start.formatted(.dateTime.month(.abbreviated).day()))")
+                    .font(ReachFont.label(direction, size: 12))
+                    .tracking(1.8)
+                    .foregroundStyle(palette.inkOnSurfaceDim)
+                Text(Figures.distance(metres: walk.metres))
+                    .font(ReachFont.display(direction, size: 62))
+                    .foregroundStyle(palette.inkOnSurface)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .heroNumeral()
+                Text("\(Figures.count(walk.cells.count)) HEXAGONS")
+                    .font(ReachFont.label(direction, size: 11))
+                    .tracking(1.1)
+                    .foregroundStyle(palette.inkOnSurfaceDim)
+                    .padding(.top, 4)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("One walk, \(Figures.distance(metres: walk.metres)), \(walk.cells.count) hexagons")
+    }
+
+    @ViewBuilder
+    private var lifetimePlate: some View {
+        Group {
             if let latest = data.latest, data.totalCells > 0 {
                 EnamelPlate(fill: palette.support, keyline: palette.surface.opacity(0.85), corner: 6) {
                     Text("NEW · \(latest.hexagons) IN \(latest.neighborhood.uppercased())")
@@ -254,7 +292,7 @@ struct EnamelMapScreen: View {
         let lying = typeSize.isAccessibilitySize
         let layout = lying ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         return layout {
-            ForEach(PreviewSection.allCases) { item in
+            ForEach(PreviewSection.railStops) { item in
                 let active = item == section
                 Button {
                     section = item
@@ -274,7 +312,7 @@ struct EnamelMapScreen: View {
                 }
                 .buttonStyle(SignPress())
                 .accessibilityLabel(item.name)
-                if item != PreviewSection.allCases.last {
+                if item != PreviewSection.railStops.last {
                     // Pinned across the join: a divider free to grow would
                     // stretch the rail and the keyline would miss the plates.
                     Rectangle().fill(.white.opacity(0.35))
@@ -773,7 +811,7 @@ func distanceLine(_ progress: PreviewGeography.BoroughProgress, uppercased: Bool
 /// The three places a direction has to get you to. Stage 3 and 4 fill the
 /// last two in; for now the preview only draws Map and Boroughs.
 enum PreviewSection: String, CaseIterable, Identifiable {
-    case map, boroughs, you
+    case map, boroughs, you, settings, onboarding
 
     var id: String { rawValue }
 
@@ -782,6 +820,8 @@ enum PreviewSection: String, CaseIterable, Identifiable {
         case .map: return "Map"
         case .boroughs: return "Boroughs"
         case .you: return "You"
+        case .settings: return "Settings"
+        case .onboarding: return "Onboarding"
         }
     }
 
@@ -790,6 +830,685 @@ enum PreviewSection: String, CaseIterable, Identifiable {
         case .map: return "MAP"
         case .boroughs: return "BORO"
         case .you: return "YOU"
+        case .settings: return "SET"
+        case .onboarding: return "INTRO"
+        }
+    }
+
+    /// The three the rail carries. Settings lives behind You, and
+    /// onboarding is only ever seen once.
+    static let railStops: [PreviewSection] = [.map, .boroughs, .you]
+}
+
+// MARK: You
+
+/// What you have done, all of it, and the one thing worth showing anyone
+/// else.
+///
+/// The brief's rule for the shareable image is that it shows shapes and
+/// totals, never streets, never home, never a recent route — so the card
+/// is built from borough names and proportions and has no geometry in it
+/// at all. Nothing here can give away where anybody lives.
+struct EnamelYouScreen: View {
+    let data: DesignPreviewData
+    /// Opens Settings. The rail has three stops and Settings is not one of
+    /// them: it belongs behind the page about you.
+    var openSettings: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .body) private var valueColumn: CGFloat = 96
+    @State private var cardImage: Image?
+
+    private var hasWalked: Bool { data.totalCells > 0 }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                card
+                if hasWalked {
+                    shareRow
+                    table
+                    streetNames
+                }  else {
+                    invitation
+                }
+                settingsPlate
+            }
+            .padding(.bottom, 28)
+        }
+        .background(palette.canvas)
+        .task { cardImage = rendered() }
+    }
+
+    /// The card as a picture, drawn at three times its size so it holds up
+    /// wherever it is sent.
+    @MainActor
+    private func rendered() -> Image? {
+        let renderer = ImageRenderer(content:
+            card
+                .frame(width: 360)
+                .environment(\.colorScheme, .light))
+        renderer.scale = 3
+        return renderer.uiImage.map { Image(uiImage: $0) }
+    }
+
+    // MARK: The card
+
+    /// The thing you would show someone: one number, the five boroughs as
+    /// bars, and nothing that says where you have been.
+    private var card: some View {
+        EnamelPlate(corner: 10) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("REACH · NEW YORK")
+                    .font(ReachFont.label(direction, size: 11))
+                    .tracking(2.0)
+                    .foregroundStyle(palette.inkOnSurfaceDim)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(Figures.area(squareMetres: data.squareMetres).value)
+                        .font(ReachFont.display(direction, size: 66))
+                        .foregroundStyle(palette.inkOnSurface)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .heroNumeral()
+                    Text(Figures.area(squareMetres: data.squareMetres).symbol)
+                        .font(ReachFont.display(direction, size: 22, relativeTo: .title2))
+                        .foregroundStyle(palette.inkOnSurface.opacity(0.85))
+                        .fixedSize()
+                }
+                .padding(.top, 2)
+                Text("\(Figures.count(data.totalCells)) HEXAGONS WALKED")
+                    .font(ReachFont.label(direction, size: 11))
+                    .tracking(1.3)
+                    .foregroundStyle(palette.inkOnSurfaceDim)
+                    .padding(.bottom, 16)
+
+                ForEach(PreviewGeography.boroughs, id: \.id) { borough in
+                    bar(for: borough)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(Figures.area(squareMetres: data.squareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres"), \(Figures.count(data.totalCells)) hexagons")
+    }
+
+    private func bar(for borough: PreviewGeography.Borough) -> some View {
+        let walked = data.boroughs.first { $0.id == borough.id }
+        let fraction = walked.map { $0.fraction } ?? 0
+        return HStack(spacing: 10) {
+            Text(borough.abbreviation)
+                .font(ReachFont.label(direction, size: 11))
+                .tracking(1.2)
+                .foregroundStyle(palette.inkOnSurfaceDim)
+                .frame(width: 26, alignment: .leading)
+            GeometryReader { geometry in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(palette.inkOnSurface.opacity(0.16))
+                    Capsule()
+                        .fill(BoroughColor.color(for: borough.id))
+                        // Never nothing: a borough you have been in shows a
+                        // stub even at a hundredth of a percent, or a real
+                        // walk would read as having not happened.
+                        .frame(width: fraction > 0
+                               ? max(5, geometry.size.width * min(1, fraction * 6))
+                               : 0)
+                }
+            }
+            .frame(height: 7)
+            Text(walker(fraction))
+                .font(ReachFont.label(direction, size: 11))
+                .foregroundStyle(palette.inkOnSurfaceDim)
+                .monospacedDigit()
+                .frame(width: 54, alignment: .trailing)
+        }
+        .padding(.vertical, 5)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(borough.name), \(walker(fraction)) walked")
+    }
+
+    /// Two decimals below ten per cent: a mile of walking is hundredths of
+    /// a borough, and rounding it to zero is a lie about a real walk.
+    private func walker(_ fraction: Double) -> String {
+        fraction <= 0 ? "—" : "\(Figures.percent(fraction))%"
+    }
+
+    @ViewBuilder
+    private var shareRow: some View {
+        // The picture handed over is this card and nothing else: totals and
+        // bars, no geometry, so it cannot show a street, a route or where
+        // anybody lives.
+        if let cardImage {
+            ShareLink(item: cardImage,
+                      preview: SharePreview("Reach · New York", image: cardImage)) {
+                EnamelPlate(fill: palette.support, keyline: palette.surface.opacity(0.85),
+                            corner: 6) {
+                    Text("SHARE THE CARD")
+                        .font(ReachFont.label(direction, size: 12))
+                        .tracking(1.6)
+                        .foregroundStyle(Color(hex: 0x14201C))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                }
+                .modifier(SinkOnPress())
+            }
+            .buttonStyle(SignPress())
+            .padding(.horizontal, 16)
+            .padding(.top, 14)
+            .accessibilityLabel("Share the card. Totals only, no streets")
+        }
+    }
+
+    // MARK: All time
+
+    private var table: some View {
+        VStack(spacing: 0) {
+            heading("ALL TIME")
+            row("First walk", data.firstDay.map {
+                $0.formatted(.dateTime.month(.abbreviated).day().year())
+            } ?? "—", numeric: false)
+            row("Days with new ground", Figures.count(data.daysWithNewGround))
+            row("Best day", data.bestDay.map { Figures.count($0.hexagons) } ?? "—",
+                note: data.bestDay.map { $0.date.formatted(.dateTime.month(.abbreviated).day()) })
+            row("Boroughs stood in", "\(data.boroughsTouched) of 5")
+            row("Of the whole city", "\(Figures.percent(data.cityFraction))%")
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 24)
+    }
+
+    private func heading(_ text: String) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(text)
+                    .font(ReachFont.label(direction, size: 10))
+                    .tracking(1.4)
+                    .foregroundStyle(palette.inkDim)
+                Spacer()
+            }
+            .padding(.bottom, 7)
+            Rectangle().fill(palette.ink.opacity(0.75)).frame(height: 1.5)
+        }
+    }
+
+    private func row(_ name: String, _ value: String, note: String? = nil,
+                     numeric: Bool = true) -> some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(name)
+                    .font(ReachFont.body(16))
+                    .foregroundStyle(palette.ink)
+                if let note, !typeSize.isAccessibilitySize {
+                    Text(note)
+                        .font(ReachFont.label(direction, size: 10))
+                        .tracking(1.0)
+                        .foregroundStyle(palette.inkDim)
+                }
+                Spacer(minLength: 8)
+                Text(value)
+                    .font(ReachFont.display(direction, size: 17, relativeTo: .body))
+                    .foregroundStyle(palette.ink)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    // Numbers line up in a column; a date is not a number
+                    // and gets the room it needs rather than being wrapped
+                    // across two lines to keep a column that is not there.
+                    .frame(width: numeric && !typeSize.isAccessibilitySize ? valueColumn : nil,
+                           alignment: .trailing)
+            }
+            .padding(.vertical, 11)
+            Rectangle().fill(palette.hairline).frame(height: 0.5)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: Street Names
+
+    /// The collection, which Stage 4 fills in. Nothing is claimed as
+    /// earned: these are the shapes the plates will take, with the hint
+    /// each locked one shows and no invented counts.
+    private var streetNames: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading("STREET NAMES")
+            Text("Titles you keep, worked out on this phone. They arrive with Stage 4.")
+                .font(ReachFont.body(15))
+                .foregroundStyle(palette.inkDim)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 10)
+            ForEach(Self.hints, id: \.self) { hint in
+                HStack(spacing: 12) {
+                    EnamelPlate(fill: palette.canvas, keyline: palette.hairline, corner: 5) {
+                        Text("LOCKED")
+                            .font(ReachFont.label(direction, size: 9))
+                            .tracking(1.2)
+                            .foregroundStyle(palette.inkDim)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                    }
+                    Text(hint)
+                        .font(ReachFont.body(15))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 9)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Locked. \(hint)")
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 26)
+    }
+
+    private static let hints = [
+        "Keep going in one borough.",
+        "Stand in all five.",
+        "Walk the same street enough times that it knows you.",
+        "Go out when the city is quiet.",
+    ]
+
+    // MARK: Empty, and the way to Settings
+
+    private var invitation: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Nothing to show yet.")
+                .font(ReachFont.display(direction, size: 26, relativeTo: .title2))
+                .foregroundStyle(palette.ink)
+            Text("Walk out the door. This page fills in behind you, and the card becomes worth showing someone.")
+                .font(ReachFont.body(16))
+                .foregroundStyle(palette.inkDim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 26)
+    }
+
+    private var settingsPlate: some View {
+        Button {
+            openSettings?()
+        } label: {
+            EnamelPlate {
+                HStack {
+                    Text("SETTINGS")
+                        .font(ReachFont.label(direction, size: 13))
+                        .tracking(2.0)
+                        .foregroundStyle(palette.inkOnSurface)
+                    Spacer()
+                    Text("RECORDING · PERMISSIONS · PRIVACY")
+                        .font(ReachFont.label(direction, size: 9))
+                        .tracking(1.0)
+                        .foregroundStyle(palette.inkOnSurfaceDim)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+            }
+            .modifier(SinkOnPress())
+        }
+        .buttonStyle(SignPress())
+        .padding(.horizontal, 16)
+        .padding(.top, 28)
+        .accessibilityLabel("Settings. Recording, permissions and privacy")
+    }
+}
+
+// MARK: Settings
+
+/// Settings, with the Recording tab folded into it.
+///
+/// This is the one screen the brief lets be a list, because a list is what
+/// settings are. What is painted is the frame around it: a sign at the top,
+/// the direction's type, the direction's green on the switch. The
+/// diagnostics stay exactly as they were, battery log and all, because
+/// they are what the recorder gets debugged with.
+struct EnamelSettingsScreen: View {
+    @Binding var isRecording: Bool
+    var locationState: String
+    var motionState: String
+    var needsPermission: Bool
+    var fixesToday: Int
+    var metresToday: Double
+    var hexagons: Int
+    var log: [EnamelSettingsScreen.Entry]
+    var version: String
+    var openPermissions: (() -> Void)?
+    var close: (() -> Void)?
+
+    struct Entry: Identifiable {
+        let id: Int
+        let kind: String
+        let message: String
+        let date: Date
+        let battery: Double?
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                header
+                recordingPlate
+                group("PERMISSIONS") {
+                    line("Location", locationState)
+                    line("Motion & Fitness", motionState)
+                }
+                if needsPermission { permissionButton }
+                group("PRIVACY") {
+                    Text("Everything stays on this iPhone. No account, no servers, no analytics, and the app makes no network calls of its own.")
+                        .font(ReachFont.body(15))
+                        .foregroundStyle(palette.inkDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.vertical, 10)
+                }
+                group("TODAY") {
+                    line("Fixes recorded", Figures.count(fixesToday))
+                    line("Distance", Figures.distance(metres: metresToday))
+                    line("Hexagons, all time", Figures.count(hexagons))
+                }
+                group("DIAGNOSTICS") {
+                    if log.isEmpty {
+                        Text("Nothing logged yet.")
+                            .font(ReachFont.body(15))
+                            .foregroundStyle(palette.inkDim)
+                            .padding(.vertical, 10)
+                    }
+                    ForEach(log) { entry in
+                        logRow(entry)
+                    }
+                }
+                Text("Reach \(version)")
+                    .font(ReachFont.label(direction, size: 10))
+                    .tracking(1.2)
+                    .foregroundStyle(palette.inkDim)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 26)
+            }
+            .padding(.bottom, 30)
+        }
+        .background(palette.canvas)
+    }
+
+    private var header: some View {
+        HStack {
+            EnamelPlate {
+                Text("SETTINGS")
+                    .font(ReachFont.display(direction, size: 24, relativeTo: .title2))
+                    .tracking(1.5)
+                    .foregroundStyle(palette.inkOnSurface)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+            }
+            Spacer(minLength: 0)
+            if let close {
+                Button(action: close) {
+                    Text("DONE")
+                        .font(ReachFont.label(direction, size: 12))
+                        .tracking(1.6)
+                        .foregroundStyle(palette.ink)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                }
+                .accessibilityLabel("Close settings")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+    }
+
+    /// The one control that matters, given its own sign.
+    private var recordingPlate: some View {
+        EnamelPlate {
+            Toggle(isOn: $isRecording) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("RECORD WHERE I GO")
+                        .font(ReachFont.label(direction, size: 12))
+                        .tracking(1.5)
+                        .foregroundStyle(palette.inkOnSurface)
+                    Text(isRecording
+                         ? "Running in the background. GPS goes off when you stand still."
+                         : "Nothing is being recorded. Your map is kept.")
+                        .font(ReachFont.body(13))
+                        .foregroundStyle(palette.inkOnSurfaceDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .tint(palette.live)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 16)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+    }
+
+    private var permissionButton: some View {
+        Button { openPermissions?() } label: {
+            EnamelPlate(fill: palette.support, keyline: palette.surface.opacity(0.85), corner: 6) {
+                Text("OPEN IOS SETTINGS")
+                    .font(ReachFont.label(direction, size: 12))
+                    .tracking(1.6)
+                    .foregroundStyle(Color(hex: 0x14201C))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+            }
+            .modifier(SinkOnPress())
+        }
+        .buttonStyle(SignPress())
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+    }
+
+    @ViewBuilder
+    private func group<Content: View>(_ title: String,
+                                      @ViewBuilder content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text(title)
+                    .font(ReachFont.label(direction, size: 10))
+                    .tracking(1.4)
+                    .foregroundStyle(palette.inkDim)
+                Spacer()
+            }
+            .padding(.bottom, 7)
+            Rectangle().fill(palette.ink.opacity(0.75)).frame(height: 1.5)
+            content()
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 24)
+    }
+
+    private func line(_ name: String, _ value: String) -> some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(name)
+                    .font(ReachFont.body(16))
+                    .foregroundStyle(palette.ink)
+                Spacer(minLength: 8)
+                Text(value)
+                    .font(ReachFont.display(direction, size: 16, relativeTo: .body))
+                    .foregroundStyle(palette.ink)
+                    .monospacedDigit()
+            }
+            .padding(.vertical, 11)
+            Rectangle().fill(palette.hairline).frame(height: 0.5)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func logRow(_ entry: Entry) -> some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(entry.kind.uppercased())
+                    .font(ReachFont.label(direction, size: 10))
+                    .tracking(1.2)
+                    .foregroundStyle(palette.ink)
+                    .frame(width: 92, alignment: .leading)
+                Text(entry.message)
+                    .font(ReachFont.body(14))
+                    .foregroundStyle(palette.inkDim)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 6)
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(entry.date.formatted(.dateTime.hour().minute()))
+                        .font(ReachFont.label(direction, size: 10))
+                        .foregroundStyle(palette.inkDim)
+                        .monospacedDigit()
+                    if let battery = entry.battery {
+                        Text("\(Int((battery * 100).rounded()))%")
+                            .font(ReachFont.label(direction, size: 10))
+                            .foregroundStyle(palette.inkDim)
+                            .monospacedDigit()
+                    }
+                }
+            }
+            .padding(.vertical, 9)
+            Rectangle().fill(palette.hairline).frame(height: 0.5)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: Onboarding
+
+/// The four pages before the map, restyled as signs.
+///
+/// Every word of the Always-location and Motion explanations is kept: they
+/// are the reason the permission prompts make sense, and nothing about the
+/// look is worth losing them for. What changes is the frame — a sign with
+/// the page's title on it, a painted rule under it, and the two buttons as
+/// plates instead of a tinted capsule and a grey link.
+struct EnamelOnboardingPage: View {
+    enum Step: String, CaseIterable, Identifiable {
+        case welcome, location, motion, privacy
+        var id: String { rawValue }
+    }
+
+    let step: Step
+    /// 1 to 4, shown as painted studs rather than dots.
+    var page: Int = 1
+    var pages: Int = 4
+    var primary: String = "Continue"
+    var secondary: String?
+    var onPrimary: (() -> Void)?
+    var onSecondary: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    plate
+                    ForEach(Array(Self.paragraphs(step).enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(ReachFont.body(17))
+                            .foregroundStyle(palette.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.top, 16)
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .padding(.bottom, 24)
+            }
+            Spacer(minLength: 0)
+            studs
+            buttons
+        }
+        .background(palette.canvas)
+    }
+
+    private var plate: some View {
+        EnamelPlate(corner: 10) {
+            Text(Self.title(step))
+                .font(ReachFont.display(direction, size: 30, relativeTo: .largeTitle))
+                .foregroundStyle(palette.inkOnSurface)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Four studs, the current one painted. Not dots under a carousel:
+    /// they look like the fixings on a sign, and the filled one is also
+    /// wider, so it is never colour alone.
+    private var studs: some View {
+        HStack(spacing: 8) {
+            ForEach(1...pages, id: \.self) { index in
+                Capsule()
+                    .fill(index == page ? palette.signature : palette.hairline)
+                    .frame(width: index == page ? 22 : 8, height: 8)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.bottom, 14)
+        .accessibilityElement()
+        .accessibilityLabel("Page \(page) of \(pages)")
+    }
+
+    private var buttons: some View {
+        VStack(spacing: 10) {
+            Button { onPrimary?() } label: {
+                EnamelPlate(fill: palette.surface, corner: 8) {
+                    Text(primary.uppercased())
+                        .font(ReachFont.label(direction, size: 14))
+                        .tracking(1.8)
+                        .foregroundStyle(palette.inkOnSurface)
+                        .padding(.vertical, 17)
+                        .frame(maxWidth: .infinity)
+                }
+                .modifier(SinkOnPress())
+            }
+            .buttonStyle(SignPress())
+
+            if let secondary {
+                Button { onSecondary?() } label: {
+                    Text(secondary)
+                        .font(ReachFont.body(16))
+                        .foregroundStyle(palette.inkDim)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.bottom, 10)
+    }
+
+    static func title(_ step: Step) -> String {
+        switch step {
+        case .welcome: return "See how much of New York you've explored"
+        case .location: return "Location, all the time"
+        case .motion: return "Motion & Fitness"
+        case .privacy: return "Your map stays yours"
+        }
+    }
+
+    static func paragraphs(_ step: Step) -> [String] {
+        switch step {
+        case .welcome:
+            return [
+                "Reach quietly records where you go and paints it onto a map of the city, so you can see the streets you know and the blank spots you haven't been to yet.",
+                "Carry your phone as usual. There's nothing to start or stop.",
+            ]
+        case .location:
+            return [
+                "To fill in your map without you opening the app, Reach needs to use your location in the background. iOS calls this \"Always\" access.",
+                "Choose \"Allow While Using App\" first. iOS will then ask whether to \"Change to Always Allow\". Choose that too.",
+                "To save battery, Reach turns GPS off whenever you're standing still and only turns it back on when you move.",
+                "With \"While Using\" only, your map only fills in while Reach is open on screen.",
+            ]
+        case .motion:
+            return [
+                "Motion data lets Reach tell walking from riding, and notice when you've stopped so it can switch GPS off sooner.",
+                "It's processed on your iPhone and never leaves it.",
+            ]
+        case .privacy:
+            return [
+                "Reach has no account, no servers and no analytics. Your location history is never sent to us or anyone else.",
+                "It's stored on this iPhone, and included in your iPhone's own encrypted backups so it survives moving to a new phone.",
+                "You can pause recording at any time from Settings.",
+            ]
         }
     }
 }
