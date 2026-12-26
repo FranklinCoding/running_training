@@ -1,0 +1,17 @@
+// Base build settings for the Reach app target.
+//
+// Signing is deliberately NOT stored in project.yml, because `xcodegen
+// generate` rewrites Reach.xcodeproj from scratch and would wipe whatever you
+// picked in Xcode's Signing & Capabilities tab.
+//
+// Defaults come first, then Local.xcconfig overrides them if it exists.
+// `#include?` (with the question mark) is the optional form: a fresh clone
+// without a Local.xcconfig still generates and builds for the simulator.
+
+REACH_BUNDLE_ID = com.example.reach.app
+REACH_DEVELOPMENT_TEAM =
+
+#include? "../Local.xcconfig"
+
+PRODUCT_BUNDLE_IDENTIFIER = $(REACH_BUNDLE_ID)
+DEVELOPMENT_TEAM = $(REACH_DEVELOPMENT_TEAM)

@@ -1,0 +1,19 @@
+// Copy to Local.xcconfig (one directory up from Config/, i.e. the repo root)
+// and fill in your own values:
+//
+//     cp Local.xcconfig.example Local.xcconfig
+//
+// Local.xcconfig is git-ignored. Yours stays on your machine; a team ID is
+// personal, and this repository is public.
+//
+// Find your team ID in Xcode: Settings > Accounts > your Apple ID > Manage
+// Certificates, or on the Signing & Capabilities tab of the Reach target.
+// A free Apple ID works; you get a personal team.
+//
+// REACH_BUNDLE_ID must stay the same every time you install over an existing
+// copy. iOS keys an app's container to its bundle identifier, so changing it
+// gives you a second, empty Reach rather than an update, and your recorded
+// history stays locked in the old one.
+
+REACH_DEVELOPMENT_TEAM = ABCDE12345
+REACH_BUNDLE_ID = com.example.reach.app

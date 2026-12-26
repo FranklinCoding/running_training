@@ -12,7 +12,6 @@ settings:
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
-    DEVELOPMENT_TEAM: ""   # set your team in Xcode (Signing & Capabilities)
 
 packages:
   ReachCore:
@@ -31,9 +30,13 @@ targets:
         buildPhase: none
     dependencies:
       - package: ReachCore
+    # Signing and the bundle ID live here, not in this file, so regenerating
+    # the project never wipes them. See Local.xcconfig.example.
+    configFiles:
+      Debug: Config/Reach.xcconfig
+      Release: Config/Reach.xcconfig
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.reach.app
         INFOPLIST_FILE: Reach/Resources/Info.plist
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
