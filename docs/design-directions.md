@@ -184,6 +184,59 @@ on a map by parks. The keyline and the show-through are what keep it legible,
 and both would need testing against a year of data in bright sun, not just in
 a simulator.
 
+## Chosen: Enamel, with six changes
+
+Enamel was picked on 2025-12-26. Six things were wrong with it as shown, and
+all six are fixed in this commit.
+
+**1. The paint hid the city.** The first version was a flat sheet of green:
+Flatbush Avenue disappeared under it. The obvious fix — a blend mode, so the
+green multiplies with the streets below — does not work. MapKit draws
+overlays into their own layer and composites that over the map, so a blend
+mode blends against the other overlays, not against the city, and the result
+is an opaque sheet with no streets at all. Straight alpha is the only thing
+that composites against the map.
+
+So the paint is now **tiles and grout**. Each hexagon is drawn a little
+smaller than it is, leaving a hairline of city between every pair: the street
+grid, the street names and the water read straight through the lattice, and a
+regular hexagonal weave cannot be mistaken for the soft blob of a park. A
+union keyline runs round the whole explored area, drawn by stroking the
+outline and then clearing the inside, so only the outer half of the stroke
+survives. Deep green by day, cream by night — a white keyline is invisible on
+a light map, whatever it does on the sign itself.
+
+**2. Yellow means new, and nothing else.** It was also on the selected Map
+button, on the recording lamp and on the nearest blank. Now: the recording
+lamp is a white bulb, filled and glowing while recording, hollow when
+stopped. The selected rail plate is a reverse cut — cream field, green
+letters — which is how a real sign marks the one you are on. The nearest
+blank is the same reverse cut, since it is a destination, not news. Yellow is
+left with two jobs: the "NEW · n IN X" plate, and wet paint on the map.
+
+**3. Apple's logo and Legal link.** The bottom bar measures itself with a
+preference key and hands its height to the map as `layoutMargins.bottom`, so
+MapKit moves its own furniture above the sign instead of being covered by it.
+
+**4. The borough page leads with a picture.** The stack of plates is gone.
+The page is now one drawing of the ground you have covered — the same enamel
+tiles, no map under them — then one number, then one table. `ExploredShape`
+takes an optional borough outline; when Stage 3 brings the real NTA
+boundaries, the tiles sit inside the true shape of the borough and the
+silhouette does the framing.
+
+**5. Countdown's alignment, in the list.** Neighbourhood left in the reading
+face, hexagons and percentage right-aligned on fixed columns in tabular
+figures, under a ruled header. Nothing shifts as the numbers change.
+
+**6. Touch.** Sign plates sink: scale down, shadow collapses, top edge
+darkens, with a rigid tap on touch-down rather than on release — the knock
+of metal going into its fixing. And new ground paints itself in: each cell
+arrives as a fleck of yellow that grows to full size and cools to green,
+staggered in the order you walked them, so the paint runs along your path.
+The run is capped at a second and a half however many cells arrive at once,
+and Reduce Motion turns the stagger off entirely.
+
 ## Not done yet
 
 - The borough numbers are provisional. `PreviewGeography` divides a borough's
@@ -192,7 +245,9 @@ a simulator.
   Areas, water and airports and cemeteries excluded.
 - Only Map and the borough page are drawn. You, Settings, onboarding and the
   app icon follow once a direction is chosen.
-- The motion the brief asks for — hexagons filling in along the path you
-  walked, a borough lifting out of the city — is specified but not built.
+- Hexagons filling in along the path you walked is built; a borough lifting
+  out of the city is not.
+- Countdown and Atlas are still in the tree. They come out once Enamel is
+  signed off.
 - VoiceOver labels are written on every element in all three, but have not
   been driven end to end with VoiceOver running.

@@ -18,7 +18,10 @@ struct DesignPreviewScreen: View {
         let direction: DesignDirection
         let section: PreviewSection
         let boroughID: String
-        var id: String { direction.rawValue + section.rawValue + boroughID }
+        /// Opens the map with the last stretch of new ground held back, then
+        /// paints it in along the path a second later.
+        var replay: Bool = false
+        var id: String { direction.rawValue + section.rawValue + boroughID + (replay ? "+" : "") }
     }
 
     private var selectedBorough: String {
@@ -53,6 +56,13 @@ struct DesignPreviewScreen: View {
                         shown = Shown(direction: direction, section: .map, boroughID: selectedBorough)
                     }
                     .accessibilityIdentifier("\(direction.rawValue)-map")
+                    if direction == .enamel {
+                        Button("Map, painting the last walk in") {
+                            shown = Shown(direction: direction, section: .map,
+                                          boroughID: selectedBorough, replay: true)
+                        }
+                        .accessibilityIdentifier("\(direction.rawValue)-replay")
+                    }
                     Button("Borough page") {
                         shown = Shown(direction: direction, section: .boroughs, boroughID: selectedBorough)
                     }
@@ -85,13 +95,40 @@ struct DesignScreenHost: View {
     let coverage: CoverageModel
     let isRecording: Bool
     let close: () -> Void
+    /// Holds everything but the last walk, until the last walk is added.
+    @State private var replay: CoverageModel?
 
     private var progress: PreviewGeography.BoroughProgress? {
         data.borough(shown.boroughID)
     }
 
+    /// What the map draws: the real test coverage, or the replay.
+    private var shownCoverage: CoverageModel { replay ?? coverage }
+
     var body: some View {
         content
+            .task(id: shown.id) {
+                guard shown.replay else { return }
+                // The store is read on appear, which can land after this
+                // does; wait for it rather than giving up.
+                var waited = 0
+                while data.replayCells.isEmpty, waited < 60, !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    waited += 1
+                }
+                guard !data.replayCells.isEmpty else { return }
+
+                // Loops, so the animation can be watched more than once
+                // without relaunching. This is the preview harness; the real
+                // map paints new ground in once, as you walk it.
+                while !Task.isCancelled {
+                    let held = CoverageModel(cells: data.restCells)
+                    replay = held
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    held.add(data.replayCells)
+                    try? await Task.sleep(nanoseconds: 4_000_000_000)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 Button(action: close) {
                     Color.white.opacity(0.001)
@@ -107,13 +144,16 @@ struct DesignScreenHost: View {
     private var content: some View {
         switch (shown.direction, shown.section) {
         case (.enamel, .map):
-            EnamelMapScreen(data: data, coverage: coverage, isRecording: isRecording)
+            EnamelMapScreen(data: data, coverage: shownCoverage, isRecording: isRecording)
         case (.countdown, .map):
             CountdownMapScreen(data: data, coverage: coverage, isRecording: isRecording)
         case (.atlas, .map):
             AtlasMapScreen(data: data, coverage: coverage, isRecording: isRecording)
         case (.enamel, _):
-            if let progress { EnamelBoroughScreen(progress: progress) } else { missing }
+            if let progress {
+                EnamelBoroughScreen(progress: progress,
+                                    cells: data.cellsByBorough[progress.id] ?? [])
+            } else { missing }
         case (.countdown, _):
             if let progress { CountdownBoroughScreen(progress: progress) } else { missing }
         case (.atlas, _):
@@ -148,13 +188,15 @@ struct DesignScreenHost: View {
 struct DesignPreviewRequest {
     let direction: DesignDirection
     let section: PreviewSection
+    var replay = false
 
     static func fromDefaults() -> DesignPreviewRequest? {
         guard let raw = UserDefaults.standard.string(forKey: "designPreview") else { return nil }
         let parts = raw.split(separator: "-")
-        guard parts.count == 2, let direction = DesignDirection(rawValue: String(parts[0])) else { return nil }
+        guard parts.count >= 2, let direction = DesignDirection(rawValue: String(parts[0])) else { return nil }
         return DesignPreviewRequest(direction: direction,
-                                    section: parts[1] == "map" ? .map : .boroughs)
+                                    section: parts[1] == "map" ? .map : .boroughs,
+                                    replay: parts.count > 2 && parts[2] == "replay")
     }
 }
 
@@ -167,7 +209,8 @@ struct DesignPreviewStandalone: View {
     var body: some View {
         DesignScreenHost(shown: .init(direction: request.direction,
                                       section: request.section,
-                                      boroughID: data.busiestBorough?.id ?? PreviewGeography.brooklyn.id),
+                                      boroughID: data.busiestBorough?.id ?? PreviewGeography.brooklyn.id,
+                                      replay: request.replay),
                          data: data,
                          coverage: testMode.coverage,
                          isRecording: recorder.isRunning,

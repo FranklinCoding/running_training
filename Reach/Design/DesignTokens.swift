@@ -258,6 +258,8 @@ enum Haptics {
         case newHexagon
         /// A Street Name unlocked. Heavier, and rarer.
         case newTitle
+        /// A sign plate going down under your thumb: short and hard.
+        case sign
     }
 
     static func play(_ event: Event) {
@@ -268,6 +270,8 @@ enum Haptics {
             UIImpactFeedbackGenerator(style: .rigid).impactOccurred(intensity: 0.7)
         case .newTitle:
             UINotificationFeedbackGenerator().notificationOccurred(.success)
+        case .sign:
+            UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
         }
     }
 }

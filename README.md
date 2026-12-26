@@ -134,7 +134,15 @@ Two things worth knowing:
 
 For screenshots on a machine with no Simulator.app, launching with
 `-designPreview enamel-map` (or `countdown-borough`, and so on) opens the app
-straight into that one screen, with no tab bar and no harness chrome.
+straight into that one screen, with no tab bar and no harness chrome. Add
+`-replay`, as in `enamel-map-replay`, to hold the last stretch of walking back
+and paint it in on a loop, which is the only way to watch the animation
+without going outside.
+
+Enamel is the chosen direction. What changed when it was picked — the paint
+that lets the city through, what yellow is allowed to mean, the borough page
+built around one drawing, and the two bits of motion — is written up in
+`docs/design-directions.md`.
 
 ## Simulating walks
 

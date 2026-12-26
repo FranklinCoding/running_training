@@ -9,6 +9,10 @@ final class HexOverlay: NSObject, MKOverlay, @unchecked Sendable {
         let cell: H3Cell
         let points: [MKMapPoint]
         let bounds: MKMapRect
+        /// When this cell starts painting itself in, on the media timeline.
+        /// Zero for everything that was already on the map when it opened,
+        /// so only cells arriving while you watch are animated.
+        let paintedAt: CFTimeInterval
     }
 
     private struct BucketKey: Hashable {
@@ -27,24 +31,37 @@ final class HexOverlay: NSObject, MKOverlay, @unchecked Sendable {
     private let lock = NSLock()
     private var buckets: [BucketKey: [Hex]] = [:]
     private var known: Set<H3Cell> = []
+    private var paintingUntil: CFTimeInterval?
+
+    /// How long one cell takes to go from first fleck of paint to settled.
+    static let paintDuration: CFTimeInterval = 1.2
 
     /// Adds cells and returns the area that needs redrawing.
+    ///
+    /// `stagger` is the gap between one cell starting to paint and the next.
+    /// Cells arrive in the order they were walked, so a non-zero stagger
+    /// paints the new ground in along the path rather than all at once.
     @discardableResult
-    func add(_ cells: [H3Cell]) -> MKMapRect {
-        let hexes: [Hex] = cells.compactMap { cell in
+    func add(_ cells: [H3Cell], stagger: TimeInterval = 0) -> MKMapRect {
+        let start = stagger > 0 ? CACurrentMediaTime() : 0
+        let hexes: [Hex] = cells.enumerated().compactMap { index, cell in
             let points = H3.boundary(of: cell).map {
                 MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude))
             }
             guard points.count >= 3 else { return nil }
             let xs = points.map(\.x), ys = points.map(\.y)
             let bounds = MKMapRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
-            return Hex(cell: cell, points: points, bounds: bounds)
+            return Hex(cell: cell, points: points, bounds: bounds,
+                       paintedAt: stagger > 0 ? start + Double(index) * stagger : 0)
         }
         return lock.withLock {
             var dirty = MKMapRect.null
             for hex in hexes where known.insert(hex.cell).inserted {
                 buckets[Self.bucket(for: MKMapPoint(x: hex.bounds.midX, y: hex.bounds.midY)), default: []].append(hex)
                 dirty = dirty.union(hex.bounds)
+                if hex.paintedAt > 0 {
+                    paintingUntil = max(paintingUntil ?? 0, hex.paintedAt + Self.paintDuration)
+                }
             }
             return dirty
         }
@@ -63,6 +80,17 @@ final class HexOverlay: NSObject, MKOverlay, @unchecked Sendable {
                 }
             }
             return result
+        }
+    }
+
+    /// Whether anything is still painting itself in, so the map knows
+    /// whether it needs to keep redrawing.
+    var isPainting: Bool {
+        lock.withLock {
+            guard let until = paintingUntil else { return false }
+            if CACurrentMediaTime() < until { return true }
+            paintingUntil = nil
+            return false
         }
     }
 

@@ -9,8 +9,10 @@ import ReachCore
 /// enamel paint, an LED board, ink on paper.
 struct MapTreatment {
     enum Paint {
-        /// A solid painted plate with a keyline, like a street sign.
-        case enamel(fill: UIColor, keyline: UIColor)
+        /// Paint, not a sticker: the green is blended into the map so the
+        /// street network, the block shapes and Apple's own street names
+        /// read straight through it. A keyline runs round the outside.
+        case enamel(EnamelPaint)
         /// One lit dot per hexagon, which merges into a shape when zoomed out.
         case board(dot: UIColor, glow: UIColor)
         /// Ink wash with hatching over it, like a printed map.
@@ -22,14 +24,26 @@ struct MapTreatment {
     /// Laid over the whole map to pull it towards the direction's paper.
     var wash: UIColor
     var washAlpha: CGFloat
+    /// Below the labels, so street names stay Apple's own crisp white, or
+    /// above them.
+    var level: MKOverlayLevel = .aboveLabels
+    /// Muted hides the city under the paint; the default keeps the street
+    /// network drawn strongly enough to read through it.
+    var emphasis: MKStandardMapConfiguration.EmphasisStyle = .muted
     var paint: Paint
 
     static func enamel(dark: Bool) -> MapTreatment {
         MapTreatment(dark: dark,
-                     wash: dark ? UIColor(hex: 0x070C0A) : UIColor(hex: 0xF2EFE6),
-                     washAlpha: dark ? 0.55 : 0.50,
-                     paint: .enamel(fill: UIColor(hex: 0x0E4A38).withAlphaComponent(0.92),
-                                    keyline: UIColor.white.withAlphaComponent(0.65)))
+                     wash: dark ? UIColor(hex: 0x0B1512) : UIColor(hex: 0xEFEBDF),
+                     // Light enough that the street network survives: the
+                     // wash is there to take the colour out of Apple's parks
+                     // and motorways, not to erase the city.
+                     // Enough to knock Apple's parks and motorways back so
+                     // the only strong colour left is where you walked.
+                     washAlpha: dark ? 0.24 : 0.34,
+                     level: .aboveRoads,
+                     emphasis: .default,
+                     paint: .enamel(dark ? .night : .day))
     }
 
     static func countdown(dark: Bool) -> MapTreatment {
@@ -60,6 +74,41 @@ struct MapTreatment {
         case .atlas: return .atlas(dark: dark)
         }
     }
+}
+
+/// Enamel paint.
+///
+/// MapKit draws overlays into their own layer and composites that over the
+/// map, so a Core Graphics blend mode in here blends against the other
+/// overlays, not against the city: anything but straight alpha turns into an
+/// opaque sheet and the streets disappear. So the paint is a translucent
+/// coat, thin enough that the street network and the block shapes show
+/// through it, and Apple's own street names are drawn on top of it because
+/// the overlay sits below the label level.
+struct EnamelPaint {
+    /// The coat itself, already carrying its alpha.
+    var coat: UIColor
+    /// Round the outside of the whole painted shape.
+    var keyline: UIColor
+    /// The hexagon grid, close up.
+    var grid: UIColor
+    /// Wet paint: what a cell looks like the moment you reach it. This is
+    /// the one place yellow is allowed, and it means the same thing here as
+    /// everywhere else — something new.
+    var fresh: UIColor
+
+    static let day = EnamelPaint(coat: UIColor(hex: 0x0E5240).withAlphaComponent(0.84),
+                                 // Dark on a light map: a white keyline is
+                                 // invisible out here, whatever it does on
+                                 // the sign itself.
+                                 keyline: UIColor(hex: 0x0A3729).withAlphaComponent(0.92),
+                                 grid: UIColor.white.withAlphaComponent(0.22),
+                                 fresh: UIColor(hex: 0xF2B705).withAlphaComponent(0.95))
+
+    static let night = EnamelPaint(coat: UIColor(hex: 0x1C8A67).withAlphaComponent(0.80),
+                                   keyline: UIColor(hex: 0xF4F1E8).withAlphaComponent(0.92),
+                                   grid: UIColor(hex: 0xF4F1E8).withAlphaComponent(0.20),
+                                   fresh: UIColor(hex: 0xF2B705).withAlphaComponent(0.95))
 }
 
 /// Covers the whole map so Apple's colours sink towards the direction's own.
@@ -97,19 +146,62 @@ final class StyledHexRenderer: MKOverlayRenderer {
         guard !hexes.isEmpty else { return }
         let unit = 1 / Double(zoomScale)
 
+        // Cells still painting themselves in are drawn separately, and ones
+        // whose turn has not come yet are not drawn at all.
+        let now = CACurrentMediaTime()
+        var settled: [HexOverlay.Hex] = []
+        var wet: [(HexOverlay.Hex, Double)] = []
+        for hex in hexes {
+            guard hex.paintedAt > 0 else { settled.append(hex); continue }
+            let progress = (now - hex.paintedAt) / HexOverlay.paintDuration
+            if progress >= 1 { settled.append(hex) } else if progress > 0 { wet.append((hex, progress)) }
+        }
+
         switch paint {
-        case let .enamel(fill, keyline):
-            let path = outline(of: hexes)
+        case let .enamel(paint):
+            let path = outline(of: settled)
+
+            // The keyline is stroked first and then painted over, which
+            // leaves only its outer half showing: a line round the whole
+            // painted shape without working out its union. Two screen points
+            // wide at every zoom, so explored ground never reads as a park,
+            // however far out you are.
             context.addPath(path)
-            context.setFillColor(fill.cgColor)
+            context.setStrokeColor(paint.keyline.cgColor)
+            context.setLineWidth(2.0 * unit)
+            context.setLineJoin(.round)
+            context.strokePath()
+
+            // Then everything inside the shape is cleared again, which
+            // leaves only the outer half of that stroke: one line round the
+            // whole painted area, without having to work out its union, and
+            // without the stroke filling in the grout between the tiles.
+            context.saveGState()
+            context.setBlendMode(.clear)
+            context.addPath(path)
             context.fillPath()
-            // The keyline only exists close up; from the city it would turn
-            // the whole shape into a grey mesh.
-            if unit < 2.2 {
-                context.addPath(path)
-                context.setStrokeColor(keyline.cgColor)
-                context.setLineWidth(0.6 * unit)
-                context.strokePath()
+            context.restoreGState()
+
+            // Tiles with grout between them, not one flat sheet. Each cell
+            // is drawn a little smaller than it is, so a thin line of the
+            // city shows between every pair: the street network reads
+            // straight through the lattice, and a regular hexagonal weave is
+            // nothing like the solid blob of a park.
+            context.addPath(tiles(of: settled, unit: unit))
+            context.setFillColor(paint.coat.cgColor)
+            context.fillPath()
+
+            // Ground reached while you are watching paints itself in, one
+            // cell after the next in the order you walked them: a fleck of
+            // yellow that grows to the size of the cell and then cools to
+            // green.
+            for (hex, progress) in wet {
+                let grown = min(1, progress / 0.34)
+                let eased = 1 - pow(1 - grown, 3)
+                let cooled = max(0, (progress - 0.3) / 0.7)
+                context.addPath(tiles(of: [hex], unit: unit, extraScale: 0.25 + 0.75 * eased))
+                context.setFillColor(Self.mix(paint.fresh, paint.coat, cooled).cgColor)
+                context.fillPath()
             }
 
         case let .board(dot, glow):
@@ -157,6 +249,39 @@ final class StyledHexRenderer: MKOverlayRenderer {
         }
     }
 
+    /// Every cell shrunk towards its own centre by a hairline, so the gaps
+    /// between them show the map. The gap is in screen points, so it looks
+    /// the same at every zoom, and it is capped as a fraction of the cell so
+    /// that from across the city the tiles close up into one shape.
+    /// Blends two colours, for a cell cooling from fresh paint to enamel.
+    static func mix(_ a: UIColor, _ b: UIColor, _ t: Double) -> UIColor {
+        var ar: CGFloat = 0, ag: CGFloat = 0, ab: CGFloat = 0, aa: CGFloat = 0
+        var br: CGFloat = 0, bg: CGFloat = 0, bb: CGFloat = 0, ba: CGFloat = 0
+        a.getRed(&ar, green: &ag, blue: &ab, alpha: &aa)
+        b.getRed(&br, green: &bg, blue: &bb, alpha: &ba)
+        let f = CGFloat(min(1, max(0, t)))
+        return UIColor(red: ar + (br - ar) * f, green: ag + (bg - ag) * f,
+                       blue: ab + (bb - ab) * f, alpha: aa + (ba - aa) * f)
+    }
+
+    private func tiles(of hexes: [HexOverlay.Hex], unit: Double, extraScale: Double = 1) -> CGPath {
+        let path = CGMutablePath()
+        for hex in hexes {
+            let points = hex.points.map { point(for: $0) }
+            let centre = point(for: MKMapPoint(x: hex.bounds.midX, y: hex.bounds.midY))
+            let radius = rect(for: hex.bounds).width / 2
+            guard radius > 0 else { continue }
+            let gap = min(0.9 * unit, radius * 0.22)
+            let scale = max(0.55, 1 - gap / radius) * extraScale
+            path.addLines(between: points.map {
+                CGPoint(x: centre.x + ($0.x - centre.x) * scale,
+                        y: centre.y + ($0.y - centre.y) * scale)
+            })
+            path.closeSubpath()
+        }
+        return path
+    }
+
     private func outline(of hexes: [HexOverlay.Hex]) -> CGPath {
         let path = CGMutablePath()
         for hex in hexes {
@@ -187,7 +312,8 @@ struct DesignMapView: UIViewRepresentable {
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
         map.delegate = context.coordinator
-        let configuration = MKStandardMapConfiguration(elevationStyle: .flat, emphasisStyle: .muted)
+        let configuration = MKStandardMapConfiguration(elevationStyle: .flat,
+                                                      emphasisStyle: treatment.emphasis)
         configuration.pointOfInterestFilter = .excludingAll
         map.preferredConfiguration = configuration
         map.showsCompass = false
@@ -195,8 +321,9 @@ struct DesignMapView: UIViewRepresentable {
         map.showsUserLocation = false
         map.overrideUserInterfaceStyle = treatment.dark ? .dark : .light
         map.setRegion(region, animated: false)
-        map.addOverlay(context.coordinator.wash, level: .aboveLabels)
-        map.addOverlay(overlay, level: .aboveLabels)
+        map.addOverlay(context.coordinator.wash, level: treatment.level)
+        map.addOverlay(overlay, level: treatment.level)
+        context.coordinator.shown = overlay
         context.coordinator.treatment = treatment
         context.coordinator.revision = revision
         map.layoutMargins.bottom = bottomInset
@@ -206,13 +333,23 @@ struct DesignMapView: UIViewRepresentable {
     func updateUIView(_ map: MKMapView, context: Context) {
         map.overrideUserInterfaceStyle = treatment.dark ? .dark : .light
         map.layoutMargins.bottom = bottomInset
-        if context.coordinator.treatment?.washAlpha != treatment.washAlpha
-            || context.coordinator.revision != revision {
+        // A different overlay object means a different set of cells — the
+        // replay hands over one with the last walk held back — so swap it
+        // rather than redrawing the old one.
+        if context.coordinator.shown !== overlay
+            || context.coordinator.treatment?.washAlpha != treatment.washAlpha {
             context.coordinator.treatment = treatment
-            context.coordinator.revision = revision
-            map.removeOverlay(overlay)
-            map.addOverlay(overlay, level: .aboveLabels)
+            if let previous = context.coordinator.shown { map.removeOverlay(previous) }
+            context.coordinator.shown = overlay
+            map.addOverlay(overlay, level: treatment.level)
         }
+        if context.coordinator.revision != revision {
+            context.coordinator.revision = revision
+            // Redraw rather than re-add: taking the overlay off the map
+            // would throw away the renderer, and with it any wet paint.
+            context.coordinator.redraw()
+        }
+        if overlay.isPainting { context.coordinator.keepPainting(overlay) }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(treatment: treatment) }
@@ -221,9 +358,36 @@ struct DesignMapView: UIViewRepresentable {
         let wash = WashOverlay()
         var treatment: MapTreatment?
         var revision = 0
+        /// The overlay currently on the map, to notice a swap.
+        var shown: HexOverlay?
+        private weak var hexRenderer: MKOverlayRenderer?
+        private weak var painting: HexOverlay?
+        private var link: CADisplayLink?
 
         init(treatment: MapTreatment) {
             self.treatment = treatment
+        }
+
+        deinit { link?.invalidate() }
+
+        func redraw() { hexRenderer?.setNeedsDisplay() }
+
+        /// Runs only while there is wet paint on the map, then stops.
+        func keepPainting(_ overlay: HexOverlay) {
+            painting = overlay
+            guard link == nil else { return }
+            let link = CADisplayLink(target: self, selector: #selector(tick))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+        }
+
+        @objc private func tick() {
+            guard let painting, painting.isPainting else {
+                link?.invalidate()
+                link = nil
+                return
+            }
+            hexRenderer?.setNeedsDisplay()
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -231,8 +395,11 @@ struct DesignMapView: UIViewRepresentable {
             if overlay is WashOverlay {
                 return WashRenderer(overlay: overlay, color: treatment.wash, alpha: treatment.washAlpha)
             }
-            if overlay is HexOverlay {
-                return StyledHexRenderer(overlay: overlay, paint: treatment.paint)
+            if let hexes = overlay as? HexOverlay {
+                let renderer = StyledHexRenderer(overlay: overlay, paint: treatment.paint)
+                hexRenderer = renderer
+                if hexes.isPainting { keepPainting(hexes) }
+                return renderer
             }
             return MKOverlayRenderer(overlay: overlay)
         }

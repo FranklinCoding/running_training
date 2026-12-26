@@ -29,6 +29,13 @@ final class DesignPreviewData {
     /// Cell centres per borough, for drawing a borough as a printed figure
     /// rather than as map tiles.
     private(set) var centresByBorough: [String: [GeoCoordinate]] = [:]
+    /// The cells themselves, for drawing their real hexagon outlines.
+    private(set) var cellsByBorough: [String: [H3Cell]] = [:]
+    /// The most recently reached ground, in the order it was reached, so it
+    /// can be painted back in along the path for a look at the animation.
+    private(set) var replayCells: [H3Cell] = []
+    /// Everything else, which is already on the map when it opens.
+    private(set) var restCells: [H3Cell] = []
 
     var squareKilometres: Double {
         Double(totalCells) * H3.averageArea() / 1_000_000
@@ -60,11 +67,27 @@ final class DesignPreviewData {
         firstDay = rows.map(\.firstVisited).min()
 
         var centres: [String: [GeoCoordinate]] = [:]
+        var cells: [String: [H3Cell]] = [:]
         for row in rows {
             guard let centre = H3.center(of: row.cell) else { continue }
-            centres[PreviewGeography.borough(at: centre).id, default: []].append(centre)
+            let id = PreviewGeography.borough(at: centre).id
+            centres[id, default: []].append(centre)
+            cells[id, default: []].append(row.cell)
         }
         centresByBorough = centres
+        cellsByBorough = cells
+
+        // The last day out, or failing that the last stretch of new ground,
+        // so there is always enough of it to watch.
+        let ordered = rows.sorted { $0.firstVisited < $1.firstVisited }
+        let lastDay = ordered.last.map { TestPreset.calendar.startOfDay(for: $0.firstVisited) }
+        var recent = ordered.filter { row in
+            lastDay.map { TestPreset.calendar.startOfDay(for: row.firstVisited) == $0 } ?? false
+        }
+        if recent.count < 20 { recent = Array(ordered.suffix(60)) }
+        let recentIDs = Set(recent.map(\.cellID))
+        replayCells = recent.map(\.cell)
+        restCells = ordered.filter { !recentIDs.contains($0.cellID) }.map(\.cell)
 
         guard let newest = rows.max(by: { $0.firstVisited < $1.firstVisited }) else {
             latest = nil
