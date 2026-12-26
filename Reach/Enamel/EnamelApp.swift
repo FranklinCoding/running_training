@@ -1,0 +1,314 @@
+import ReachCore
+import SwiftData
+import SwiftUI
+
+/// The app, in Enamel: Map and You on the rail, Settings behind You.
+///
+/// No system tab bar. The rail is the navigation, and it sits on the map
+/// rather than under it, because the map is the thing worth all the room.
+struct EnamelApp: View {
+    @Environment(CoverageModel.self) private var coverage
+    @Environment(LocationRecorder.self) private var recorder
+    @Environment(Permissions.self) private var permissions
+    @Environment(\.modelContext) private var context
+    #if DEBUG
+    @Environment(TestModeController.self) private var testMode
+    #endif
+
+    let routes: WalkedRoutes
+    #if DEBUG
+    /// Test mode's own lines, built the first time it is switched on. The
+    /// real ones are kept, so turning test mode off shows your own map
+    /// again without reloading it.
+    @State private var testRoutes: WalkedRoutes?
+    #endif
+
+    @State private var section = EnamelSection.map
+    @State private var showingSettings = false
+    @State private var summary = ExploredSummary()
+    #if DEBUG
+    /// Opens a screen straight from a launch argument, for taking
+    /// screenshots on a machine with no Simulator.app to tap in. Debug
+    /// builds only; it chooses a screen and changes nothing else.
+    @State private var openedFromLaunch = false
+    #endif
+
+    /// What the screens draw. Test mode swaps the whole dataset — lines
+    /// and figures together — so nothing on screen is half one and half
+    /// the other.
+    private var shownRoutes: WalkedRoutes {
+        #if DEBUG
+        if testMode.isOn, let testRoutes { return testRoutes }
+        #endif
+        return routes
+    }
+
+    var body: some View {
+        content
+            .sheet(isPresented: $showingSettings) {
+                // The same count the map is showing, so test mode cannot
+                // put a test figure on one screen and a real one on the
+                // next. Today's rows stay real either way: they are about
+                // the recorder, which never stops.
+                EnamelSettingsHost(hexagons: summary.hexagons,
+                                   close: { showingSettings = false })
+            }
+            // Recounted whenever new ground is reached. Counting is one
+            // pass over the stored cells, which is cheap next to drawing
+            // them, and it keeps the figures honest without a second copy
+            // of the truth to keep in step.
+            .task(id: reloadKey) { recount() }
+            #if DEBUG
+            .task {
+                guard !openedFromLaunch else { return }
+                openedFromLaunch = true
+                switch UserDefaults.standard.string(forKey: "openSection") {
+                case "you": section = .you
+                case "settings": showingSettings = true
+                default: break
+                }
+            }
+            #endif
+    }
+
+    /// Changes whenever new ground is reached, or test mode is switched.
+    private var reloadKey: String {
+        #if DEBUG
+        return "\(coverage.revision)-\(testMode.isOn)-\(testMode.cellCount)"
+        #else
+        return "\(coverage.revision)"
+        #endif
+    }
+
+    /// Counting is one pass over the stored cells, which is cheap next to
+    /// drawing them, and it keeps the figures honest without a second copy
+    /// of the truth to keep in step.
+    private func recount() {
+        #if DEBUG
+        if testMode.isOn {
+            summary = ExploredSummary.build(from: testMode.store.context)
+            if testRoutes == nil {
+                let routes = WalkedRoutes(container: testMode.container,
+                                          store: testMode.store)
+                testRoutes = routes
+                Task { await routes.load() }
+            }
+            return
+        }
+        #endif
+        summary = ExploredSummary.build(from: context)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch section {
+        case .map:
+            EnamelMapScreen(section: $section,
+                            summary: summary,
+                            routes: shownRoutes,
+                            isRecording: recorder.isRunning)
+        case .you:
+            EnamelYouScreen(section: $section,
+                            summary: summary,
+                            openSettings: { showingSettings = true })
+        }
+    }
+}
+
+/// Settings with the running app's own state in it: the recording switch,
+/// the permissions, the live recorder rows, today's figures and the whole
+/// battery log. Nothing is estimated — anything unknown is an em dash.
+struct EnamelSettingsHost: View {
+    @Environment(CoverageModel.self) private var coverage
+    @Environment(LocationRecorder.self) private var recorder
+    @Environment(Permissions.self) private var permissions
+    @Environment(\.modelContext) private var context
+    #if DEBUG
+    @Environment(TestModeController.self) private var testMode
+    @State private var versionTaps = 0
+    @State private var askingForCode = false
+    @State private var code = ""
+    @State private var codeWasWrong = false
+    #endif
+    let hexagons: Int
+    let close: () -> Void
+
+    @State private var today = TodayStats()
+    @State private var log: [EnamelSettingsScreen.Entry] = []
+    @State private var showingTrack = false
+    #if DEBUG
+    @State private var showingTestMode = false
+    #endif
+
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "0"
+        let build = info?["CFBundleVersion"] as? String ?? "0"
+        return "\(short) (\(build))"
+    }
+
+    var body: some View {
+        screen
+            .task { reload() }
+            .sheet(isPresented: $showingTrack) {
+                NavigationStack {
+                    TrackMapView(samples: today.samples)
+                        .navigationTitle("Today's raw track")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showingTrack = false }
+                            }
+                        }
+                }
+            }
+            #if DEBUG
+            .sheet(isPresented: $showingTestMode) {
+                NavigationStack {
+                    TestModeScreen()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showingTestMode = false }
+                            }
+                        }
+                }
+            }
+            .alert("Code", isPresented: $askingForCode) {
+                TextField("Code", text: $code)
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                Button("Unlock") {
+                    codeWasWrong = !testMode.unlock(withCode: code)
+                    code = ""
+                }
+                Button("Cancel", role: .cancel) { code = "" }
+            } message: {
+                Text(codeWasWrong ? "That isn't it. Try again." : "Enter the test mode code.")
+            }
+            #endif
+    }
+
+    private var screen: some View {
+        EnamelSettingsScreen(
+            isRecording: Binding(get: { recorder.isEnabled },
+                                 set: { recorder.setEnabled($0) }),
+            locationState: permissions.locationDescription,
+            motionState: permissions.motionDescription,
+            needsPermission: !permissions.hasAlways || !permissions.isMotionDecided,
+            now: EnamelSettingsScreen.Now(
+                state: stateText,
+                profile: recorder.profile == .onFoot ? "On foot" : "Vehicle",
+                motion: recorder.lastMotion.rawValue.capitalized,
+                lastFix: lastFixText),
+            fixesToday: today.fixes,
+            metresToday: today.metres,
+            hexagons: hexagons,
+            log: log,
+            version: version,
+            openPermissions: { permissions.openSettings() },
+            requestLocation: permissions.hasAlways || permissions.isLocationBlocked
+                ? nil : { permissions.requestLocation() },
+            close: close,
+            tapVersion: tapVersion,
+            testMode: testModeRow,
+            todaysTrack: trackRow)
+    }
+
+    // MARK: Today
+
+    private func reload() {
+        // The same figures the Recording tab showed, counted the same way:
+        // legs between closely spaced fixes only, so a gap in the
+        // recording does not add distance nobody walked.
+        today = TodayStats(samples: AppServices.shared.store
+            .samples(since: Calendar.autoupdatingCurrent.startOfDay(for: .now)))
+
+        let entries = (try? context.fetch(
+            FetchDescriptor<RecorderLogEntry>(sortBy: [SortDescriptor(\.date, order: .reverse)]))) ?? []
+        log = entries.prefix(120).enumerated().map { index, entry in
+            EnamelSettingsScreen.Entry(id: index, kind: entry.kind, message: entry.message,
+                                       date: entry.date, battery: entry.battery)
+        }
+    }
+
+    private var stateText: String {
+        guard recorder.isRunning else { return recorder.isEnabled ? "Starting" : "Off" }
+        switch recorder.mode {
+        case .off: return "Off"
+        case .moving: return "Recording"
+        case .stationary: return "Paused, you're still"
+        }
+    }
+
+    private var lastFixText: String {
+        guard let sample = recorder.lastSample else { return "—" }
+        return Date(timeIntervalSince1970: sample.timestamp)
+            .formatted(.dateTime.hour().minute().second())
+    }
+
+    // MARK: The debug-only parts
+
+    private var trackRow: AnyView? {
+        guard !today.samples.isEmpty else { return nil }
+        return AnyView(SettingsRowButton(name: "Today's raw track",
+                                         value: "\(today.fixes) fixes") {
+            showingTrack = true
+        })
+    }
+
+    private func tapVersion() {
+        #if DEBUG
+        guard !testMode.isUnlocked else { return }
+        versionTaps += 1
+        guard versionTaps >= 7 else { return }
+        versionTaps = 0
+        codeWasWrong = false
+        askingForCode = true
+        #endif
+    }
+
+    private var testModeRow: AnyView? {
+        #if DEBUG
+        guard testMode.isUnlocked else { return nil }
+        return AnyView(SettingsRowButton(name: "Test mode",
+                                         value: testMode.isOn ? "On" : "Off") {
+            showingTestMode = true
+        })
+        #else
+        // Nothing to return: in a Release build the whole of test mode is
+        // compiled out, so there is no row and no way to ask for one.
+        return nil
+        #endif
+    }
+}
+
+/// A settings row you can press, drawn like the rest of them.
+struct SettingsRowButton: View {
+    let name: String
+    let value: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 0) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(name)
+                        .font(ReachFont.body(16))
+                        .foregroundStyle(Palette.enamel.ink)
+                    Spacer(minLength: 8)
+                    Text(value)
+                        .font(ReachFont.display(DesignDirection.enamel, size: 16, relativeTo: .body))
+                        .foregroundStyle(Palette.enamel.inkDim)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Palette.enamel.inkDim)
+                }
+                .padding(.vertical, 11)
+                Rectangle().fill(Palette.enamel.hairline).frame(height: 0.5)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+    }
+}

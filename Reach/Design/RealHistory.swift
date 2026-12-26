@@ -54,5 +54,12 @@ enum RealHistory {
     static func context() -> ModelContext? {
         container().map { ModelContext($0) }
     }
+
+    /// Lets go of the real store when the preview that asked for it closes,
+    /// so nothing of yours is left open behind a screen that is no longer
+    /// on.
+    static func close() {
+        opened = nil
+    }
 }
 #endif

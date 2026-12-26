@@ -85,7 +85,9 @@ Once unlocked, Settings gains a **Test mode** row with:
 - **Draw a path** — drag a route on the map, pick walk/bike/drive, a start date
   and time, and play it back at 1x, 20x or instantly.
 - **Presets** — new user, one month, one year, one-borough loyalist, off the
-  beaten path, and unlock every title.
+  beaten path, unlock every title, and real Brooklyn streets (a fortnight, or
+  a year of the same walks, for seeing whether well-walked streets stay
+  readable).
 - **Clear test data** — one tap.
 
 Two things to know:
@@ -107,42 +109,58 @@ The preset routes are generated on a rotated street grid around a handful of
 hand-picked NYC landmarks (`TestCity`); they are not a geographic dataset, and
 real borough and neighborhood boundaries arrive in a later stage.
 
-## Design directions (Stage 2)
+## How the app looks (Stage 2)
 
-Three ways the app could look, each rendered in the app against the test
-database rather than drawn in a mockup tool. Settings > Test mode > **Design
-directions**, then Map or Borough page for each of **Enamel**, **Countdown**
-and **Atlas**. Build the one-year preset first; that is what they were
-designed against.
+Enamel: the streets you have walked, painted on a sign. New York labels
+itself in white-on-green enamel, so explored ground is a painted plate with
+a keyline, the type is the open descendant of Highway Gothic, and the one
+accent is bus-stop yellow, which means one thing only — something new.
 
-`docs/design-directions.md` has the research notes, the palettes and type for
-each, and which one is recommended and why. Once one is picked the other two
-are deleted, along with the gallery.
+Where the walking is drawn, the map carries a green line along the streets
+you took, edged in cream like sign lettering. It is a stroke along the fixes
+themselves, not the hexagons: the hexagons still do every bit of the
+counting, they are simply no longer what you look at. Each stretch of street
+is drawn once however many times it was walked, so a year of the same
+commute reads as the same few streets rather than filling in as a mass.
+
+`Reach/Enamel/` is the app and ships. Two tabs are gone: the rail on the map
+is the navigation now — Map and You, with Settings behind You, carrying
+everything the old Settings and Recording tabs had between them, battery log
+included.
+
+What is **not** shown yet, on purpose: boroughs, neighborhood names and any
+percentage of the city. All of them rest on `PreviewGeography`, which divides
+a published land area by one hexagon and treats a neighborhood as a circle
+around a hand-picked point — fine for judging a layout against generated
+data, not something to show anybody as a fact about their own walking. Stage
+3 replaces it with NYC Open Data's 2020 Neighborhood Tabulation Areas and
+they come back. The borough pages are written and waiting in `Reach/Design/`.
+
+`docs/design-directions.md` has the research notes, the three directions that
+were compared, why the painted-streets layer won over the veil, and what
+changed when it did.
 
 The display faces are under the SIL Open Font License, which allows embedding
 in an app; the licences are in `docs/licenses/` and the font files in
 `Reach/Resources/Fonts/`.
 
-Two things worth knowing:
+### The preview harness
 
-- All of `Reach/Design/` is inside `#if DEBUG`, like test mode, so a Release
-  build is unchanged by any of it.
-- The borough numbers are provisional. `PreviewGeography` (also debug-only)
-  divides a borough's published land area by one hexagon's area, and treats a
-  neighborhood as a circle around a hand-picked point. Stage 3 replaces it
-  with NYC Open Data's 2020 Neighborhood Tabulation Areas.
+Still debug-only, in `Reach/Design/`: Settings > Test mode > **Design
+directions** draws the app's own screens against the test database, or —
+with **Draw my own walks** — against your real one, opened read-only
+(SwiftData's `allowsSave: false`, so a write is refused by the framework
+rather than merely not attempted). It is off at every launch, and no
+screenshot of it belongs in this repo.
 
 For screenshots on a machine with no Simulator.app, launching with
-`-designPreview enamel-map` (or `countdown-borough`, and so on) opens the app
-straight into that one screen, with no tab bar and no harness chrome. Add
-`-replay`, as in `enamel-map-replay`, to hold the last stretch of walking back
-and paint it in on a loop, which is the only way to watch the animation
-without going outside.
-
-Enamel is the chosen direction. What changed when it was picked — the paint
-that lets the city through, what yellow is allowed to mean, the borough page
-built around one drawing, and the two bits of motion — is written up in
-`docs/design-directions.md`.
+`-designPreview enamel-map` opens the app straight into that one screen with
+no harness chrome; `-mapZoom street|neighborhood|city` picks the viewpoint,
+`-mapData lastWalk|none` shows one outing or a brand new install, and
+`-buildPreset oneYear` builds a preset into the test store without driving
+the UI. Add `-replay`, as in `enamel-map-replay`, to hold the last stretch of
+walking back and paint it in on a loop, which is the only way to watch the
+animation without going outside.
 
 ## Simulating walks
 

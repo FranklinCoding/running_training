@@ -1,10 +1,9 @@
-// Stage 2 of the design brief: three directions to choose between.
+// Enamel's colours, type and the small pieces every screen is built from.
 //
-// Debug builds only until one wins. Nothing here is reachable from the
-// shipping app, so a Release binary is byte-for-byte the app you already have
-// on your phone. When a direction is picked, the other two files go and this
-// one loses the `#if DEBUG`.
-#if DEBUG
+// Stage 2 compared three directions behind `#if DEBUG` so a Release binary
+// stayed byte for byte the app already on the phone. Enamel won, so this is
+// the app's own look now and ships. The harness that compared them is still
+// debug-only, in Design/.
 import ReachCore
 import SwiftUI
 import UIKit
@@ -112,8 +111,14 @@ struct Palette {
 
 // MARK: - Borough colours
 
-/// One colour per borough, used the same way in every direction and never on
-/// its own: a borough always carries its name or its initials too.
+/// One colour per borough, never used on its own: a borough always carries
+/// its name or its initials too, so the colour is a help and never the
+/// only thing carrying the meaning.
+///
+/// Nothing shows these yet. Working out which borough a hexagon is in
+/// needs real boundaries, and Stage 3 has not laid them; they are kept
+/// because they are part of the direction and that is the stage they
+/// belong to.
 enum BoroughColor {
     static func color(for boroughID: String) -> Color {
         switch boroughID {
@@ -288,4 +293,3 @@ enum Figures {
         return "\(number) \(symbol)"
     }
 }
-#endif

@@ -35,6 +35,10 @@ final class DesignPreviewData {
     private(set) var centresByBorough: [String: [GeoCoordinate]] = [:]
     /// The cells themselves, for drawing their real hexagon outlines.
     private(set) var cellsByBorough: [String: [H3Cell]] = [:]
+    /// Every cell this data holds, in the order it was reached. The map is
+    /// built from this rather than from whatever coverage the app happens
+    /// to have open, so one preview draws one dataset throughout.
+    private(set) var allCells: [H3Cell] = []
     /// The most recently reached ground, in the order it was reached, so it
     /// can be painted back in along the path for a look at the animation.
     private(set) var replayCells: [H3Cell] = []
@@ -66,6 +70,18 @@ final class DesignPreviewData {
     private(set) var daysWithNewGround = 0
     private(set) var bestDay: (date: Date, hexagons: Int)?
     var boroughsTouched: Int { boroughs.filter { $0.hexagons > 0 }.count }
+
+    /// The same figures the shipping screens take, so the preview draws
+    /// the app's own screens rather than copies of them.
+    var summary: ExploredSummary {
+        var summary = ExploredSummary()
+        summary.hexagons = totalCells
+        summary.firstDay = firstDay
+        summary.daysWithNewGround = daysWithNewGround
+        summary.bestDay = bestDay.map { .init(date: $0.date, hexagons: $0.hexagons) }
+        summary.latest = latest.map { .init(date: $0.date, hexagons: $0.hexagons) }
+        return summary
+    }
 
     var squareMetres: Double {
         Double(totalCells) * H3.averageArea()
@@ -99,6 +115,7 @@ final class DesignPreviewData {
         latest = nil
         centresByBorough = [:]
         cellsByBorough = [:]
+        allCells = []
         replayCells = []
         restCells = []
         routes = []
@@ -134,6 +151,7 @@ final class DesignPreviewData {
         // The last day out, or failing that the last stretch of new ground,
         // so there is always enough of it to watch.
         let ordered = rows.sorted { $0.firstVisited < $1.firstVisited }
+        allCells = ordered.map(\.cell)
         let lastDay = ordered.last.map { TestPreset.calendar.startOfDay(for: $0.firstVisited) }
         var recent = ordered.filter { row in
             lastDay.map { TestPreset.calendar.startOfDay(for: row.firstVisited) == $0 } ?? false

@@ -1,0 +1,510 @@
+// The borough page and the chooser, still behind `#if DEBUG`.
+//
+// Every number on them — a borough's hexagon total, a neighbourhood's name,
+// a percentage of anywhere — comes from `PreviewGeography`, which divides a
+// published land area by one hexagon and treats each neighbourhood as a
+// circle. Good enough to judge a layout against generated data; not good
+// enough to show somebody as a fact about their own walking. Stage 3 brings
+// the real 2020 Neighborhood Tabulation Areas, and this ships then.
+#if DEBUG
+import ReachCore
+import SwiftUI
+
+private let palette = Palette.enamel
+private let direction = DesignDirection.enamel
+
+// MARK: Borough
+
+/// The explored cells of one borough, drawn as enamel tiles on the page: the
+/// same material as the map, with no map under it. One picture, so the page
+/// leads with a shape rather than with a stack of cards.
+///
+/// `outline` is the borough's own silhouette. Stage 3 fills it in from the
+/// 2020 Neighborhood Tabulation Areas, and the tiles then sit inside the real
+/// shape of the borough; until it arrives the tiles are fitted on their own.
+struct ExploredShape: View {
+    let cells: [H3Cell]
+    /// The walked route. Drawn the same way as the map, so the page and
+    /// the map agree about what explored ground looks like.
+    var lines: [RouteLine] = []
+    var outline: [GeoCoordinate]? = nil
+    /// Sign green on the page. Night needs a brighter mix: the deep green
+    /// of a real sign disappears into a dark background.
+    var tile: Color = Color(light: 0x0E4A38, dark: 0x2E8E6B)
+    var ghost: Color = palette.hairline
+
+    var body: some View {
+        Canvas(rendersAsynchronously: false) { context, size in
+            let shape = outline ?? []
+            // Every eighth fix is plenty to find the edges of the walking,
+            // and fifty thousand conversions is not.
+            let routePoints = lines.flatMap { line in
+                stride(from: 0, to: line.points.count, by: 8).map { index -> GeoCoordinate in
+                    let coordinate = line.points[index].coordinate
+                    return GeoCoordinate(latitude: coordinate.latitude,
+                                         longitude: coordinate.longitude)
+                }
+            }
+            let all = shape + (routePoints.isEmpty
+                               ? cells.compactMap { H3.center(of: $0) }
+                               : routePoints)
+            guard all.count > 1 else { return }
+
+            let latitudes = all.map(\.latitude)
+            let longitudes = all.map(\.longitude)
+            // Worked out once. Asking for the smallest of six thousand
+            // numbers inside the placing function, which runs tens of
+            // thousands of times, is enough on its own to stop the page
+            // ever appearing.
+            let westEdge = longitudes.min()!, eastEdge = longitudes.max()!
+            let southEdge = latitudes.min()!, northEdge = latitudes.max()!
+            let midLatitude = (southEdge + northEdge) / 2
+            let perDegreeLatitude = 111_320.0
+            let perDegreeLongitude = perDegreeLatitude * cos(midLatitude * .pi / 180)
+            let widthMetres = max(1, (eastEdge - westEdge) * perDegreeLongitude)
+            let heightMetres = max(1, (northEdge - southEdge) * perDegreeLatitude)
+            let inset: CGFloat = 14
+            let scale = min((size.width - inset * 2) / widthMetres,
+                            (size.height - inset * 2) / heightMetres)
+            let originX = (size.width - widthMetres * scale) / 2
+            let originY = (size.height - heightMetres * scale) / 2
+
+            func place(_ point: GeoCoordinate) -> CGPoint {
+                CGPoint(x: originX + (point.longitude - westEdge) * perDegreeLongitude * scale,
+                        y: originY + (northEdge - point.latitude) * perDegreeLatitude * scale)
+            }
+
+            if !shape.isEmpty {
+                var border = Path()
+                border.addLines(shape.map(place))
+                border.closeSubpath()
+                context.fill(border, with: .color(ghost.opacity(0.5)))
+            }
+
+            // The same shape the map draws, by the same rule: a ribbon
+            // along the streets. No honeycomb.
+            do {
+
+                // Round marks along the route, one per point of the page,
+                // filled a few hundred at a time. Stroking the whole
+                // year's walking as one path is work Core Graphics will
+                // not finish, and the page would never appear.
+                let radius = max(0.9, 12 * scale)
+                let spacing = max(0.8, radius)
+                var placed = Set<Int32>()
+                var batch = Path()
+                var inBatch = 0
+                func mark(_ point: CGPoint) {
+                    let key = Int32(point.x / spacing) &* 7919 &+ Int32(point.y / spacing)
+                    guard placed.insert(key).inserted else { return }
+                    batch.addEllipse(in: CGRect(x: point.x - radius, y: point.y - radius,
+                                                width: radius * 2, height: radius * 2))
+                    inBatch += 1
+                    if inBatch >= 256 {
+                        context.fill(batch, with: .color(tile))
+                        batch = Path()
+                        inBatch = 0
+                    }
+                }
+                let metresPerPoint = 1 / max(scale, .leastNonzeroMagnitude)
+                for line in lines {
+                    var previous: CGPoint?
+                    for point in line.points {
+                        let coordinate = point.coordinate
+                        let here = place(GeoCoordinate(latitude: coordinate.latitude,
+                                                       longitude: coordinate.longitude))
+                        defer { previous = here }
+                        guard let last = previous else {
+                            mark(here)
+                            continue
+                        }
+                        // Along the leg too: fixes can be fifty metres
+                        // apart, and the band must not come out dotted.
+                        let dx = here.x - last.x, dy = here.y - last.y
+                        let length = (dx * dx + dy * dy).squareRoot()
+                        guard length * metresPerPoint < 500 else { continue }
+                        let steps = min(40, max(1, Int((length / spacing).rounded(.up))))
+                        for step in 1...steps {
+                            let t = CGFloat(step) / CGFloat(steps)
+                            mark(CGPoint(x: last.x + dx * t, y: last.y + dy * t))
+                        }
+                    }
+                }
+                if inBatch > 0 { context.fill(batch, with: .color(tile)) }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+struct EnamelBoroughScreen: View {
+    let progress: PreviewGeography.BoroughProgress
+    let cells: [H3Cell]
+    var lines: [RouteLine] = []
+    /// Tapping the borough plate goes back to the five.
+    var chooseAgain: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .body) private var hexColumn: CGFloat = 64
+    @ScaledMetric(relativeTo: .body) private var percentColumn: CGFloat = 62
+
+    private var hasWalked: Bool { progress.hexagons > 0 }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                figure
+                headline
+                table
+            }
+            .padding(.bottom, 20)
+        }
+        .background(palette.canvas)
+        .safeAreaInset(edge: .bottom) { next }
+    }
+
+    // MARK: The picture
+
+    private var figure: some View {
+        ZStack(alignment: .bottomLeading) {
+            if hasWalked {
+                ExploredShape(cells: cells, lines: lines)
+                    .frame(height: 250)
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 6)
+            } else {
+                // Not an empty box: a sentence.
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Nothing painted here yet.")
+                        .font(ReachFont.display(direction, size: 24, relativeTo: .title2))
+                        .foregroundStyle(palette.ink)
+                    Text("One walk is about 28 hexagons. That is enough to see from here.")
+                        .font(ReachFont.body(15))
+                        .foregroundStyle(palette.inkDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 44)
+                .frame(height: 186, alignment: .topLeading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // The one plate on the page, posted on the picture. It is also
+            // the way back to the other four.
+            boroughPlate
+        }
+    }
+
+    @ViewBuilder
+    private var boroughPlate: some View {
+        if let chooseAgain {
+            Button(action: chooseAgain) { plateFace }
+                .buttonStyle(SignPress())
+                .accessibilityLabel("\(progress.name). Change borough")
+        } else {
+            plateFace.accessibilityLabel(progress.name)
+        }
+    }
+
+    private var plateFace: some View {
+        Group {
+            EnamelPlate(corner: 8) {
+                HStack(spacing: 10) {
+                    Text(progress.name.uppercased())
+                        .font(ReachFont.display(direction, size: 26, relativeTo: .title2))
+                        .foregroundStyle(palette.inkOnSurface)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text(progress.borough.abbreviation)
+                        .font(ReachFont.label(direction, size: 12))
+                        .tracking(1)
+                        .foregroundStyle(palette.inkOnSurface)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .overlay(Rectangle().strokeBorder(.white.opacity(0.9), lineWidth: 1.5))
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 13)
+            }
+            .fixedSize()
+            .padding(.leading, 16)
+            .padding(.bottom, -14)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: The number
+
+    private var headline: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if hasWalked {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(Figures.percent(progress.fraction))
+                        .font(ReachFont.display(direction, size: 72))
+                        .foregroundStyle(palette.signature)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                        .heroNumeral()
+                        .layoutPriority(1)
+                    Text("%")
+                        .font(ReachFont.display(direction, size: 26, relativeTo: .title))
+                        .foregroundStyle(palette.signature.opacity(0.75))
+                    if !typeSize.isAccessibilitySize {
+                        Spacer(minLength: 8)
+                        thisWeek
+                    }
+                }
+                Text("of \(progress.name) walked · \(Figures.count(progress.hexagons)) of \(Figures.count(progress.borough.hexagonTotal)) hexagons")
+                    .font(ReachFont.body(14))
+                    .foregroundStyle(palette.inkDim)
+                    .padding(.top, 2)
+                // At the largest text sizes the strip gets a line of its own
+                // rather than fighting the number for the same one.
+                if typeSize.isAccessibilitySize {
+                    thisWeek.padding(.top, 12)
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, hasWalked ? 34 : 30)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(hasWalked
+                            ? "\(Figures.percent(progress.fraction)) percent of \(progress.name) walked, \(Figures.count(progress.hexagons)) of \(Figures.count(progress.borough.hexagonTotal)) hexagons"
+                            : "No hexagons in \(progress.name) yet")
+    }
+
+    /// Yellow means new, and only new, so this is a painted strip rather
+    /// than yellow lettering.
+    @ViewBuilder
+    private var thisWeek: some View {
+        if progress.hexagonsThisWeek > 0 {
+            Text("+\(Figures.count(progress.hexagonsThisWeek)) THIS WEEK")
+                .font(ReachFont.label(direction, size: 11))
+                .tracking(1.2)
+                .foregroundStyle(Color(hex: 0x14201C))
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(palette.support)
+        }
+    }
+
+    // MARK: The list
+
+    private var table: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("NEIGHBORHOOD")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                Spacer(minLength: 8)
+                if !typeSize.isAccessibilitySize {
+                    Text("HEX").frame(width: hexColumn, alignment: .trailing)
+                }
+                Text("%").frame(width: percentColumn, alignment: .trailing)
+            }
+            .font(ReachFont.label(direction, size: 10))
+            .tracking(1.4)
+            .foregroundStyle(palette.inkDim)
+            .padding(.bottom, 7)
+            .accessibilityHidden(true)
+
+            Rectangle().fill(palette.ink.opacity(0.75)).frame(height: 1.5)
+
+            ForEach(progress.neighborhoods) { area in
+                row(area)
+                Rectangle().fill(palette.hairline).frame(height: 0.5)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 26)
+    }
+
+    /// Numbers right-aligned on a column rule, in tabular figures, so nothing
+    /// shifts as they change.
+    private func row(_ area: PreviewGeography.NeighborhoodProgress) -> some View {
+        let walked = area.hexagons > 0
+        return HStack(spacing: 8) {
+            Text(area.name)
+                .font(ReachFont.body(16))
+                .foregroundStyle(walked ? palette.ink : palette.inkDim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
+            Spacer(minLength: 8)
+            if !typeSize.isAccessibilitySize {
+                Text(walked ? Figures.count(area.hexagons) : "—")
+                    .font(ReachFont.display(direction, size: 16, bold: false, relativeTo: .body))
+                    .foregroundStyle(walked ? palette.ink : palette.inkDim)
+                    .frame(width: hexColumn, alignment: .trailing)
+            }
+            Text(walked ? "\(Figures.percent(area.fraction))%" : "not yet")
+                .font(walked ? ReachFont.display(direction, size: 16, relativeTo: .body)
+                             : ReachFont.body(13))
+                .foregroundStyle(walked ? palette.signature : palette.inkDim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .frame(width: percentColumn, alignment: .trailing)
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(walked
+                            ? "\(area.name), \(Figures.percent(area.fraction)) percent, \(Figures.count(area.hexagons)) hexagons"
+                            : "\(area.name), not walked yet")
+    }
+
+    // MARK: Where to go next
+
+    @ViewBuilder
+    private var next: some View {
+        if let nearest = progress.nearestUnvisited {
+            EnamelPlate(fill: Color(hex: 0xF4F1E8), keyline: palette.surface.opacity(0.9), corner: 8) {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(hasWalked ? "NEAREST BLANK" : "START ANYWHERE")
+                            .font(ReachFont.label(direction, size: 10))
+                            .tracking(1.6)
+                            .foregroundStyle(palette.surface.opacity(0.7))
+                        Text(nearest.name.uppercased())
+                            .font(ReachFont.display(direction, size: 20, relativeTo: .title3))
+                            .foregroundStyle(palette.surface)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    Spacer(minLength: 8)
+                    if hasWalked, !typeSize.isAccessibilitySize {
+                        Text(distanceLine(progress))
+                            .font(ReachFont.label(direction, size: 11))
+                            .tracking(1)
+                            .foregroundStyle(palette.surface.opacity(0.8))
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 10)
+            .background {
+                palette.canvas
+                    .overlay(alignment: .top) { Rectangle().fill(palette.hairline).frame(height: 0.5) }
+                    .ignoresSafeArea()
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(hasWalked
+                                ? "Nearest unwalked: \(nearest.name), \(distanceLine(progress, uppercased: false))"
+                                : "Start anywhere: \(nearest.name)")
+        }
+    }
+}
+
+
+/// All five, when the phone cannot say which one you are in. No default,
+/// and never Manhattan just because it comes first.
+struct EnamelBoroughChooser: View {
+    let boroughs: [PreviewGeography.BoroughProgress]
+    let reason: Reason
+    let choose: (String) -> Void
+
+    enum Reason {
+        case outsideTheCity
+        case locationUnavailable
+
+        var line: String {
+            switch self {
+            case .outsideTheCity: return "You're not in New York right now."
+            case .locationUnavailable: return "Reach can't tell where you are."
+            }
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(reason.line)
+                        .font(ReachFont.display(direction, size: 26, relativeTo: .title2))
+                        .foregroundStyle(palette.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Pick a borough.")
+                        .font(ReachFont.body(15))
+                        .foregroundStyle(palette.inkDim)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 70)
+                .padding(.bottom, 26)
+
+                ForEach(boroughs) { borough in
+                    Button { choose(borough.id) } label: {
+                        EnamelPlate(corner: 8) {
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(borough.name.uppercased())
+                                    .font(ReachFont.display(direction, size: 22, relativeTo: .title3))
+                                    .foregroundStyle(palette.inkOnSurface)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.6)
+                                Spacer(minLength: 8)
+                                Text(borough.hexagons > 0 ? "\(Figures.percent(borough.fraction))%" : "—")
+                                    .font(ReachFont.display(direction, size: 18, relativeTo: .body))
+                                    .foregroundStyle(palette.inkOnSurfaceDim)
+                            }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 15)
+                        }
+                        .modifier(SinkOnPress())
+                    }
+                    .buttonStyle(SignPress())
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
+                    .accessibilityLabel(borough.hexagons > 0
+                                        ? "\(borough.name), \(Figures.percent(borough.fraction)) percent walked"
+                                        : "\(borough.name), not walked yet")
+                }
+            }
+            .padding(.bottom, 24)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.canvas)
+    }
+}
+
+/// "1.9 MI NORTH-WEST", in the region's own units.
+func distanceLine(_ progress: PreviewGeography.BoroughProgress, uppercased: Bool = true) -> String {
+    guard let metres = progress.nearestUnvisitedDistance,
+          let bearing = progress.nearestUnvisitedBearing else { return "" }
+    let line = "\(Figures.distance(metres: metres)) \(PreviewGeography.compassPoint(bearing))"
+    return uppercased ? line.uppercased() : line.lowercased()
+}
+
+/// The three places a direction has to get you to. Stage 3 and 4 fill the
+/// last two in; for now the preview only draws Map and Boroughs.
+enum PreviewSection: String, CaseIterable, Identifiable {
+    case map, boroughs, you, settings, onboarding
+
+    var id: String { rawValue }
+
+    var name: String {
+        switch self {
+        case .map: return "Map"
+        case .boroughs: return "Boroughs"
+        case .you: return "You"
+        case .settings: return "Settings"
+        case .onboarding: return "Onboarding"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .map: return "MAP"
+        case .boroughs: return "BORO"
+        case .you: return "YOU"
+        case .settings: return "SET"
+        case .onboarding: return "INTRO"
+        }
+    }
+
+    /// The three the rail carries. Settings lives behind You, and
+    /// onboarding is only ever seen once.
+    static let railStops: [PreviewSection] = [.map, .boroughs, .you]
+}
+
+#endif

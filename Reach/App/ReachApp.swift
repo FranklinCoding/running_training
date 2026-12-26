@@ -44,6 +44,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         services.store.pruneLog(olderThan: Date().addingTimeInterval(-14 * 24 * 3600))
         services.recorder.startIfAuthorized()
+        #if DEBUG
+        services.testMode.applyFromLaunchArgument()
+        #endif
         return true
     }
 }

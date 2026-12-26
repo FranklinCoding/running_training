@@ -23,15 +23,14 @@ struct RootView: View {
         #endif
     }
 
+    /// The walked lines, held here rather than rebuilt per screen: it owns
+    /// the overlay MapKit is drawing, and the tiles already drawn go with
+    /// it if it is replaced.
+    @State private var routes = WalkedRoutes(container: AppServices.shared.container,
+                                             store: AppServices.shared.store)
+
     private var tabs: some View {
-        TabView {
-            ExploredMapScreen()
-                .tabItem { Label("Map", systemImage: "hexagon") }
-            RecordingScreen()
-                .tabItem { Label("Recording", systemImage: "waveform.path.ecg") }
-            SettingsScreen()
-                .tabItem { Label("Settings", systemImage: "gearshape") }
-        }
+        EnamelApp(routes: routes)
         #if DEBUG
         // Stays put over every tab while test mode is on, so no screenshot of
         // generated data can be mistaken for a real map.

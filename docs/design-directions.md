@@ -310,7 +310,38 @@ different generated years were being compared. Each day now draws from a
 generator keyed to its own date, so a day's walks are the same whenever
 the preset is built and only the ends of the window move.
 
-### The recommendation: B, painted streets
+### Chosen: B, painted streets
+
+A is gone. The note below is kept because the reason it lost is worth
+remembering: A said what it said by contrast with its own veil, so the two
+things asked of it — let the city keep its colour, make the walks obvious —
+were the same dial turned opposite ways, and the rim was a third element
+brought in to hold them apart. B needed no such help.
+
+#### What changed when it was chosen
+
+- **The line is stroked, not beaded.** It used to be round marks laid
+  along the route, which is why it looked beaded at neighbourhood zoom. It
+  is now a real stroke with round caps and joins, so a corner is a corner.
+  What makes that affordable is reducing the walking to the stretches of
+  street it covers, each kept once however many times it was walked: a
+  year of the same commute is one stroke, not three hundred. Jitter used
+  to cut a repeated pass into dozens of fragments, each with a bead at
+  both ends, so a run now carries on through a few repeated stretches
+  before it is cut.
+- **A cream edge**, the way lettering on an enamel sign is outlined. It is
+  what lets the ribbon be seen over a park, where green on green
+  disappeared.
+- **Slightly bolder**: thirteen metres either side on the ground, between
+  1.9 and 4.6 points on screen.
+- **Proof that busy areas do not fill in**: a year of the same real
+  Brooklyn walks is 226 hexagons and reads as the same handful of streets,
+  because each stretch is drawn once. The generated one-year preset *does*
+  come out as a mass, and that is the preset's doing rather than the
+  layer's: its walks are laid on an invented grid and cut across blocks,
+  so there are no streets there to read.
+
+### Why it was recommended
 
 Three reasons, in order of weight.
 
@@ -426,27 +457,76 @@ Worth writing down, because it was not obvious and it will matter again.
   so a write is refused by the framework rather than merely not attempted.
   It is off at every launch. No screenshot of it belongs in this repo.
 - **You, Settings, onboarding and the app icon** are drawn. The You card
-  is built from borough names and proportions with no geometry in it at
-  all, so it cannot show a street, a route or where anybody lives, and it
-  is the only thing the share sheet is handed.
+  has no geometry in it at all, so it cannot show a street, a route or
+  where anybody lives, and it is the only thing the share sheet is handed.
+
+## Enamel is the app now
+
+The design folder was debug-only while three directions were on the table,
+so a Release binary stayed byte for byte the app already on the phone.
+Enamel won, so it ships: `Reach/Enamel/` is the app's own look and is not
+behind `#if DEBUG`. What stayed behind it is the harness that compared the
+directions, the borough pages, and test mode — verified by building for a
+device in Release and reading the binary: no test-mode symbols, no unlock
+code, none of the launch-argument names.
+
+The old tab bar is gone. The rail is the navigation: Map and You, with
+Settings behind You.
+
+- **Map.** Opens on the ground you have walked rather than a fixed point
+  in the city. A year of walking is read off the main actor and the ribbon
+  arrives when it is ready — 358 ms for a year of real-street walks on the
+  simulator — so the map is up and usable first. The overlay is only added
+  once it has something to draw, because MapKit stops asking a renderer
+  whose first draw produced nothing.
+- **New walks appear as you walk them.** The lines are brought up to date
+  from the store every three seconds while the map is on screen, and the
+  fixes still waiting to be written are included, so a walk is drawn as it
+  happens. It reads; it never writes, and the recorder was not changed —
+  which also means it cannot announce a fix, and waiting on the hexagon
+  count instead would leave the line short every time you walk a street
+  you have walked before. Only the fixes after the last drawn one are
+  added, and only the new lines are reduced, so walking with a year behind
+  you does not re-reduce the year every three seconds.
+- **Settings** keeps every control the Settings and Recording tabs had
+  between them: the recording switch, the permission states and both
+  buttons, the live recorder rows, today's figures, today's raw track, and
+  the whole battery log with its times and percentages.
+- **Onboarding** is the same four pages, word for word, drawn as signs.
+
+### What is deliberately not shown
+
+Boroughs, neighbourhood names and "percentage of the city" all rest on
+`PreviewGeography`, which divides a published land area by one hexagon and
+treats each neighbourhood as a circle. That was fine for judging a design
+against generated data. It is not fine to show somebody as a fact about
+their own walking, so none of it is in the app:
+
+- the map's new-ground plate says **NEW TODAY · n**, not a neighbourhood;
+- the sign says hexagons and area, with no share of the city;
+- the You card has no borough bars;
+- there is no Boroughs page on the rail.
+
+All of it comes back in Stage 3, on the real 2020 Neighborhood Tabulation
+Areas. The borough pages are written and still in `Reach/Design/`, behind
+`#if DEBUG`, waiting for them.
 
 ## The rest of the Enamel screens
-
-They are built against both layers and depend on neither, so the pick
-changes nothing here.
 
 ### You
 
 The brief's rule for the shareable image is shapes and totals, never
 streets, never home, never a recent route. The card holds a big area
-number, the hexagon count, and a bar per borough — and no geometry
-whatsoever. There is nothing in it to locate anybody with. It is rendered
+number, the hexagon count, when you started, and two figures — and no
+geometry whatsoever. It had a bar per borough when it was drawn against
+generated data; those are out until Stage 3 can say which borough a
+hexagon is really in. There is nothing in it to locate anybody with. It is rendered
 at 3× by `ImageRenderer` and that picture is the only thing `ShareLink` is
 given; the screen around it is not in the share.
 
-Below it: ALL TIME — first walk, days with new ground, best day, boroughs
-stood in, share of the city — every figure counted from the stored cells,
-none estimated. Then STREET NAMES, four locked plates with the hint for
+Below it: ALL TIME — first walk, days with new ground, best day, hexagons,
+ground covered — every figure counted from the stored cells, none
+estimated, and nothing that needs a boundary nobody has drawn yet. Then STREET NAMES, four locked plates with the hint for
 each. No title is shown as earned, because Stage 4 has not built them yet
 and inventing one would be a lie on the only page that is about what you
 have actually done.
@@ -455,8 +535,9 @@ have actually done.
 
 The one screen the brief allows to be a list, because a list is what
 settings are. The Recording tab folds in: the switch, the permission
-states, the Today figures, and the whole battery log, unchanged — that log
-is how the recorder gets debugged and it keeps its times and percentages.
+states, the Now rows, the Today figures, today's raw track, and the whole
+battery log, unchanged — that log is how the recorder gets debugged and it
+keeps its times and percentages.
 
 ### Onboarding
 

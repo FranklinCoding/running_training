@@ -40,6 +40,7 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
     case explorer
     case everyTitle
     case realStreets
+    case realStreetsYear
 
     public var id: String { rawValue }
 
@@ -55,6 +56,7 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
         case .explorer: return "Off the beaten path"
         case .everyTitle: return "Unlock every title"
         case .realStreets: return "Real streets"
+        case .realStreetsYear: return "Real streets, a year"
         }
     }
 
@@ -68,6 +70,8 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
         case .everyTitle: return "Engineered to satisfy as many Street Names rules as the data layer can express yet."
         case .realStreets:
             return "A fortnight of walks that follow real Brooklyn streets, for judging how the map looks."
+        case .realStreetsYear:
+            return "A year of those same walks, for seeing whether well-walked streets stay readable or fill in."
         }
     }
 
@@ -105,6 +109,8 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
             return Self.everyTitle(endingOn: end, seed: seed &+ 4)
         case .realStreets:
             return Self.realStreets(endingOn: end, seed: seed &+ 5)
+        case .realStreetsYear:
+            return Self.realStreets(endingOn: end, seed: seed &+ 5, days: 365)
         }
     }
 }
@@ -177,12 +183,13 @@ extension TestPreset {
     /// explored layer reads. The generated grids are fine for volume but
     /// they cut across blocks, so a ribbon drawn on them can only ever look
     /// like a stain. These go where a person could walk.
-    private static func realStreets(endingOn end: Date, seed: UInt64) -> [Outing] {
+    private static func realStreets(endingOn end: Date, seed: UInt64,
+                                    days: Int = 14) -> [Outing] {
         let calendar = calendar
         var outings: [Outing] = []
         let walks = BrooklynStreets.all
 
-        for dayOffset in stride(from: 13, through: 0, by: -1) {
+        for dayOffset in stride(from: days - 1, through: 0, by: -1) {
             guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: end) else { continue }
             var rng = generator(for: day, seed: seed, calendar: calendar)
             // One walk most days, two now and then, so some streets are

@@ -36,7 +36,7 @@ final class TestModeController {
         var fraction: Double?
     }
 
-    @ObservationIgnored private let container: ModelContainer
+    @ObservationIgnored private(set) var container: ModelContainer
     @ObservationIgnored private(set) var store: RecordingStore
     @ObservationIgnored private var job: Task<Void, Never>?
 
@@ -98,6 +98,18 @@ final class TestModeController {
     }
 
     // MARK: Generating
+
+    /// Builds a preset straight from a launch argument, so screenshots can
+    /// be taken of a known dataset without driving the UI. Debug builds
+    /// only, like the rest of test mode, and it touches only the test
+    /// store.
+    func applyFromLaunchArgument() {
+        guard let name = UserDefaults.standard.string(forKey: "buildPreset"),
+              let preset = TestPreset(rawValue: name) else { return }
+        isOn = true
+        UserDefaults.standard.set(true, forKey: Self.onKey)
+        apply(preset)
+    }
 
     /// Replaces the test history with a preset. Real data is untouched.
     func apply(_ preset: TestPreset) {
