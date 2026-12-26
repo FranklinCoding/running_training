@@ -8,6 +8,22 @@ struct RootView: View {
     #endif
 
     var body: some View {
+        #if DEBUG
+        // Launched with `-designPreview enamel-map`, the app opens straight
+        // into one Stage 2 screen and nothing else: no tab bar, no harness
+        // chrome, so a screenshot shows only the design. Debug builds only,
+        // and only when that argument is passed.
+        if let request = DesignPreviewRequest.fromDefaults() {
+            DesignPreviewStandalone(request: request)
+        } else {
+            tabs
+        }
+        #else
+        tabs
+        #endif
+    }
+
+    private var tabs: some View {
         TabView {
             ExploredMapScreen()
                 .tabItem { Label("Map", systemImage: "hexagon") }

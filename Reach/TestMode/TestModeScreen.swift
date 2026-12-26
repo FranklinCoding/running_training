@@ -46,6 +46,17 @@ struct TestModeScreen: View {
             }
 
             Section {
+                NavigationLink {
+                    DesignPreviewScreen()
+                } label: {
+                    Label("Design directions", systemImage: "paintpalette")
+                }
+                .disabled(testMode.isBusy)
+            } footer: {
+                Text("Stage 2: the Map and a borough page in each of the three directions, drawn from the test database.")
+            }
+
+            Section {
                 ForEach(TestPreset.allCases) { preset in
                     Button {
                         confirmingPreset = preset

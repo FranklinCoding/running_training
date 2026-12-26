@@ -107,6 +107,35 @@ The preset routes are generated on a rotated street grid around a handful of
 hand-picked NYC landmarks (`TestCity`); they are not a geographic dataset, and
 real borough and neighborhood boundaries arrive in a later stage.
 
+## Design directions (Stage 2)
+
+Three ways the app could look, each rendered in the app against the test
+database rather than drawn in a mockup tool. Settings > Test mode > **Design
+directions**, then Map or Borough page for each of **Enamel**, **Countdown**
+and **Atlas**. Build the one-year preset first; that is what they were
+designed against.
+
+`docs/design-directions.md` has the research notes, the palettes and type for
+each, and which one is recommended and why. Once one is picked the other two
+are deleted, along with the gallery.
+
+The display faces are under the SIL Open Font License, which allows embedding
+in an app; the licences are in `docs/licenses/` and the font files in
+`Reach/Resources/Fonts/`.
+
+Two things worth knowing:
+
+- All of `Reach/Design/` is inside `#if DEBUG`, like test mode, so a Release
+  build is unchanged by any of it.
+- The borough numbers are provisional. `PreviewGeography` (also debug-only)
+  divides a borough's published land area by one hexagon's area, and treats a
+  neighborhood as a circle around a hand-picked point. Stage 3 replaces it
+  with NYC Open Data's 2020 Neighborhood Tabulation Areas.
+
+For screenshots on a machine with no Simulator.app, launching with
+`-designPreview enamel-map` (or `countdown-borough`, and so on) opens the app
+straight into that one screen, with no tab bar and no harness chrome.
+
 ## Simulating walks
 
 GPX files live in `Reach/Simulation` (copies used by the tests are in
@@ -170,9 +199,13 @@ Config/Reach.xcconfig    build settings; includes git-ignored Local.xcconfig
 Local.xcconfig.example   template for your team ID and bundle ID
 Reach/                   iOS app (SwiftUI, MapKit, Core Location, Core Motion, SwiftData)
   App/  Recording/  Map/  Onboarding/  Settings/  Storage/  Resources/
-  Simulation/  TestMode/   (TestMode is #if DEBUG only)
+  Simulation/  TestMode/  Design/   (TestMode and Design are #if DEBUG only)
+  Resources/Fonts/       display faces, SIL Open Font License
 ReachCore/               Swift package: platform-independent logic + tests
   Sources/CH3/           Uber H3 v4.1.0 C library (Apache-2.0), vendored
+docs/design-brief.md     the brief this work follows
+docs/design-directions.md  Stage 2: the three directions and the recommendation
+docs/licenses/           font licences
 reference/reach.html     the Range web prototype (ported in Phase 4)
 tools/gpx/               GPX fixture generator
 ```
