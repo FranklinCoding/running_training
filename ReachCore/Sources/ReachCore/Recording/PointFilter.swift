@@ -20,19 +20,36 @@ public struct PointFilter: Sendable {
         self.configuration = configuration
     }
 
+    /// Why a fix was kept or thrown away, so the log can say which of the
+    /// phone's troubles a gap in a walk came from.
+    public enum Verdict: String, Sendable, CaseIterable {
+        case kept
+        /// Accuracy missing, negative, or worse than `maxHorizontalAccuracy`.
+        case vague
+        /// Same instant as the last one, or stamped before it.
+        case tooSoon
+        /// Further than anything in a city can travel in the time.
+        case teleport
+    }
+
     public mutating func accept(_ sample: LocationSample) -> Bool {
+        judge(sample) == .kept
+    }
+
+    /// `accept`, with the reason. Same decision, same state.
+    public mutating func judge(_ sample: LocationSample) -> Verdict {
         guard sample.horizontalAccuracy >= 0,
-              sample.horizontalAccuracy <= configuration.maxHorizontalAccuracy else { return false }
+              sample.horizontalAccuracy <= configuration.maxHorizontalAccuracy else { return .vague }
         if let last = lastAccepted {
             let dt = sample.timestamp - last.timestamp
-            guard dt >= configuration.minInterval else { return false }
+            guard dt >= configuration.minInterval else { return .tooSoon }
             // Give both fixes the benefit of their error radius before calling it a teleport.
             let slack = last.horizontalAccuracy + sample.horizontalAccuracy
             let distance = Geo.distance(last.coordinate, sample.coordinate)
-            if max(0, distance - slack) / dt > configuration.maxSpeed { return false }
+            if max(0, distance - slack) / dt > configuration.maxSpeed { return .teleport }
         }
         lastAccepted = sample
-        return true
+        return .kept
     }
 
     public mutating func reset() {

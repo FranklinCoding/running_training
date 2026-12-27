@@ -14,6 +14,10 @@ struct EnamelMapScreen: View {
     let summary: ExploredSummary
     let routes: WalkedRoutes
     let isRecording: Bool
+    /// Whether anything is actually arriving. Recording can be switched on,
+    /// authorised, and getting nothing, and the lamp used to say RECORDING
+    /// right through it. Defaulted so the design previews need not care.
+    var health: RecordingHealth = .recording
     /// Whether location has been allowed. The dot and the button only
     /// appear once it has: offering "find me" before then would be a
     /// button that can only fail.
@@ -144,9 +148,9 @@ struct EnamelMapScreen: View {
         EnamelPlate(corner: 6) {
             HStack(spacing: 7) {
                 Circle()
-                    .fill(isRecording ? palette.live : palette.inkOnSurfaceDim)
+                    .fill(lampColour)
                     .frame(width: 8, height: 8)
-                Text(isRecording ? "RECORDING" : "PAUSED")
+                Text(lampWords)
                     .font(ReachFont.label(direction, size: 11))
                     .tracking(1.3)
                     .foregroundStyle(palette.inkOnSurface)
@@ -155,7 +159,26 @@ struct EnamelMapScreen: View {
             .padding(.vertical, 8)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(isRecording ? "Recording" : "Not recording")
+        .accessibilityLabel(lampReading)
+    }
+
+    private var isStalled: Bool { isRecording && health == .stalled }
+
+    /// Not the support yellow: that means something new, and nothing here
+    /// is new. The stopped colour, which already means "not running".
+    private var lampColour: Color {
+        if isStalled { return palette.stopped }
+        return isRecording ? palette.live : palette.inkOnSurfaceDim
+    }
+
+    private var lampWords: String {
+        if isStalled { return "NO SIGNAL" }
+        return isRecording ? "RECORDING" : "PAUSED"
+    }
+
+    private var lampReading: String {
+        if isStalled { return "Recording, but no location fixes are arriving" }
+        return isRecording ? "Recording" : "Not recording"
     }
 
     // MARK: Find me

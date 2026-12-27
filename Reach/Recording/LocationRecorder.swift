@@ -11,6 +11,22 @@ import UIKit
 /// service can be restarted from a background wakeup (geofence exit, visit,
 /// significant change) and lets us set accuracy and distance filter per mode.
 /// Swapping in `liveUpdates` later only touches `perform(_:)`.
+///
+/// Three things keep it running once the screen is off, and they are there
+/// because without them it stopped:
+///
+/// - **No distance filter while moving.** A filter means Core Location has
+///   nothing to deliver until you have moved five metres, and an app with
+///   nothing to deliver is an app iOS can suspend. Every fix is asked for
+///   and the thinning happens in `FixThinner` instead, so what is stored
+///   is unchanged.
+/// - **The background location indicator, while moving.** Reports since
+///   iOS 16.4 are that hiding it costs you the background. It is also the
+///   honest thing to show: the app is using location with the screen off.
+/// - **A `CLBackgroundActivitySession`.** Apple's documented way to say
+///   that background location use is deliberate. It is created whenever
+///   updates start — including when iOS relaunches the app into the
+///   background for a location event — and ended when they stop.
 @Observable
 @MainActor
 final class LocationRecorder: NSObject {
@@ -23,6 +39,9 @@ final class LocationRecorder: NSObject {
     private(set) var profile: LocationProfile = .onFoot
     private(set) var lastSample: LocationSample?
     private(set) var lastMotion: MotionKind = .unknown
+    /// What to tell the person on the map. `recording` is not the same as
+    /// `isRunning`: recording can be switched on and getting nothing.
+    private(set) var health: RecordingHealth = .off
 
     @ObservationIgnored private let manager = CLLocationManager()
     @ObservationIgnored private let motion = MotionMonitor()
@@ -31,8 +50,21 @@ final class LocationRecorder: NSObject {
     @ObservationIgnored private let coverage: CoverageModel
     @ObservationIgnored private var policy = TrackingPolicy()
     @ObservationIgnored private var filter = PointFilter()
+    @ObservationIgnored private var thinner = FixThinner()
     @ObservationIgnored private var tracer = CoverageTracer()
     @ObservationIgnored private var tickTimer: Timer?
+    /// Apple's declaration that background location use is deliberate.
+    /// Held for as long as updates are running, and no longer.
+    @ObservationIgnored private var session: CLBackgroundActivitySession?
+    @ObservationIgnored private var tally = FixTally()
+    @ObservationIgnored private var lastFixArrived: Date?
+    @ObservationIgnored private var lastTallyLog = Date()
+
+    /// A gap longer than this, while moving, goes in the log. Short enough
+    /// to catch the start of a stall, long enough not to fill the log with
+    /// the ordinary second-to-second jitter of GPS.
+    private static let gapWorthLogging: TimeInterval = 30
+    private static let tallyInterval: TimeInterval = 300
 
     init(store: RecordingStore, coverage: CoverageModel) {
         self.store = store
@@ -41,6 +73,24 @@ final class LocationRecorder: NSObject {
         super.init()
         manager.delegate = self
         UIDevice.current.isBatteryMonitoringEnabled = true
+        watchAppState()
+    }
+
+    /// Going to the background and coming back are the moments recording
+    /// has been breaking at, so they are worth a line each.
+    private func watchAppState() {
+        let notices: [(Notification.Name, String)] = [
+            (UIApplication.didEnterBackgroundNotification, "Went to the background"),
+            (UIApplication.willEnterForegroundNotification, "Came to the foreground"),
+        ]
+        for (name, message) in notices {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    self.log("app", "\(message) — \(self.describeState())")
+                }
+            }
+        }
     }
 
     // MARK: Control
@@ -63,7 +113,10 @@ final class LocationRecorder: NSObject {
         isRunning = true
         manager.allowsBackgroundLocationUpdates = true
         manager.pausesLocationUpdatesAutomatically = false  // TrackingPolicy decides when to pause
-        manager.showsBackgroundLocationIndicator = false
+        // Shown while updates run. Hiding it is reported to cost the
+        // background from iOS 16.4 on, and it is what the person is owed
+        // anyway: the app is using their location with the screen off.
+        manager.showsBackgroundLocationIndicator = true
         startWakeupServicesIfAlways()
         geofence.start { [weak self] date in
             self?.log("geofence", "Left the stationary area")
@@ -73,9 +126,22 @@ final class LocationRecorder: NSObject {
             guard let self else { return }
             lastMotion = kind
             handle(.motion(kind, confident: confident, at: date.timeIntervalSince1970))
+            // Core Motion stamps its events when the activity began, which
+            // can be minutes ago, so the policy gets the time of day as
+            // well. Waking for motion is often the only chance to notice
+            // that the fixes stopped.
+            if confident, kind.isMoving {
+                handle(.tick(at: Date().timeIntervalSince1970))
+            }
         }
-        log("start", status == .authorizedAlways ? "Recording with Always permission"
-                                                 : "Recording while the app is in use only")
+        // Starting while the app is already in the background means iOS
+        // relaunched us for a location event rather than the person opening
+        // the app. That is the case that has been failing, so name it.
+        let relaunched = UIApplication.shared.applicationState == .background
+        log("start", (relaunched ? "Relaunched in the background. " : "")
+            + (status == .authorizedAlways ? "Recording with Always permission"
+                                           : "Recording while the app is in use only")
+            + " — \(describeState())")
         handle(.start(at: Date().timeIntervalSince1970))
     }
 
@@ -84,8 +150,12 @@ final class LocationRecorder: NSObject {
         handle(.stop)
         manager.stopMonitoringVisits()
         manager.stopMonitoringSignificantLocationChanges()
+        session?.invalidate()
+        session = nil
+        manager.showsBackgroundLocationIndicator = false
         motion.stop()
         isRunning = false
+        health = .off
         log("stop", "Recording switched off")
         store.flush()
     }
@@ -120,35 +190,84 @@ final class LocationRecorder: NSObject {
         }
         mode = policy.mode
         profile = policy.profile
+        refreshHealth()
         guard policy.mode != before else { return }
         switch policy.mode {
         case .moving:
             log("moving", "GPS on (\(policy.profile.rawValue))")
         case .stationary(let anchor):
+            reportTallyIfDue(force: true)
             log("stationary", anchor == nil ? "GPS off, no fix found" : "GPS off, waiting to leave")
             store.flush()
         case .off:
-            break
+            reportTallyIfDue(force: true)
         }
+    }
+
+    private func refreshHealth() {
+        let now: RecordingHealth
+        switch policy.mode {
+        case .off:
+            now = .off
+        case .moving:
+            now = policy.isStalled ? .stalled : .recording
+        case .stationary:
+            now = .waiting
+        }
+        guard now != health else { return }
+        if now == .stalled {
+            log("stalled", "Recording, but no fixes are arriving — \(describeState())")
+        } else if health == .stalled {
+            log("recovered", "Fixes are arriving again")
+        }
+        health = now
+    }
+
+    /// Permission, accuracy and the app's own state, in one short phrase.
+    /// Reduced accuracy explains a bad walk on its own, so it is worth
+    /// having in the log next to every start and every stall.
+    private func describeState() -> String {
+        let permission: String
+        switch manager.authorizationStatus {
+        case .authorizedAlways: permission = "Always"
+        case .authorizedWhenInUse: permission = "When in use"
+        case .denied: permission = "Denied"
+        case .restricted: permission = "Restricted"
+        case .notDetermined: permission = "Not asked"
+        @unknown default: permission = "Unknown"
+        }
+        let accuracy = manager.accuracyAuthorization == .fullAccuracy ? "full accuracy" : "REDUCED accuracy"
+        let state: String
+        switch UIApplication.shared.applicationState {
+        case .active: state = "foreground"
+        case .inactive: state = "inactive"
+        case .background: state = "background"
+        @unknown default: state = "unknown"
+        }
+        return "\(permission), \(accuracy), \(state)"
     }
 
     private func perform(_ action: TrackingAction) {
         switch action {
         case .startContinuousUpdates(let profile):
-            switch profile {
-            case .onFoot:
-                manager.activityType = .fitness
-                manager.desiredAccuracy = kCLLocationAccuracyBest
-                manager.distanceFilter = 5
-            case .vehicle:
-                manager.activityType = .automotiveNavigation
-                manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-                manager.distanceFilter = 20
-            }
-            manager.startUpdatingLocation()
-            startTicking()
+            beginUpdates(profile)
+        case .restartContinuousUpdates(let profile):
+            // Core Location has gone quiet while we are still moving. Stop
+            // and start again: on a real phone that is what brings the
+            // updates back, and it costs one line in the log if it does not.
+            log("stall", "No fixes for \(Int(policy.configuration.stallTimeout))s while moving"
+                + " — asking again (\(policy.restarts))")
+            // The session is deliberately kept across the restart. Letting
+            // it go and taking a new one leaves an instant holding none,
+            // and that instant is exactly when the app is least safe: it
+            // has just admitted it is getting nothing.
+            manager.stopUpdatingLocation()
+            beginUpdates(profile)
         case .stopContinuousUpdates:
             manager.stopUpdatingLocation()
+            session?.invalidate()
+            session = nil
+            manager.showsBackgroundLocationIndicator = false
             stopTicking()
         case let .setGeofence(center, radius):
             geofence.setAnchor(CLLocationCoordinate2D(center), radius: radius)
@@ -156,7 +275,37 @@ final class LocationRecorder: NSObject {
             geofence.clearAnchor()
         case .breakTrace:
             tracer.breakTrace()
+            thinner.reset()
         }
+    }
+
+    private func beginUpdates(_ profile: LocationProfile) {
+        switch profile {
+        case .onFoot:
+            manager.activityType = .fitness
+            manager.desiredAccuracy = kCLLocationAccuracyBest
+        case .vehicle:
+            manager.activityType = .automotiveNavigation
+            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+        }
+        // Every fix the phone has, not every fifth metre. The thinning that
+        // the distance filter used to do is in `FixThinner` now, after the
+        // policy has seen the fix — because a filtered-out fix is still
+        // proof that recording is alive, and that proof is what keeps the
+        // app from being suspended.
+        manager.distanceFilter = kCLDistanceFilterNone
+        manager.showsBackgroundLocationIndicator = true
+        beginSession()
+        manager.startUpdatingLocation()
+        startTicking()
+    }
+
+    /// Created whenever updates run, which includes the relaunch case: iOS
+    /// wakes the app for a geofence or a significant change, the policy
+    /// starts updates, and the session comes back with them.
+    private func beginSession() {
+        guard session == nil else { return }
+        session = CLBackgroundActivitySession()
     }
 
     private func startTicking() {
@@ -176,6 +325,7 @@ final class LocationRecorder: NSObject {
     // MARK: Fixes
 
     private func receive(_ locations: [CLLocation]) {
+        noteArrival(count: locations.count)
         for location in locations {
             let sample = LocationSample(location)
             switch policy.mode {
@@ -189,15 +339,92 @@ final class LocationRecorder: NSObject {
                 break
             }
         }
+        reportTallyIfDue()
+    }
+
+    /// A gap in the arrivals is the symptom this whole change is about, so
+    /// it is noticed as it happens rather than worked out afterwards.
+    private func noteArrival(count: Int) {
+        let now = Date()
+        if case .moving = policy.mode, let last = lastFixArrived {
+            let gap = now.timeIntervalSince(last)
+            if gap >= Self.gapWorthLogging {
+                log("gap", String(format: "%.0f s with no fixes while moving", gap))
+            }
+        }
+        lastFixArrived = now
+        tally.received += count
     }
 
     private func record(_ sample: LocationSample) {
         lastSample = sample
-        guard filter.accept(sample) else { return }
+        switch filter.judge(sample) {
+        case .kept:
+            break
+        case .vague:
+            tally.vague += 1
+            return
+        case .tooSoon:
+            tally.tooSoon += 1
+            return
+        case .teleport:
+            tally.teleport += 1
+            return
+        }
+        // Every fix above reached TrackingPolicy; only the ones that add a
+        // line to the map are written down.
+        guard thinner.keep(sample, profile: policy.profile) else {
+            tally.thinned += 1
+            return
+        }
+        tally.saved += 1
         store.append(sample)
         let touches = tracer.add(sample)
         guard !touches.isEmpty else { return }
         coverage.add(store.record(touches))
+    }
+
+    private func reportTallyIfDue(force: Bool = false) {
+        let now = Date()
+        guard tally.received > 0 else { return }
+        guard force || now.timeIntervalSince(lastTallyLog) >= Self.tallyInterval else { return }
+        log("fixes", tally.summary(over: now.timeIntervalSince(lastTallyLog)))
+        tally = FixTally()
+        lastTallyLog = now
+    }
+}
+
+/// What the map says about recording. `recording` and `isRunning` are not
+/// the same thing: recording can be switched on, authorised, and getting
+/// nothing at all, which is the failure this is here to show.
+enum RecordingHealth: Equatable, Sendable {
+    /// Switched off, or not authorised.
+    case off
+    /// Moving, with fixes arriving.
+    case recording
+    /// Standing still. GPS is off on purpose, waiting to be woken.
+    case waiting
+    /// Moving, with nothing arriving. Something is wrong.
+    case stalled
+}
+
+/// Fixes received, and what became of them. Logged as one line every few
+/// minutes rather than one line each, so the log stays readable.
+private struct FixTally {
+    var received = 0
+    var saved = 0
+    var vague = 0
+    var tooSoon = 0
+    var teleport = 0
+    var thinned = 0
+
+    func summary(over seconds: TimeInterval) -> String {
+        var parts = ["\(received) in \(Int(seconds / 60))m", "\(saved) saved"]
+        if thinned > 0 { parts.append("\(thinned) too close") }
+        if vague > 0 { parts.append("\(vague) vague") }
+        if tooSoon > 0 { parts.append("\(tooSoon) too soon") }
+        if teleport > 0 { parts.append("\(teleport) teleport") }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -222,6 +449,7 @@ extension LocationRecorder: CLLocationManagerDelegate {
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         MainActor.assumeIsolated {
+            log("permission", "Changed — \(describeState())")
             switch status {
             case .authorizedAlways, .authorizedWhenInUse:
                 startIfAuthorized()

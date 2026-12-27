@@ -238,6 +238,7 @@ struct EnamelApp: View {
                             summary: summary,
                             routes: shownRoutes,
                             isRecording: recorder.isRunning,
+                            health: recorder.health,
                             canFindMe: permissions.hasAnyLocation,
                             clearing: clearing,
                             snapped: snapped,
