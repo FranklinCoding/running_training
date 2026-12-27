@@ -158,6 +158,18 @@ public enum BrooklynStreets {
         public let path: [GeoCoordinate]
     }
 
+    /// Roughly how long a hand-drawn walk is, in metres. Used when the
+    /// walk is being rebuilt on the real network: the drawing says where
+    /// and how far, the network says exactly which streets.
+    public static func length(of walk: Walk) -> Double {
+        guard walk.path.count > 1 else { return 0 }
+        var total = 0.0
+        for index in 1..<walk.path.count {
+            total += StreetNetwork.metres(walk.path[index - 1], walk.path[index])
+        }
+        return total
+    }
+
     /// Out along Eastern Parkway and back the same way, which is what most
     /// walks are: ground already counted, walked again.
     public static let easternParkwayAndBack = Walk(

@@ -107,7 +107,9 @@ final class NetworkTests: XCTestCase {
         XCTAssertGreaterThan(Double(placed) / Double(sidewalks), 0.95,
                              "nearly every sidewalk belongs to a street")
         // And a street's servants are sidewalks, not other streets.
-        for (parent, servants) in network.servants.prefix(200) {
+        for parent in stride(from: 0, to: min(network.edges.count, 20_000), by: 97).map({ Int32($0) }) {
+            let servants = network.servants(of: parent)
+            guard !servants.isEmpty else { continue }
             XCTAssertTrue(network.edges[Int(parent)].kind.isRoad)
             for servant in servants {
                 XCTAssertFalse(network.edges[Int(servant)].kind.isRoad)
@@ -140,8 +142,8 @@ final class NetworkTests: XCTestCase {
         // node an edge touches has that edge in its own list.
         for index in stride(from: 0, to: network.edges.count, by: 1_013) {
             let edge = network.edges[index]
-            XCTAssertTrue(network.outgoing[Int(edge.from)].contains(Int32(index)))
-            XCTAssertTrue(network.outgoing[Int(edge.to)].contains(Int32(index)))
+            XCTAssertTrue(network.outgoing(edge.from).contains(Int32(index)))
+            XCTAssertTrue(network.outgoing(edge.to).contains(Int32(index)))
         }
     }
 }

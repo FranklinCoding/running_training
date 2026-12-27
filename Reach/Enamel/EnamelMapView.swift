@@ -1,4 +1,5 @@
 import MapKit
+import os
 import ReachCore
 import SwiftUI
 
@@ -14,6 +15,18 @@ struct SoftMapView: UIViewRepresentable {
     let overlay: SoftOverlay
     let revision: Int
     let paint: SoftPaint
+    /// The fog, which is what the map is now: everywhere dimmed except
+    /// where the walking was. Nil only while the street network is being
+    /// read, or if it could not be.
+    var fog: FogOverlay?
+    /// Goes up with every change to the fog. Here as a stored property, and
+    /// not read off the overlay, because the overlay is one object for the
+    /// life of the map: without something of SwiftUI's own changing, the
+    /// view is equal to the last one and `updateUIView` is never called.
+    var fogRevision = 0
+    /// Whether to draw the old ribbon of raw fixes as well. Off: the fog
+    /// replaced it. Kept so that the two can be put side by side.
+    var showsRawTrack = false
     var dark: Bool
     /// Where to open. The screens always pass one; the default is only
     /// so this is usable from a preview.
@@ -48,8 +61,18 @@ struct SoftMapView: UIViewRepresentable {
         // Under the labels. Street names were the thing hardest to read
         // when explored ground was a solid plate, and putting the ribbon
         // beneath them means it can never cover one.
-        map.addOverlay(overlay, level: .aboveRoads)
-        context.coordinator.shown = overlay
+        if showsRawTrack {
+            map.addOverlay(overlay, level: .aboveRoads)
+            context.coordinator.shown = overlay
+        }
+        // Above the labels, so a street you have not walked is dimmed along
+        // with its name, and one you have is bright along with its name.
+        // Fog that left the lettering crisp would read as a filter rather
+        // than as a place you have not been.
+        if let fog {
+            map.addOverlay(fog, level: .aboveLabels)
+            context.coordinator.fog = fog
+        }
         context.coordinator.revision = revision
         map.layoutMargins.bottom = bottomInset
         map.setUserTrackingMode(following, animated: false)
@@ -78,10 +101,30 @@ struct SoftMapView: UIViewRepresentable {
         if map.userTrackingMode != following {
             map.setUserTrackingMode(following, animated: true)
         }
-        if context.coordinator.shown !== overlay {
+        if showsRawTrack, context.coordinator.shown !== overlay {
             if let previous = context.coordinator.shown { map.removeOverlay(previous) }
             context.coordinator.shown = overlay
             map.addOverlay(overlay, level: .aboveRoads)
+        }
+        if !showsRawTrack, let previous = context.coordinator.shown {
+            map.removeOverlay(previous)
+            context.coordinator.shown = nil
+        }
+        // When the fog changes — new walking, a new strength, a switch to
+        // dark — every tile MapKit has already drawn is out of date. Asking
+        // the renderer to redraw refreshes some of them and leaves the rest,
+        // which looks like a window left open. Taking the overlay off and
+        // putting it back is the one thing that reliably throws all of them
+        // away, so that is what a change does. It is not done on every pass:
+        // only when the revision moves.
+        if let fog, context.coordinator.fog !== fog {
+            if let previous = context.coordinator.fog { map.removeOverlay(previous) }
+            context.coordinator.fog = fog
+            context.coordinator.drawnFogRevision = fogRevision
+            map.addOverlay(fog, level: .aboveLabels)
+        } else if fog != nil, context.coordinator.drawnFogRevision != fogRevision {
+            context.coordinator.drawnFogRevision = fogRevision
+            context.coordinator.refreshFog()
         }
         if context.coordinator.revision != revision {
             context.coordinator.revision = revision
@@ -103,6 +146,16 @@ struct SoftMapView: UIViewRepresentable {
         let followingChanged: (MKUserTrackingMode) -> Void
         var revision = 0
         var shown: SoftOverlay?
+        var fog: FogOverlay?
+    /// Goes up with every change to the fog. Here as a stored property, and
+    /// not read off the overlay, because the overlay is one object for the
+    /// life of the map: without something of SwiftUI's own changing, the
+    /// view is equal to the last one and `updateUIView` is never called.
+    var fogRevision = 0
+        var drawnFogRevision = -1
+        private weak var fogRenderer: FogRenderer?
+
+        func refreshFog() { fogRenderer?.refresh() }
         private weak var renderer: MKOverlayRenderer?
         private weak var drawing: SoftOverlay?
         private var link: CADisplayLink?
@@ -118,7 +171,10 @@ struct SoftMapView: UIViewRepresentable {
 
         deinit { link?.invalidate() }
 
-        func redraw() { renderer?.setNeedsDisplay() }
+        func redraw() {
+            renderer?.setNeedsDisplay()
+            fogRenderer?.setNeedsDisplay()
+        }
 
         func keepDrawing(_ overlay: SoftOverlay) {
             drawing = overlay
@@ -141,6 +197,12 @@ struct SoftMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            if let fog = overlay as? FogOverlay {
+                let made = FogRenderer(overlay: fog)
+                made.alpha = CGFloat(fog.paint.strength)
+                fogRenderer = made
+                return made
+            }
             guard let soft = overlay as? SoftOverlay else { return MKOverlayRenderer(overlay: overlay) }
             let made = SoftCoverageRenderer(overlay: soft, paint: paint)
             renderer = made

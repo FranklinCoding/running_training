@@ -162,5 +162,12 @@ public struct SplitMix64: RandomNumberGenerator, Sendable {
         let span = UInt64(range.upperBound - range.lowerBound + 1)
         return range.lowerBound + Int(next() % span)
     }
+
+    /// A normal deviate, mean nought and deviation one, by Box–Muller.
+    public mutating func nextGaussian() -> Double {
+        let u = max(1e-12, nextDouble(in: 0...1))
+        let v = nextDouble(in: 0...1)
+        return (-2 * log(u)).squareRoot() * cos(2 * .pi * v)
+    }
 }
 #endif

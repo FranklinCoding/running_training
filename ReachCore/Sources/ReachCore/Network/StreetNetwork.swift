@@ -62,10 +62,14 @@ public struct StreetNetwork: Sendable {
         /// The stretch of street this belongs to: itself for a roadway, its
         /// street for a sidewalk or crossing, -1 for a park path.
         public var parent: Int32
-        /// Where along that street it runs, from 0 to 1. A sidewalk is cut
-        /// into pieces at every crossing, so each piece covers only part of
-        /// its street — and putting that part back in the right place is what
-        /// makes walking round a block add up to the whole way round.
+        /// Where along that street it runs, from 0 to 1, in its own
+        /// direction — so `parentFrom` may be the larger of the two when the
+        /// sidewalk was mapped the opposite way round from its street.
+        ///
+        /// A sidewalk is cut into a piece per crossing, so each piece covers
+        /// only part of its street, and putting that part back in the right
+        /// place is what makes walking round a block add up to the whole way
+        /// round rather than three quarters of it.
         public var parentFrom: Double
         public var parentTo: Double
         /// Where the points between its two ends live in the geometry blob.
@@ -83,25 +87,65 @@ public struct StreetNetwork: Sendable {
     public private(set) var blocks: [Block] = []
     public private(set) var names: [String] = []
 
-    /// Edges leaving each node, so walking the graph needs no search.
-    public private(set) var outgoing: [[Int32]] = []
-    /// The sidewalks and crossings that serve each stretch of street. A
-    /// stretch is walked when the roadway or any of these is.
-    public private(set) var servants: [Int32: [Int32]] = [:]
-    /// Which blocks each stretch of street bounds.
-    public private(set) var blocksAlong: [Int32: [Int32]] = [:]
+    /// Edges touching each node, flat, with `edgeStart` saying where each
+    /// node's run begins. `outgoing` reads from it.
+    private var edgeAt: [Int32] = []
+    private var edgeStart: [Int32] = []
+
+    /// The edges touching a node.
+    public func outgoing(_ node: Int32) -> ArraySlice<Int32> {
+        let index = Int(node)
+        guard index + 1 < edgeStart.count else { return [] }
+        return edgeAt[Int(edgeStart[index])..<Int(edgeStart[index + 1])]
+    }
+    private var servantAt: [Int32] = []
+    private var servantStart: [Int32] = []
+    private var blockAt: [Int32] = []
+    private var blockStart: [Int32] = []
+
+    /// The sidewalks and crossings that serve a stretch of street. A stretch
+    /// is walked when the roadway or any of these is.
+    public func servants(of street: Int32) -> ArraySlice<Int32> {
+        let index = Int(street)
+        guard index >= 0, index + 1 < servantStart.count else { return [] }
+        return servantAt[Int(servantStart[index])..<Int(servantStart[index + 1])]
+    }
+
+    /// Which blocks a stretch of street bounds.
+    public func blocksAlong(_ street: Int32) -> ArraySlice<Int32> {
+        let index = Int(street)
+        guard index >= 0, index + 1 < blockStart.count else { return [] }
+        return blockAt[Int(blockStart[index])..<Int(blockStart[index + 1])]
+    }
 
     private var geometry: [UInt8] = []
     private var blockBytes: [UInt8] = []
-    /// 100 m cells of edge ids.
-    private var grid: [Int64: [Int32]] = [:]
+    /// 100 m cells of edge ids, dense and flat.
+    private var gridAt: [Int32] = []
+    private var gridStart: [Int32] = []
+    private var gridRows = 0
+    private var gridColumns = 0
+    private var gridSouth = 0.0
+    private var gridWest = 0.0
 
     public enum Failure: Error { case notTheRightFile, truncated }
 
     // MARK: Reading
 
     public init(data: Data) throws {
-        var reader = Reader(data: data)
+        try data.withUnsafeBytes { raw in
+            try self.read(raw)
+        }
+        try index()
+    }
+
+    /// Reads the tables straight out of the mapped bytes.
+    ///
+    /// Through a raw buffer rather than through `Data`'s subscript, because
+    /// a million edges is eight million little reads and `Data` charges for
+    /// each one. The difference is seconds.
+    private mutating func read(_ raw: UnsafeRawBufferPointer) throws {
+        var reader = Reader(raw: raw)
         guard try reader.bytes(4) == Array("RCHN".utf8), try reader.u8() == 1 else {
             throw Failure.notTheRightFile
         }
@@ -147,48 +191,200 @@ public struct StreetNetwork: Sendable {
         try reader.align(4)
         geometry = try reader.bytes(Int(try reader.u32()))
         blockBytes = try reader.bytes(Int(try reader.u32()))
-
-        try index()
     }
 
     /// Everything that is faster to work out once than to store.
+    ///
+    /// All of it is counting and bucketing a million things, so it is written
+    /// the way that sort of code has to be written to be quick: count first,
+    /// then fill, into one flat array each, rather than a million small ones.
+    /// Done the obvious way with arrays of arrays and a dictionary of arrays,
+    /// this took seven and a half seconds, which is not a thing to do while
+    /// somebody waits for a map.
     private mutating func index() throws {
-        outgoing = [[Int32]](repeating: [], count: nodes.count)
-        for (index, edge) in edges.enumerated() {
+        var mark = Date()
+        func phase(_ name: String) {
+            if Self.traceIndexing {
+                print("INDEX \(name): \(String(format: "%.2f", Date().timeIntervalSince(mark))) s")
+            }
+            mark = Date()
+        }
+        phase("start")
+        // Edges at each node, as one flat array with a start offset per node.
+        var degree = [Int32](repeating: 0, count: nodes.count + 1)
+        for edge in edges {
             guard Int(edge.from) < nodes.count, Int(edge.to) < nodes.count else {
                 throw Failure.notTheRightFile
             }
-            outgoing[Int(edge.from)].append(Int32(index))
-            outgoing[Int(edge.to)].append(Int32(index))
+            degree[Int(edge.from)] += 1
+            degree[Int(edge.to)] += 1
+        }
+        edgeStart = [Int32](repeating: 0, count: nodes.count + 1)
+        var running: Int32 = 0
+        for node in 0..<nodes.count {
+            edgeStart[node] = running
+            running += degree[node]
+        }
+        edgeStart[nodes.count] = running
+        edgeAt = [Int32](repeating: 0, count: Int(running))
+        var cursor = edgeStart
+        for (index, edge) in edges.enumerated() {
+            edgeAt[Int(cursor[Int(edge.from)])] = Int32(index)
+            cursor[Int(edge.from)] += 1
+            edgeAt[Int(cursor[Int(edge.to)])] = Int32(index)
+            cursor[Int(edge.to)] += 1
+        }
+        phase("node edges")
+
+        // Sidewalks per street, and blocks per street.
+        //
+        // Written out longhand, with no closures anywhere near the arrays.
+        // The tidy version took a closure that filled a captured array, and
+        // a captured array is no longer uniquely referenced — so every one
+        // of four million `counts[cell] += 1` copied the whole array first.
+        // Loading went from under a second to seven minutes, for code that
+        // looked better.
+        // The same test in both passes, counting and filling. A street is
+        // its own parent, so counting those and not filling them left a
+        // hole in every street's run of sidewalks, and the hole read as
+        // edge zero — which is a street, and a street is nobody's sidewalk.
+        var servantCounts = [Int32](repeating: 0, count: edges.count + 1)
+        for (index, edge) in edges.enumerated()
+        where edge.parent >= 0 && edge.parent != Int32(index) {
+            servantCounts[Int(edge.parent)] += 1
+        }
+        servantStart = [Int32](repeating: 0, count: edges.count + 1)
+        var running2: Int32 = 0
+        for index in 0..<edges.count {
+            servantStart[index] = running2
+            running2 += servantCounts[index]
+        }
+        servantStart[edges.count] = running2
+        servantAt = [Int32](repeating: 0, count: Int(running2))
+        var servantCursor = servantStart
+        for (index, edge) in edges.enumerated()
+        where edge.parent >= 0 && edge.parent != Int32(index) {
+            servantAt[Int(servantCursor[Int(edge.parent)])] = Int32(index)
+            servantCursor[Int(edge.parent)] += 1
         }
 
-        for (index, edge) in edges.enumerated() where edge.parent >= 0 && edge.parent != Int32(index) {
-            servants[edge.parent, default: []].append(Int32(index))
-        }
-
+        var boundaryEdges: [Int32] = []
+        var boundaryBlocks: [Int32] = []
+        boundaryEdges.reserveCapacity(blocks.count * 5)
+        boundaryBlocks.reserveCapacity(blocks.count * 5)
         for blockIndex in blocks.indices {
             for edge in boundary(of: blockIndex) {
-                blocksAlong[edge, default: []].append(Int32(blockIndex))
+                boundaryEdges.append(edge)
+                boundaryBlocks.append(Int32(blockIndex))
             }
+        }
+        var blockCounts = [Int32](repeating: 0, count: edges.count + 1)
+        for edge in boundaryEdges where Int(edge) < edges.count { blockCounts[Int(edge)] += 1 }
+        blockStart = [Int32](repeating: 0, count: edges.count + 1)
+        var running3: Int32 = 0
+        for index in 0..<edges.count {
+            blockStart[index] = running3
+            running3 += blockCounts[index]
+        }
+        blockStart[edges.count] = running3
+        blockAt = [Int32](repeating: 0, count: Int(running3))
+        var blockCursor = blockStart
+        for position in boundaryEdges.indices where Int(boundaryEdges[position]) < edges.count {
+            let edge = Int(boundaryEdges[position])
+            blockAt[Int(blockCursor[edge])] = boundaryBlocks[position]
+            blockCursor[edge] += 1
         }
 
-        // The spatial grid, built by walking each edge's geometry.
+        phase("servants and blocks")
+
+        // The spatial grid.
+        //
+        // A dense one. The city is about 61 km by 53 km, so at 100 m that is
+        // 610 by 530 cells — a third of a million, which is an array. A
+        // dictionary of half a million small arrays is what made the first
+        // version of this slow.
+        var south = 90.0, north = -90.0, west = 180.0, east = -180.0
+        for node in nodes {
+            south = min(south, node.latitude); north = max(north, node.latitude)
+            west = min(west, node.longitude); east = max(east, node.longitude)
+        }
+        gridSouth = south - 0.01
+        gridWest = west - 0.01
+        gridRows = max(1, Int((north - south + 0.02) * Self.metresPerDegree / 100) + 1)
+        gridColumns = max(1, Int((east - west + 0.02) * Self.metresPerDegree
+                                 * Self.longitudeScale / 100) + 1)
+        phase("grid bounds \(gridRows)x\(gridColumns)")
+
+        // Which cells each edge passes through, as two flat arrays.
+        var cellOf: [Int32] = []
+        var edgeOf: [Int32] = []
+        cellOf.reserveCapacity(edges.count * 3)
+        edgeOf.reserveCapacity(edges.count * 3)
+        var scratch: [Int32] = []
         for index in edges.indices {
-            var seen = Set<Int64>()
-            let points = points(of: Int32(index))
-            guard points.count >= 2 else { continue }
-            for step in 1..<points.count {
-                let a = points[step - 1], b = points[step]
-                let steps = max(1, Int(Self.metres(a, b) / 50))
-                for t in 0...steps {
-                    let fraction = Double(t) / Double(steps)
-                    let key = Self.key(latitude: a.latitude + (b.latitude - a.latitude) * fraction,
-                                       longitude: a.longitude + (b.longitude - a.longitude) * fraction)
-                    if seen.insert(key).inserted { grid[key, default: []].append(Int32(index)) }
+            let edge = edges[index]
+            scratch.removeAll(keepingCapacity: true)
+            if edge.length <= 80 {
+                cells(between: nodes[Int(edge.from)], and: nodes[Int(edge.to)], into: &scratch)
+            } else {
+                let shape = points(of: Int32(index))
+                for step in 1..<max(2, shape.count) {
+                    cells(between: shape[step - 1], and: shape[min(step, shape.count - 1)],
+                          into: &scratch)
                 }
             }
+            for cell in scratch {
+                cellOf.append(cell)
+                edgeOf.append(Int32(index))
+            }
+        }
+        phase("grid walked, \(cellOf.count) entries")
+
+        var cellCounts = [Int32](repeating: 0, count: gridRows * gridColumns + 1)
+        for cell in cellOf { cellCounts[Int(cell)] += 1 }
+        gridStart = [Int32](repeating: 0, count: gridRows * gridColumns + 1)
+        var running4: Int32 = 0
+        for cell in 0..<(gridRows * gridColumns) {
+            gridStart[cell] = running4
+            running4 += cellCounts[cell]
+        }
+        gridStart[gridRows * gridColumns] = running4
+        gridAt = [Int32](repeating: 0, count: Int(running4))
+        var gridCursor = gridStart
+        for position in cellOf.indices {
+            let cell = Int(cellOf[position])
+            gridAt[Int(gridCursor[cell])] = edgeOf[position]
+            gridCursor[cell] += 1
+        }
+        phase("grid filled")
+    }
+
+    /// Every grid cell the straight line between two points crosses, added
+    /// to a scratch list. Takes the list `inout` rather than a closure, for
+    /// the reason written above.
+    private func cells(between a: GeoCoordinate, and b: GeoCoordinate, into found: inout [Int32]) {
+        let steps = max(1, min(400, Int(Self.metres(a, b) / 50)))
+        var last: Int32 = -1
+        for t in 0...steps {
+            let fraction = Double(t) / Double(steps)
+            let cell = self.cell(latitude: a.latitude + (b.latitude - a.latitude) * fraction,
+                                 longitude: a.longitude + (b.longitude - a.longitude) * fraction)
+            guard cell >= 0, Int32(cell) != last else { continue }
+            last = Int32(cell)
+            found.append(Int32(cell))
         }
     }
+
+    private func cell(latitude: Double, longitude: Double) -> Int {
+        let row = Int((latitude - gridSouth) * Self.metresPerDegree / 100)
+        let column = Int((longitude - gridWest) * Self.metresPerDegree * Self.longitudeScale / 100)
+        guard row >= 0, row < gridRows, column >= 0, column < gridColumns else { return -1 }
+        return row * gridColumns + column
+    }
+
+    /// Prints how long each part of the indexing took. Off unless a test
+    /// turns it on.
+    nonisolated(unsafe) public static var traceIndexing = false
 
     // MARK: Geometry
 
@@ -266,15 +462,18 @@ public struct StreetNetwork: Sendable {
     /// Every edge whose cell is within `radius` of a coordinate.
     public func edges(near point: GeoCoordinate, radius: Double) -> [Int32] {
         let reach = Int(ceil(radius / 100))
-        let metresPerDegree = 111_320.0
-        let latitudeStep = 100 / metresPerDegree
-        let longitudeStep = 100 / (metresPerDegree * cos(point.latitude * .pi / 180))
+        let row = Int((point.latitude - gridSouth) * Self.metresPerDegree / 100)
+        let column = Int((point.longitude - gridWest) * Self.metresPerDegree
+                         * Self.longitudeScale / 100)
         var found = Set<Int32>()
-        for dx in -reach...reach {
-            for dy in -reach...reach {
-                let key = Self.key(latitude: point.latitude + Double(dy) * latitudeStep,
-                                   longitude: point.longitude + Double(dx) * longitudeStep)
-                if let list = grid[key] { found.formUnion(list) }
+        for dy in -reach...reach {
+            let r = row + dy
+            guard r >= 0, r < gridRows else { continue }
+            for dx in -reach...reach {
+                let c = column + dx
+                guard c >= 0, c < gridColumns else { continue }
+                let cell = r * gridColumns + c
+                found.formUnion(gridAt[Int(gridStart[cell])..<Int(gridStart[cell + 1])])
             }
         }
         return Array(found)
@@ -332,12 +531,6 @@ public struct StreetNetwork: Sendable {
         return (gap, t * squared.squareRoot())
     }
 
-    static func key(latitude: Double, longitude: Double) -> Int64 {
-        let y = latitude * metresPerDegree
-        let x = longitude * metresPerDegree * longitudeScale
-        return Int64((x / 100).rounded(.down)) &* 1_000_003 &+ Int64((y / 100).rounded(.down))
-    }
-
     static func int32(_ bytes: [UInt8], _ offset: Int) -> Int32 {
         Int32(bitPattern: UInt32(bytes[offset])
               | (UInt32(bytes[offset + 1]) << 8)
@@ -346,26 +539,37 @@ public struct StreetNetwork: Sendable {
     }
 
     private struct Reader {
-        let data: Data
+        let raw: UnsafeRawBufferPointer
         var offset = 0
 
         mutating func bytes(_ count: Int) throws -> [UInt8] {
-            guard offset + count <= data.count else { throw Failure.truncated }
+            guard count >= 0, offset + count <= raw.count else { throw Failure.truncated }
             defer { offset += count }
-            return Array(data[data.startIndex + offset ..< data.startIndex + offset + count])
+            return [UInt8](UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + count)]))
         }
-        mutating func u8() throws -> UInt8 { try bytes(1)[0] }
+        mutating func u8() throws -> UInt8 {
+            guard offset < raw.count else { throw Failure.truncated }
+            defer { offset += 1 }
+            return raw[offset]
+        }
         mutating func u16() throws -> UInt16 {
-            let b = try bytes(2); return UInt16(b[0]) | (UInt16(b[1]) << 8)
+            guard offset + 2 <= raw.count else { throw Failure.truncated }
+            defer { offset += 2 }
+            return UInt16(raw[offset]) | (UInt16(raw[offset + 1]) << 8)
         }
         mutating func u32() throws -> UInt32 {
-            let b = try bytes(4)
-            return UInt32(b[0]) | (UInt32(b[1]) << 8) | (UInt32(b[2]) << 16) | (UInt32(b[3]) << 24)
+            guard offset + 4 <= raw.count else { throw Failure.truncated }
+            defer { offset += 4 }
+            return UInt32(raw[offset]) | (UInt32(raw[offset + 1]) << 8)
+                | (UInt32(raw[offset + 2]) << 16) | (UInt32(raw[offset + 3]) << 24)
         }
         mutating func i32() throws -> Int32 { Int32(bitPattern: try u32()) }
         mutating func string() throws -> String {
             let count = Int(try u8())
-            return String(decoding: try bytes(count), as: UTF8.self)
+            guard offset + count <= raw.count else { throw Failure.truncated }
+            defer { offset += count }
+            return String(decoding: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + count)]),
+                          as: UTF8.self)
         }
         mutating func align(_ to: Int) throws {
             while offset % to != 0 { _ = try u8() }

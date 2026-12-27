@@ -1,6 +1,7 @@
 import ReachCore
 import SwiftData
 import SwiftUI
+import os
 
 /// The app, in Enamel: Map and You on the rail, Settings behind You.
 ///
@@ -36,7 +37,21 @@ struct EnamelApp: View {
     /// mean showing a number the map no longer agrees with. The borough
     /// pages are written and waiting behind the design preview.
     @State private var progress: ExploredProgress?
+
+    /// The walking, laid onto the streets it was walked on, and the fog
+    /// lifted from it. Built in the background from the recorded fixes,
+    /// which are only ever read.
+    @State private var clearing = Clearing(openings: [])
+    @State private var snapped: SnappedWalking = .nothing
+    @State private var isSnapping = false
+    @State private var snapper: SnappedStore?
     #if DEBUG
+    /// Which of the three fog strengths to draw, so they can be compared
+    /// rather than argued about. Debug only; the app ships with medium.
+    @State private var fogStrength = FogPaint.Strength.medium
+    /// Draws the raw line of fixes instead of the fog, for a before and
+    /// after.
+    @State private var showsRawTrack = false
     /// Opens a screen straight from a launch argument, for taking
     /// screenshots on a machine with no Simulator.app to tap in. Debug
     /// builds only; it chooses a screen and changes nothing else.
@@ -67,8 +82,23 @@ struct EnamelApp: View {
             // pass over the stored cells, which is cheap next to drawing
             // them, and it keeps the figures honest without a second copy
             // of the truth to keep in step.
-            .task(id: reloadKey) { recount() }
+            .task(id: reloadKey) {
+                recount()
+                // Then the slow half: laying the walking onto the streets.
+                // The figures are up before it starts, and the map fills
+                // in when it arrives.
+                await snapInBackground()
+            }
             #if DEBUG
+            .task(id: "\(fogStrength)-\(showsRawTrack)") {
+                // Launch arguments, so the three strengths and the before
+                // and after can be photographed without anything to tap.
+                if let named = UserDefaults.standard.string(forKey: "fog"),
+                   let strength = FogPaint.Strength(rawValue: named) {
+                    fogStrength = strength
+                }
+                if UserDefaults.standard.bool(forKey: "rawTrack") { showsRawTrack = true }
+            }
             .task {
                 guard !openedFromLaunch else { return }
                 openedFromLaunch = true
@@ -130,7 +160,11 @@ struct EnamelApp: View {
                             summary: summary,
                             routes: shownRoutes,
                             isRecording: recorder.isRunning,
-                            canFindMe: permissions.hasAnyLocation)
+                            canFindMe: permissions.hasAnyLocation,
+                            clearing: clearing,
+                            snapped: snapped,
+                            fogStrength: shownFogStrength,
+                            showsRawTrack: shownRawTrack)
         case .you:
             EnamelYouScreen(section: $section,
                             summary: summary,
@@ -140,6 +174,92 @@ struct EnamelApp: View {
 
     /// The explored cells behind whichever dataset is on screen.
     @State private var shownCells: [H3Cell] = []
+
+    private var shownFogStrength: FogPaint.Strength {
+        #if DEBUG
+        return fogStrength
+        #else
+        return .medium
+        #endif
+    }
+
+    private var shownRawTrack: Bool {
+        #if DEBUG
+        return showsRawTrack
+        #else
+        return false
+        #endif
+    }
+
+    /// Lays the walking onto the streets.
+    ///
+    /// The fixes are read here, on the main thread, because that is where
+    /// SwiftData lives — and reading is the only thing anything does to
+    /// them. Everything after that is plain numbers, so the matching, which
+    /// is a minute's work for a year of walking the first time and nothing
+    /// at all afterwards, happens away from the thread that draws the map.
+    private func snapInBackground() async {
+        guard !isSnapping else { return }
+        isSnapping = true
+        defer { isSnapping = false }
+
+        #if DEBUG
+        let context = testMode.isOn ? testMode.store.context : self.context
+        let name = testMode.isOn ? "SnappedTest.bin" : "Snapped.bin"
+        #else
+        let context = self.context
+        let name = "Snapped.bin"
+        #endif
+
+        let result = await Task.detached(priority: .userInitiated) { () -> SnappedWalking? in
+            guard let network = CityNetwork.load() else { return nil }
+            let store = await SnappedStore(network: network,
+                                           directory: URL.applicationSupportDirectory,
+                                           name: name)
+            guard let store else { return nil }
+            let mark = await Self.fingerprint(of: context)
+            store.reconcile(with: mark, networkSize: CityNetwork.size)
+            let since = store.start(networkSize: CityNetwork.size)
+            let samples = await Self.fixes(from: context, since: since)
+            store.add(samples, since: since, networkSize: CityNetwork.size, fingerprint: mark)
+            let openings = store.explored.openings()
+            return SnappedWalking(clearing: Clearing(openings: openings),
+                                  squareMetres: store.explored.squareMetres,
+                                  metresWalked: store.explored.metresWalked,
+                                  blocksFilled: store.explored.blocksFilled)
+        }.value
+
+        guard let result else { return }
+        clearing = result.clearing
+        snapped = result
+    }
+
+    /// How the recorded fixes look from outside, so a cache can tell
+    /// whether they are still the ones it was built from. A read, and the
+    /// cheapest one there is.
+    @MainActor
+    private static func fingerprint(of context: ModelContext) -> SnappedStore.Fingerprint {
+        let descriptor = FetchDescriptor<PointBatch>(sortBy: [SortDescriptor(\.start)])
+        let batches = (try? context.fetch(descriptor)) ?? []
+        return SnappedStore.Fingerprint(
+            batches: batches.count,
+            firstFix: batches.first?.start.timeIntervalSince1970 ?? 0)
+    }
+
+    /// Every recorded fix after a date, decoded. A read and nothing else.
+    @MainActor
+    private static func fixes(from context: ModelContext, since: Date) -> [LocationSample] {
+        let descriptor = FetchDescriptor<PointBatch>(
+            predicate: #Predicate { $0.end > since },
+            sortBy: [SortDescriptor(\.start)])
+        let batches = (try? context.fetch(descriptor)) ?? []
+        var samples: [LocationSample] = []
+        for batch in batches {
+            samples.append(contentsOf: (try? PointCodec.decode(batch.payload)) ?? [])
+        }
+        return samples
+    }
+
 }
 
 /// Settings with the running app's own state in it: the recording switch,

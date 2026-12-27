@@ -41,6 +41,7 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
     case everyTitle
     case realStreets
     case realStreetsYear
+    case scenarios
 
     public var id: String { rawValue }
 
@@ -57,6 +58,7 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
         case .everyTitle: return "Unlock every title"
         case .realStreets: return "Real streets"
         case .realStreetsYear: return "Real streets, a year"
+        case .scenarios: return "The hard cases"
         }
     }
 
@@ -72,6 +74,9 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
             return "A fortnight of walks that follow real Brooklyn streets, for judging how the map looks."
         case .realStreetsYear:
             return "A year of those same walks, for seeing whether well-walked streets stay readable or fill in."
+        case .scenarios:
+            return "One of each hard case, on real streets: round a block, a park path, across "
+                + "a lawn, over a bridge, two parallel streets, Midtown drift and a subway gap."
         }
     }
 
@@ -89,28 +94,38 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
     /// produces evening walks that have not happened yet. Those are dropped
     /// here: test data that runs into the future would make "today" and
     /// "last walk" wrong on every screen built on top of it.
-    public func outings(endingOn end: Date, seed: UInt64 = TestPreset.defaultSeed) -> [Outing] {
-        generate(endingOn: end, seed: seed).filter { $0.start <= end }
+    /// The walks this preset is made of.
+    ///
+    /// Hand the real street network in and every route is laid on real
+    /// streets and paths, with GPS error put back on top, which is what the
+    /// app does. Leave it out and the old invented grid is used instead, so
+    /// the unit tests that have no bundle to read still run.
+    public func outings(endingOn end: Date, seed: UInt64 = TestPreset.defaultSeed,
+                        network: StreetNetwork? = nil) -> [Outing] {
+        generate(endingOn: end, seed: seed, network: network).filter { $0.start <= end }
     }
 
-    private func generate(endingOn end: Date, seed: UInt64) -> [Outing] {
+    private func generate(endingOn end: Date, seed: UInt64,
+                          network: StreetNetwork?) -> [Outing] {
         switch self {
         case .newUser:
             return []
         case .oneMonth:
-            return Self.history(days: 30, endingOn: end, seed: seed)
+            return Self.history(days: 30, endingOn: end, seed: seed, network: network)
         case .oneYear:
-            return Self.history(days: 365, endingOn: end, seed: seed &+ 1)
+            return Self.history(days: 365, endingOn: end, seed: seed &+ 1, network: network)
         case .boroughLoyalist:
-            return Self.loyalist(endingOn: end, seed: seed &+ 2)
+            return Self.loyalist(endingOn: end, seed: seed &+ 2, network: network)
         case .explorer:
-            return Self.explorer(endingOn: end, seed: seed &+ 3)
+            return Self.explorer(endingOn: end, seed: seed &+ 3, network: network)
         case .everyTitle:
             return Self.everyTitle(endingOn: end, seed: seed &+ 4)
         case .realStreets:
-            return Self.realStreets(endingOn: end, seed: seed &+ 5)
+            return Self.realStreets(endingOn: end, seed: seed &+ 5, network: network)
         case .realStreetsYear:
-            return Self.realStreets(endingOn: end, seed: seed &+ 5, days: 365)
+            return Self.realStreets(endingOn: end, seed: seed &+ 5, days: 365, network: network)
+        case .scenarios:
+            return Self.scenarios(endingOn: end, seed: seed &+ 6, network: network)
         }
     }
 }
@@ -120,6 +135,69 @@ public enum TestPreset: String, CaseIterable, Codable, Sendable, Identifiable {
 extension TestPreset {
     private static let home = TestCity.brooklyn
     private static let work = TestCity.manhattan
+
+    /// How far the GPS wanders in each part of town.
+    ///
+    /// Midtown is the worst of it: glass and steel on both sides of a
+    /// narrow street send the signal round twice before it arrives. Open
+    /// Brooklyn is a quarter of that. These numbers are what the matcher
+    /// has to cope with, so the test data has to have them.
+    private static func drift(near place: GeoCoordinate) -> Double {
+        let midtown = GeoCoordinate(latitude: 40.7549, longitude: -73.9840)
+        let downtown = GeoCoordinate(latitude: 40.7074, longitude: -74.0113)
+        let toMidtown = StreetNetwork.metres(place, midtown)
+        let toDowntown = StreetNetwork.metres(place, downtown)
+        if min(toMidtown, toDowntown) < 2_500 { return 20 }
+        if min(toMidtown, toDowntown) < 5_000 { return 12 }
+        return 7
+    }
+
+    /// One walk on the real network, with GPS error on it.
+    ///
+    /// Falls back to the invented grid when there is no network to read,
+    /// which is how the unit tests run without the app's bundle.
+    private static func walk(metres: Double, around area: TestCity.Area,
+                             spread: Double = 0, network: StreetNetwork?,
+                             rng: inout SplitMix64) -> [GeoCoordinate] {
+        guard let network else {
+            var router = GridRouter(area: area, seed: rng.next())
+            return spread > 0
+                ? router.route(metres: metres, spread: spread)
+                : router.route(metres: metres)
+        }
+        // Somewhere in the neighbourhood, not always the same corner.
+        let reach = max(spread, 700)
+        let place = GeoCoordinate(
+            latitude: area.centre.latitude
+                + rng.nextDouble(in: -reach...reach) / StreetNetwork.metresPerDegree,
+            longitude: area.centre.longitude
+                + rng.nextDouble(in: -reach...reach)
+                / (StreetNetwork.metresPerDegree * StreetNetwork.longitudeScale))
+        var router = NetworkRouter(network: network, seed: rng.next())
+        let clean = router.route(metres: metres, from: place)
+        guard clean.count > 2 else {
+            var fallback = GridRouter(area: area, seed: rng.next())
+            return fallback.route(metres: metres)
+        }
+        let dense = Scenarios.densify(clean, everyMetres: 12)
+        return NetworkRouter.drifted(dense, metres: drift(near: place), seed: rng.next())
+    }
+
+    /// The hard cases, one after another over a fortnight.
+    private static func scenarios(endingOn end: Date, seed: UInt64,
+                                  network: StreetNetwork?) -> [Outing] {
+        guard let network else { return [] }
+        let calendar = calendar
+        var outings: [Outing] = []
+        for (index, scenario) in Scenarios.all(network: network, seed: seed).enumerated() {
+            guard let day = calendar.date(byAdding: .day, value: -(index * 2), to: end),
+                  let start = at(hour: 9 + index, minute: 15, on: day, calendar: calendar)
+            else { continue }
+            outings.append(Outing(start: start, mode: .walk,
+                                  path: scenario.recorded, samplingMetres: 10))
+        }
+        return outings.sorted { $0.start < $1.start }
+    }
 
     /// A generator for one calendar day, so that day's walks are the same
     /// whenever the preset is built.
@@ -139,7 +217,8 @@ extension TestPreset {
 
 
     /// Commute-and-errands daily rhythm, the shape most real histories take.
-    private static func history(days: Int, endingOn end: Date, seed: UInt64) -> [Outing] {
+    private static func history(days: Int, endingOn end: Date, seed: UInt64,
+                                network: StreetNetwork? = nil) -> [Outing] {
         let calendar = calendar
         var outings: [Outing] = []
 
@@ -151,23 +230,24 @@ extension TestPreset {
 
             if isWeekend {
                 // One longer wander, late morning.
-                var router = GridRouter(area: rng.nextInt(in: 0...1) == 0 ? home : work, seed: rng.next())
+                let area = rng.nextInt(in: 0...1) == 0 ? home : work
+                let wander = walk(metres: Double(rng.nextInt(in: 2500...4500)), around: area,
+                                  network: network, rng: &rng)
                 if let start = at(hour: 10, minute: rng.nextInt(in: 0...50), on: day, calendar: calendar) {
-                    outings.append(Outing(start: start, mode: .walk,
-                                          path: router.route(metres: Double(rng.nextInt(in: 2500...4500)))))
+                    outings.append(Outing(start: start, mode: .walk, path: wander))
                 }
             } else {
                 // Out in the morning, back in the evening, along similar streets.
-                var outbound = GridRouter(area: home, seed: rng.next())
-                let toStation = outbound.route(metres: Double(rng.nextInt(in: 700...1100)))
+                let toStation = walk(metres: Double(rng.nextInt(in: 700...1100)), around: home,
+                                     network: network, rng: &rng)
                 if let start = at(hour: 8, minute: rng.nextInt(in: 0...45), on: day, calendar: calendar) {
                     outings.append(Outing(start: start, mode: .walk, path: toStation))
                 }
 
-                var atWork = GridRouter(area: work, seed: rng.next())
+                let aboutWork = walk(metres: Double(rng.nextInt(in: 500...900)), around: work,
+                                     network: network, rng: &rng)
                 if let start = at(hour: 9, minute: rng.nextInt(in: 0...30), on: day, calendar: calendar) {
-                    outings.append(Outing(start: start, mode: .walk,
-                                          path: atWork.route(metres: Double(rng.nextInt(in: 500...900)))))
+                    outings.append(Outing(start: start, mode: .walk, path: aboutWork))
                 }
                 if let start = at(hour: 18, minute: rng.nextInt(in: 0...50), on: day, calendar: calendar) {
                     // Home the way they came, give or take.
@@ -184,7 +264,8 @@ extension TestPreset {
     /// they cut across blocks, so a ribbon drawn on them can only ever look
     /// like a stain. These go where a person could walk.
     private static func realStreets(endingOn end: Date, seed: UInt64,
-                                    days: Int = 14) -> [Outing] {
+                                    days: Int = 14,
+                                    network: StreetNetwork? = nil) -> [Outing] {
         let calendar = calendar
         var outings: [Outing] = []
         let walks = BrooklynStreets.all
@@ -201,7 +282,21 @@ extension TestPreset {
                 guard let start = at(hour: turn == 0 ? rng.nextInt(in: 8...10) : rng.nextInt(in: 17...19),
                                      minute: rng.nextInt(in: 0...55), on: day, calendar: calendar)
                 else { continue }
-                outings.append(Outing(start: start, mode: .walk, path: walk.path,
+                // On the real network the hand-drawn line is only a hint:
+                // it says roughly where, and the streets themselves say
+                // exactly where.
+                let path: [GeoCoordinate]
+                if let network, let first = walk.path.first {
+                    var router = NetworkRouter(network: network, seed: rng.next())
+                    let clean = router.route(metres: BrooklynStreets.length(of: walk), from: first)
+                    path = clean.count > 2
+                        ? NetworkRouter.drifted(Scenarios.densify(clean, everyMetres: 12),
+                                                metres: drift(near: first), seed: rng.next())
+                        : walk.path
+                } else {
+                    path = walk.path
+                }
+                outings.append(Outing(start: start, mode: .walk, path: path,
                                       samplingMetres: 10))
             }
         }
@@ -217,7 +312,8 @@ extension TestPreset {
 
     /// Brooklyn almost exclusively: over 60% of everything, which is what the
     /// loyalty rules look for.
-    private static func loyalist(endingOn end: Date, seed: UInt64) -> [Outing] {
+    private static func loyalist(endingOn end: Date, seed: UInt64,
+                                 network: StreetNetwork? = nil) -> [Outing] {
         let calendar = calendar
         var outings: [Outing] = []
 
@@ -225,18 +321,18 @@ extension TestPreset {
             guard let day = calendar.date(byAdding: .day, value: -dayOffset, to: end) else { continue }
             var rng = generator(for: day, seed: seed, calendar: calendar)
             let area = rng.nextInt(in: 0...9) == 0 ? TestCity.southBrooklyn : TestCity.brooklyn
-            var router = GridRouter(area: area, seed: rng.next())
+            let route = walk(metres: Double(rng.nextInt(in: 1800...3600)), around: area,
+                             spread: 1800, network: network, rng: &rng)
             if let start = at(hour: rng.nextInt(in: 8...19), minute: rng.nextInt(in: 0...59),
                               on: day, calendar: calendar) {
-                outings.append(Outing(start: start, mode: .walk,
-                                      path: router.route(metres: Double(rng.nextInt(in: 1800...3600)),
-                                                         spread: 1800)))
+                outings.append(Outing(start: start, mode: .walk, path: route))
             }
             // Rare trips out of the borough, so it is loyalty and not isolation.
             if dayOffset % 23 == 0 {
-                var away = GridRouter(area: TestCity.manhattan, seed: rng.next())
+                let away = walk(metres: 900, around: TestCity.manhattan,
+                                network: network, rng: &rng)
                 if let start = at(hour: 13, minute: 0, on: day, calendar: calendar) {
-                    outings.append(Outing(start: start, mode: .walk, path: away.route(metres: 900)))
+                    outings.append(Outing(start: start, mode: .walk, path: away))
                 }
             }
         }
@@ -244,7 +340,8 @@ extension TestPreset {
     }
 
     /// Thin coverage everywhere rather than deep coverage anywhere.
-    private static func explorer(endingOn end: Date, seed: UInt64) -> [Outing] {
+    private static func explorer(endingOn end: Date, seed: UInt64,
+                                 network: StreetNetwork? = nil) -> [Outing] {
         let calendar = calendar
         var outings: [Outing] = []
 
@@ -253,14 +350,13 @@ extension TestPreset {
                   let day = calendar.date(byAdding: .day, value: -dayOffset, to: end) else { continue }
             var rng = generator(for: day, seed: seed, calendar: calendar)
             let area = TestCity.all[rng.nextInt(in: 0...(TestCity.all.count - 1))]
-            var router = GridRouter(area: area, seed: rng.next())
             let mode: TravelMode = rng.nextInt(in: 0...4) == 0 ? .bike : .walk
+            // Wide spread, so walks rarely overlap each other.
+            let route = walk(metres: Double(rng.nextInt(in: 2000...5000)), around: area,
+                             spread: 3500, network: network, rng: &rng)
             if let start = at(hour: rng.nextInt(in: 7...20), minute: rng.nextInt(in: 0...59),
                               on: day, calendar: calendar) {
-                outings.append(Outing(start: start, mode: mode,
-                                      // Wide spread, so walks rarely overlap each other.
-                                      path: router.route(metres: Double(rng.nextInt(in: 2000...5000)),
-                                                         spread: 3500)))
+                outings.append(Outing(start: start, mode: mode, path: route))
             }
         }
         return outings

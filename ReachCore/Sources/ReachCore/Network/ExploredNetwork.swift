@@ -11,6 +11,9 @@ public struct ExploredNetwork: Sendable {
     /// How much of a block's edge has to be walked before the whole block
     /// fills in. Round the four sides of a city block and you have it.
     public static let blockThreshold = 0.90
+    /// How big a gap in a street's coverage counts as no gap at all. See
+    /// `merge(_:slack:)`.
+    public static let cornerSlack = 10.0
     /// And the largest block that fills. Ten acres: a city block is one or
     /// two, and Prospect Park is five hundred, so walking the path round the
     /// park opens the path and not the park. Bigger places fill in path by
@@ -41,7 +44,7 @@ public struct ExploredNetwork: Sendable {
     /// answered without keeping the walks themselves.
     public private(set) var firstWalked: [Int32: Double] = [:]
 
-    private let network: StreetNetwork
+    let network: StreetNetwork
 
     public init(network: StreetNetwork) {
         self.network = network
@@ -58,8 +61,16 @@ public struct ExploredNetwork: Sendable {
             let edge = network.edges[Int(run.edge)]
             var stretch = stretches[run.edge] ?? Stretch(intervals: [], length: edge.length)
             stretch.length = edge.length
-            stretch.intervals = Self.merge(stretch.intervals + [Interval(from: max(0, run.from),
-                                                                         to: min(edge.length, run.to))])
+            // Both ends clamped onto the edge, then put back in order.
+            // A run can reach a little past the end of its edge — the walk
+            // carries on and the projection goes with it — and clamping
+            // only one end of that turns the interval inside out, which
+            // reads as a negative length and a stretch that is less than
+            // nothing walked.
+            let from = min(max(0, run.from), edge.length)
+            let to = min(max(0, run.to), edge.length)
+            stretch.intervals = Self.merge(stretch.intervals
+                + [Interval(from: min(from, to), to: max(from, to))])
             stretches[run.edge] = stretch
             if firstWalked[run.edge] == nil { firstWalked[run.edge] = leg.started }
         }
@@ -68,14 +79,22 @@ public struct ExploredNetwork: Sendable {
     }
 
     /// Merges overlapping intervals, so walking a street twice is one stretch.
-    static func merge(_ intervals: [Interval]) -> [Interval] {
+    ///
+    /// `slack` closes gaps shorter than itself. You cannot be at both ends of
+    /// a block without having been in the middle of it, so a few metres
+    /// missing between two stretches is a seam in the recording rather than
+    /// ground that was not walked. Ten metres is the figure used for a
+    /// street's own coverage: it is about the width of the crossing at each
+    /// corner, which is where the seams actually are — a sidewalk stops being
+    /// a sidewalk a few metres before the junction, and somebody who walks
+    /// one side of a block on Tuesday and the next on Wednesday leaves one of
+    /// those gaps at every corner.
+    static func merge(_ intervals: [Interval], slack: Double = 1) -> [Interval] {
         guard intervals.count > 1 else { return intervals }
         let sorted = intervals.sorted { $0.from < $1.from }
         var result = [sorted[0]]
         for interval in sorted.dropFirst() {
-            // A stride of slack, so two walks down the same street that stop a
-            // few centimetres apart are not two stretches.
-            if interval.from <= result[result.count - 1].to + 1 {
+            if interval.from <= result[result.count - 1].to + slack {
                 result[result.count - 1].to = max(result[result.count - 1].to, interval.to)
             } else {
                 result.append(interval)
@@ -117,18 +136,22 @@ public struct ExploredNetwork: Sendable {
     public func coveredLength(ofStreet edge: Int32) -> Double {
         let street = network.edges[Int(edge)]
         var intervals = stretches[edge]?.intervals ?? []
-        for servant in network.servants[edge] ?? [] {
+        for servant in network.servants(of: edge) {
             guard let covered = stretches[servant], covered.length > 0 else { continue }
             let e = network.edges[Int(servant)]
+            // Signed, so a sidewalk mapped the other way round from its
+            // street still lands on the half of it that was walked.
             let span = (e.parentTo - e.parentFrom) * street.length
-            guard span > 0.5 else { continue }
+            guard abs(span) > 0.5 else { continue }
+            let start = e.parentFrom * street.length
             for interval in covered.intervals {
-                let from = e.parentFrom * street.length + interval.from / covered.length * span
-                let to = e.parentFrom * street.length + interval.to / covered.length * span
+                let from = start + interval.from / covered.length * span
+                let to = start + interval.to / covered.length * span
                 intervals.append(Interval(from: min(from, to), to: max(from, to)))
             }
         }
-        return Self.merge(intervals).reduce(0) { $0 + min(street.length, $1.to) - max(0, $1.from) }
+        return Self.merge(intervals, slack: Self.cornerSlack)
+            .reduce(0) { $0 + max(0, min(street.length, $1.to) - max(0, $1.from)) }
     }
 
     private mutating func closeBlocks(touchedBy edges: [Int32]) {
@@ -136,7 +159,7 @@ public struct ExploredNetwork: Sendable {
         for edge in edges {
             let stretch = network.edges[Int(edge)].parent
             let key = stretch >= 0 ? stretch : edge
-            for block in network.blocksAlong[key] ?? [] { candidates.insert(block) }
+            for block in network.blocksAlong(key) { candidates.insert(block) }
         }
         for block in candidates where !filledBlocks.contains(block) {
             guard network.blocks[Int(block)].area <= Self.largestFilledBlock else { continue }
@@ -159,6 +182,112 @@ public struct ExploredNetwork: Sendable {
     /// Open ground opens wider than a path, because that is what being on a
     /// lawn is like: you are not on a line, you are in a place.
     public static let openGroundWidth = 26.0
+
+    /// How much ground has been opened, in square metres.
+    ///
+    /// Measured by laying the openings onto a five-metre grid and counting
+    /// the squares, because that is the only way to get a number that
+    /// matches the picture. Streets cross, a sidewalk's corridor overlaps
+    /// its street's, a filled block overlaps the streets around it — add
+    /// their areas up and you get a number half as big again as anything on
+    /// screen. Counting squares counts each piece of ground once, which is
+    /// what somebody reading the figure thinks it means.
+    ///
+    /// Five metres because a street corridor is eighteen: fine enough that
+    /// the quantising is a percent or two, coarse enough that a year of
+    /// walking is a million squares rather than twenty-five million.
+    public static let countingGrid = 5.0
+
+    /// How far has been walked on the network, in metres: every stretch of
+    /// every street and path, counted once however many times it was walked.
+    public var metresWalked: Double {
+        stretches.values.reduce(0) { $0 + $1.coveredLength }
+    }
+
+    /// How many blocks have been filled in.
+    public var blocksFilled: Int { filledBlocks.count }
+
+    public var squareMetres: Double {
+        var squares = Set<Int64>()
+        for opening in openings() {
+            switch opening {
+            case .corridor(let points, let width), .ground(let points, let width):
+                Self.stamp(corridor: points, width: width, into: &squares)
+            case .block(let ring):
+                Self.stamp(ring: ring, into: &squares)
+            }
+        }
+        return Double(squares.count) * Self.countingGrid * Self.countingGrid
+    }
+
+    /// Marks the squares a corridor covers.
+    static func stamp(corridor points: [GeoCoordinate], width: Double, into squares: inout Set<Int64>) {
+        guard points.count >= 2 else { return }
+        let half = width / 2
+        let step = countingGrid / 2
+        for index in 1..<points.count {
+            let a = points[index - 1], b = points[index]
+            let metres = StreetNetwork.metres(a, b)
+            let along = max(1, Int(metres / step))
+            for s in 0...along {
+                let centre = Geo.interpolate(a, b, fraction: Double(s) / Double(along))
+                // The corridor is a band, so each point along it stamps a
+                // disc of its own half-width.
+                let across = max(1, Int(half / step))
+                for x in -across...across {
+                    for y in -across...across {
+                        let dx = Double(x) * step, dy = Double(y) * step
+                        guard (dx * dx + dy * dy).squareRoot() <= half else { continue }
+                        squares.insert(key(latitude: centre.latitude + dy / StreetNetwork.metresPerDegree,
+                                           longitude: centre.longitude
+                                               + dx / (StreetNetwork.metresPerDegree * StreetNetwork.longitudeScale)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks the squares inside a ring, by scanline.
+    static func stamp(ring: [GeoCoordinate], into squares: inout Set<Int64>) {
+        guard ring.count >= 3 else { return }
+        var south = ring[0].latitude, north = ring[0].latitude
+        var west = ring[0].longitude, east = ring[0].longitude
+        for point in ring {
+            south = min(south, point.latitude); north = max(north, point.latitude)
+            west = min(west, point.longitude); east = max(east, point.longitude)
+        }
+        let latitudeStep = countingGrid / StreetNetwork.metresPerDegree
+        let longitudeStep = countingGrid / (StreetNetwork.metresPerDegree * StreetNetwork.longitudeScale)
+        var latitude = south
+        while latitude <= north {
+            var crossings: [Double] = []
+            for index in ring.indices {
+                let a = ring[index], b = ring[(index + 1) % ring.count]
+                guard (a.latitude > latitude) != (b.latitude > latitude) else { continue }
+                let t = (latitude - a.latitude) / (b.latitude - a.latitude)
+                crossings.append(a.longitude + (b.longitude - a.longitude) * t)
+            }
+            crossings.sort()
+            var pair = 0
+            while pair + 1 < crossings.count {
+                var longitude = crossings[pair]
+                while longitude <= crossings[pair + 1] {
+                    squares.insert(key(latitude: latitude, longitude: longitude))
+                    longitude += longitudeStep
+                }
+                pair += 2
+            }
+            latitude += latitudeStep
+        }
+        _ = (west, east)
+    }
+
+    static func key(latitude: Double, longitude: Double) -> Int64 {
+        let y = Int64((latitude * StreetNetwork.metresPerDegree / countingGrid).rounded(.down))
+        let x = Int64((longitude * StreetNetwork.metresPerDegree
+                       * StreetNetwork.longitudeScale / countingGrid).rounded(.down))
+        return x &* 10_000_019 &+ y
+    }
 
     /// Everything the map opens, which is everything the numbers count.
     public func openings() -> [Opening] {
@@ -208,4 +337,36 @@ public struct ExploredNetwork: Sendable {
         }
         return result
     }
+}
+
+extension ExploredNetwork {
+    /// Puts back what was saved. Only for a cache being reloaded: everything
+    /// here can also be worked out again from the recorded fixes, and is
+    /// whenever the rules or the street map change.
+    public mutating func restore(edges: [Int32], intervals: [[Double]],
+                                 firstWalked: [Double], blocks: [Int32],
+                                 ground: [[Double]]) {
+        for (position, edge) in edges.enumerated() {
+            guard Int(edge) < network.edges.count, position < intervals.count else { continue }
+            let flat = intervals[position]
+            var stretch = Stretch(intervals: [], length: network.edges[Int(edge)].length)
+            var index = 0
+            while index + 1 < flat.count {
+                stretch.intervals.append(Interval(from: flat[index], to: flat[index + 1]))
+                index += 2
+            }
+            guard !stretch.intervals.isEmpty else { continue }
+            stretches[edge] = stretch
+            if position < firstWalked.count { self.firstWalked[edge] = firstWalked[position] }
+        }
+        filledBlocks = Set(blocks.filter { Int($0) < network.blocks.count })
+        openGround = ground.map { flat in
+            stride(from: 0, to: flat.count - 1, by: 2).map {
+                GeoCoordinate(latitude: flat[$0], longitude: flat[$0 + 1])
+            }
+        }.filter { $0.count >= 2 }
+    }
+
+    /// The network this was counted against, for callers that need it.
+    public var streets: StreetNetwork { network }
 }

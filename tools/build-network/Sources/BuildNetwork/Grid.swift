@@ -75,6 +75,13 @@ enum Parentage {
     /// sidewalks' own fractions, and since a sidewalk is cut into pieces at
     /// every crossing, each piece is only ever a fraction of one — so walking
     /// the whole way round a block reads as seven eighths of the way round.
+    /// Directed: `from` is where the sidewalk's own first point falls along
+    /// the street and `to` is where its last one does, so `from` may be the
+    /// larger of the two. A sidewalk mapped in the opposite direction from
+    /// its street is common and means nothing, but losing the direction
+    /// means a half-walked sidewalk is put back on the street at the wrong
+    /// half — which is exactly what made walking a block over four days read
+    /// as three quarters of the way round.
     struct Span {
         var parent: Int32
         var from: Double
@@ -116,10 +123,9 @@ enum Parentage {
             // Where its two ends fall along the street, so its coverage can be
             // put back onto the street rather than guessed at.
             let road = graph.edges[Int(best.id)]
-            let start = alongness(of: edge.points[0], on: road)
-            let finish = alongness(of: edge.points[edge.points.count - 1], on: road)
             parent[index] = Span(parent: best.id,
-                                 from: min(start, finish), to: max(start, finish))
+                                 from: alongness(of: edge.points[0], on: road),
+                                 to: alongness(of: edge.points[edge.points.count - 1], on: road))
         }
         return parent
     }

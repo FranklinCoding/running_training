@@ -30,6 +30,11 @@ final class ExploredNetworkTests: XCTestCase {
     /// sidewalk is chopped into a piece per crossing, so "walk each side's
     /// first sidewalk" covers a corner of each side and nothing else — which
     /// is not what going round a block is.
+    func ringWalk(_ block: Int32, in network: StreetNetwork,
+                  fraction: Double = 1.0, drift: Double = 6) -> [LocationSample] {
+        aroundTheBlock(block, in: network, fraction: fraction, drift: drift)
+    }
+
     private func aroundTheBlock(_ block: Int32, in network: StreetNetwork,
                                 fraction: Double = 1.0, drift: Double = 6) -> [LocationSample] {
         let ring = network.ring(of: Int(block))
@@ -124,22 +129,23 @@ final class ExploredNetworkTests: XCTestCase {
 
         _ = boundary
         var explored = ExploredNetwork(network: network)
-        // A quarter of the way round a day, four days apart, as anybody
-        // actually comes to know a neighbourhood.
-        let whole = aroundTheBlock(block, in: network)
-        let quarter = max(1, whole.count / 4)
-        for day in 0..<4 {
-            let slice = Array(whole[(day * quarter)..<min(whole.count, (day + 1) * quarter)])
-            guard slice.count >= 2 else { continue }
-            explored.add(matcher.match(slice.map {
-                LocationSample(timestamp: $0.timestamp + Double(day) * 86_400,
-                               latitude: $0.latitude, longitude: $0.longitude,
-                               horizontalAccuracy: $0.horizontalAccuracy,
-                               speed: $0.speed, course: $0.course)
-            }))
+        // A side a day, corner to corner, four days apart — which is how
+        // somebody actually comes to know a block. Not quarters of one walk:
+        // a person who walks a side walks all of it, and cutting the samples
+        // mid-pavement tests the slicing rather than the filling.
+        let ring = network.ring(of: Int(block))
+        for (day, corner) in ring.dropLast().enumerated() {
+            let next = ring[(day + 1) % ring.count]
+            guard StreetNetwork.metres(corner, next) > 8 else { continue }
+            let samples = MapMatcherTests().walk(
+                nudgedOut(corner, from: next, by: 5, ring: ring),
+                nudgedOut(next, from: corner, by: 5, ring: ring),
+                drift: 6, start: 1_000_000 + Double(day) * 86_400, seed: UInt64(day) &+ 5)
+            guard samples.count >= 2 else { continue }
+            explored.add(matcher.match(samples))
         }
         XCTAssertTrue(explored.filledBlocks.contains(block),
-                      "four days of one side each is still all the way round")
+                      "a side a day is still all the way round")
     }
 
     func testCirclingAParkDoesNotFillIt() throws {

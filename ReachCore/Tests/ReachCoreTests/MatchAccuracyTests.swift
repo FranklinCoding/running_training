@@ -34,7 +34,7 @@ final class MatchAccuracyTests: XCTestCase {
         var cameFrom: Int32 = -1
         var walked = 0.0
         while walked < metres {
-            let choices = network.outgoing[Int(at)].filter { edge in
+            let choices = network.outgoing(at).filter { edge in
                 edge != cameFrom
                     // Stairs and crossings are fine to walk but make for a
                     // route that is mostly corners; a route of them tests the
@@ -108,7 +108,7 @@ final class MatchAccuracyTests: XCTestCase {
             let node = network.nodes[index]
             if node.latitude > south, node.latitude < north,
                node.longitude > west, node.longitude < east,
-               network.outgoing[index].count >= 3 {
+               network.outgoing(Int32(index)).count >= 3 {
                 seen += 1
                 if seen % 10 == 0 { starts.append(Int32(index)) }
             }

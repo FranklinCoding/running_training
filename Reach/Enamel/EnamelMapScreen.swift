@@ -1,4 +1,5 @@
 import MapKit
+import os
 import ReachCore
 import SwiftUI
 
@@ -21,11 +22,29 @@ struct EnamelMapScreen: View {
     /// shows no share of the city while what it draws and what it counts
     /// are about to part company; see `EnamelApp`.
     var progress: ExploredProgress?
+    /// The fog's openings: the streets walked, the blocks closed and the
+    /// ground opened away from any path.
+    var clearing: Clearing = Clearing(openings: [])
+    /// How much ground that comes to, counted off the same shapes the map
+    /// draws, so the figure and the picture cannot disagree.
+    var snapped: SnappedWalking = .nothing
+    var fogStrength: FogPaint.Strength = .medium
+    var showsRawTrack: Bool = false
     /// Where to open. Nil means "wherever the walking is", which is what
     /// the app wants; the preview harness passes fixed regions.
     var region: MKCoordinateRegion?
     @State private var barHeight: CGFloat = 0
     @State private var following: MKUserTrackingMode = .none
+    /// One overlay for the life of the screen. Making a new one each time
+    /// the body runs throws away every tile MapKit has drawn, which shows
+    /// as the fog blinking off and crawling back.
+    @State private var fogOverlay: FogOverlay?
+    @State private var fogRevision = 0
+
+    private var fog: FogOverlay? {
+        guard !showsRawTrack else { return nil }
+        return fogOverlay
+    }
 
     var body: some View {
         ZStack {
@@ -38,6 +57,9 @@ struct EnamelMapScreen: View {
                 SoftMapView(overlay: overlay,
                             revision: routes.revision,
                             paint: scheme == .dark ? .night : .day,
+                            fog: fog,
+                            fogRevision: fogRevision,
+                            showsRawTrack: showsRawTrack,
                             dark: scheme == .dark,
                             region: region ?? opening(overlay),
                             // Pushes Apple's logo and Legal link up above
@@ -49,6 +71,9 @@ struct EnamelMapScreen: View {
                     .ignoresSafeArea()
             }
         }
+        .task(id: scheme) { refreshFog() }
+        .onChange(of: clearing) { _, _ in refreshFog() }
+        .onChange(of: fogStrength) { _, _ in refreshFog() }
         .overlay(alignment: .topLeading) { lamp.padding(.horizontal, 16).padding(.top, 8) }
         .overlay(alignment: .topTrailing) {
             if canFindMe, routes.overlay != nil {
@@ -70,6 +95,27 @@ struct EnamelMapScreen: View {
     /// — a store with no joinable fixes in it, which an old recording can
     /// be — the counted cells still say where you were.
     private func opening(_ overlay: SoftOverlay) -> MKCoordinateRegion {
+        #if DEBUG
+        // For pictures: -mapZoomLevel street|neighborhood|city puts the map
+        // at a known scale over whatever has been walked, so the same place
+        // can be shown at three sizes. Debug only.
+        if let wanted = UserDefaults.standard.string(forKey: "mapZoomLevel") {
+            let span: Double
+            switch wanted {
+            case "street": span = 0.0045
+            case "neighborhood": span = 0.022
+            default: span = 0.16
+            }
+            let centre = overlay.walkedRect.map { MKCoordinateRegion($0).center }
+                ?? summary.centre.map {
+                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                }
+                ?? CLLocationCoordinate2D(latitude: 40.6782, longitude: -73.9742)
+            return MKCoordinateRegion(center: centre,
+                                      span: MKCoordinateSpan(latitudeDelta: span,
+                                                             longitudeDelta: span))
+        }
+        #endif
         if let rect = overlay.walkedRect {
             var region = MKCoordinateRegion(rect)
             // Room around the edges, and never so tight that one short
@@ -217,13 +263,13 @@ struct EnamelMapScreen: View {
                             .tracking(1.8)
                             .foregroundStyle(palette.inkOnSurfaceDim)
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(Figures.area(squareMetres: summary.squareMetres).value)
+                            Text(Figures.area(squareMetres: countedSquareMetres).value)
                                 .font(ReachFont.display(direction, size: 62))
                                 .foregroundStyle(palette.inkOnSurface)
                                 .lineLimit(1)
                                 .fixedSize()
                                 .heroNumeral()
-                            Text(Figures.area(squareMetres: summary.squareMetres).symbol)
+                            Text(Figures.area(squareMetres: countedSquareMetres).symbol)
                                 .font(ReachFont.display(direction, size: 22, relativeTo: .title2))
                                 .foregroundStyle(palette.inkOnSurface.opacity(0.85))
                                 .lineLimit(1)
@@ -243,8 +289,26 @@ struct EnamelMapScreen: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(summary.hasWalked
-                ? "\(Figures.area(squareMetres: summary.squareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres") explored, \(Figures.count(summary.hexagons)) hexagons\(cityShare.map { ", \($0) percent of New York" } ?? "")"
+                ? "\(Figures.area(squareMetres: countedSquareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres") explored, \(hexagonLine.lowercased())\(cityShare.map { ", \($0) percent of New York" } ?? "")"
                 : "Nothing painted yet. Walk out the door and the map fills in behind you.")
+        }
+    }
+
+    /// Builds the fog afresh.
+    private func refreshFog() {
+        let paint = FogPaint.enamel(dark: scheme == .dark,
+                                    strength: fogStrength,
+                                    walkedAnything: !clearing.isEmpty)
+        // One overlay, changed in place, and the revision tells the map to
+        // redraw. Replacing the object instead looked tidier and did not
+        // work: MapKit made a renderer for the new overlay and then never
+        // once called it, leaving the map in the fog it had already drawn.
+        fogRevision += 1
+        if let fogOverlay {
+            fogOverlay.clearing = clearing
+            fogOverlay.paint = paint
+        } else {
+            fogOverlay = FogOverlay(clearing: clearing, paint: paint)
         }
     }
 
@@ -252,10 +316,33 @@ struct EnamelMapScreen: View {
 
     /// "1,208 HEXAGONS · 0.35% OF NEW YORK". The share is left off when
     /// there is no geography to measure it against — never guessed.
+    /// What the figure on the sign measures.
+    ///
+    /// The ground the map has opened, counted off the very shapes it draws.
+    /// Until the streets have been snapped — the first second of a cold
+    /// launch — it falls back to the hexagons, which is the old number and
+    /// close enough not to flicker.
+    private var countedSquareMetres: Double {
+        snapped.hasAnything ? snapped.squareMetres : summary.squareMetres
+    }
+
+    /// "14.2 MI OF STREET · 2 BLOCKS". What the line underneath the figure
+    /// says, and it says what the map shows: the streets and paths that have
+    /// been opened, and the blocks that have filled in. No hexagons — the
+    /// hexagons are still how the counting is stored, but they are not what
+    /// is drawn and they were never what anyone walked.
     private var hexagonLine: String {
-        let hexagons = "\(Figures.count(summary.hexagons)) HEXAGONS"
-        guard let share = cityShare else { return hexagons }
-        return "\(hexagons) · \(share)% OF NEW YORK"
+        guard snapped.hasAnything else {
+            // Before the first snapping finishes, the old count, so the
+            // sign is never blank.
+            return "\(Figures.count(summary.hexagons)) HEXAGONS"
+        }
+        var line = "\(Figures.distance(metres: snapped.metresWalked).uppercased()) OF STREET"
+        if snapped.blocksFilled > 0 {
+            line += " · \(Figures.count(snapped.blocksFilled)) BLOCK"
+            if snapped.blocksFilled != 1 { line += "S" }
+        }
+        return line
     }
 
     private var cityShare: String? {

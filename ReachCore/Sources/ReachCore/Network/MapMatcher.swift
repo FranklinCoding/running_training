@@ -45,8 +45,20 @@ public struct MapMatcher: Sendable {
         public var offNetworkSeconds: Double = 40
         /// Or this far.
         public var offNetworkMetres: Double = 35
-        /// How many candidates to keep per fix.
-        public var candidates: Int = 12
+        /// How many candidates to keep per fix. The search costs the square
+        /// of this, and past about eight the extra ones are streets the walk
+        /// was plainly not on.
+        public var candidates: Int = 8
+        /// Fixes closer together than this are thinned out before matching.
+        ///
+        /// A fix every three seconds at walking pace is one every four
+        /// metres, which is far finer than the question being asked: no
+        /// street in New York is four metres from the next. Thinning to ten
+        /// costs nothing in which street gets chosen — the stretch covered is
+        /// worked out along the street, not from the fixes — and it is most
+        /// of why a year of walking can be rebuilt in minutes rather than
+        /// half an hour.
+        public var minimumSpacing: Double = 10
 
         public init() {}
     }
@@ -122,7 +134,25 @@ public struct MapMatcher: Sendable {
     // MARK: Matching
 
     public func match(_ samples: [LocationSample]) -> [Leg] {
-        legs(of: samples).compactMap { match(leg: $0) }
+        legs(of: samples).compactMap { match(leg: thinned($0)) }
+    }
+
+    /// Drops fixes that say nothing the one before them did not.
+    ///
+    /// Keeps the first and last of every leg, and anything where the phone
+    /// was unusually sure of itself, because an accurate fix is worth more
+    /// than a near one.
+    func thinned(_ samples: [LocationSample]) -> [LocationSample] {
+        guard configuration.minimumSpacing > 0, samples.count > 2 else { return samples }
+        var result = [samples[0]]
+        for sample in samples.dropFirst().dropLast() {
+            let last = result[result.count - 1]
+            let moved = Geo.distance(last.coordinate, sample.coordinate)
+            let better = sample.horizontalAccuracy < last.horizontalAccuracy - 8
+            if moved >= configuration.minimumSpacing || better { result.append(sample) }
+        }
+        result.append(samples[samples.count - 1])
+        return result
     }
 
     /// One leg, start to finish.
@@ -412,6 +442,7 @@ public struct MapMatcher: Sendable {
         }
         var answers = [(Int, (Double, [Int32])?)]()
         answers.reserveCapacity(layer.count)
+        var direct: [Int: (Double, [Int32])] = [:]
 
         // Staying on the same edge needs no search at all.
         var remaining = wanted
@@ -423,34 +454,61 @@ public struct MapMatcher: Sendable {
         guard !remaining.isEmpty else { return answers }
 
         let edge = network.edges[Int(from.edge)]
-        // Leaving the edge means reaching one of its ends first.
-        var frontier: [(node: Int32, cost: Double, path: [Int32])] = [
-            (edge.from, from.along, [from.edge]),
-            (edge.to, max(0, edge.length - from.along), [from.edge])
-        ]
-        var best: [Int32: Double] = [:]
-        var found: [Int: (Double, [Int32])] = [:]
-        var visits = 0
 
-        while !frontier.isEmpty, visits < 4_000 {
+        // Stepping onto an edge that touches this one needs no search either,
+        // and between two fixes a few metres apart it is nearly always what
+        // happened. Doing these directly is most of the speed.
+        let fromStart = from.along
+        let fromEnd = max(0, edge.length - from.along)
+        for end in [edge.from, edge.to] {
+            let toEnd = end == edge.from ? fromStart : fromEnd
+            for next in network.outgoing(end) {
+                guard let indices = remaining[next] else { continue }
+                let e = network.edges[Int(next)]
+                let entersAtStart = e.from == end
+                for index in indices {
+                    let along = layer[index].along
+                    let total = toEnd + (entersAtStart ? along : e.length - along)
+                    guard total <= limit else { continue }
+                    if let existing = direct[index], existing.0 <= total { continue }
+                    direct[index] = (total, [from.edge, next])
+                }
+            }
+        }
+        for (index, found) in direct where remaining[layer[index].edge] != nil {
+            answers.append((index, found))
+        }
+        remaining = remaining.filter { key, indices in
+            indices.contains { direct[$0] == nil }
+        }
+        guard !remaining.isEmpty else { return answers }
+        // Leaving the edge means reaching one of its ends first.
+        var frontier = Heap()
+        frontier.push(node: edge.from, cost: fromStart, path: [from.edge])
+        frontier.push(node: edge.to, cost: fromEnd, path: [from.edge])
+        var best: [Int32: Double] = [:]
+        var found: [Int: (Double, [Int32])] = direct
+        var visits = 0
+        var stillWanted = remaining.values.reduce(0) { $0 + $1.count }
+
+        while let (node, cost, path) = frontier.pop(), visits < 2_500, stillWanted > 0 {
             visits += 1
-            guard let pick = frontier.indices.min(by: { frontier[$0].cost < frontier[$1].cost }) else { break }
-            let (node, cost, path) = frontier.remove(at: pick)
             if cost > limit { break }
             if let known = best[node], known <= cost { continue }
             best[node] = cost
 
-            for next in network.outgoing[Int(node)] {
+            for next in network.outgoing(node) {
                 let e = network.edges[Int(next)]
                 // Reaching a wanted edge: the cost is the walk to its near end
                 // plus the walk along it.
                 if let indices = remaining[next] {
-                    let fromStart = e.from == node
+                    let entersAtStart = e.from == node
                     for index in indices {
                         let along = layer[index].along
-                        let extra = fromStart ? along : e.length - along
+                        let extra = entersAtStart ? along : e.length - along
                         let total = cost + extra
                         if total <= limit, found[index] == nil || total < found[index]!.0 {
+                            if found[index] == nil { stillWanted -= 1 }
                             found[index] = (total, path + [next])
                         }
                     }
@@ -458,15 +516,50 @@ public struct MapMatcher: Sendable {
                 let far = network.other(next, from: node)
                 let total = cost + e.length
                 if total <= limit, (best[far] ?? .greatestFiniteMagnitude) > total {
-                    frontier.append((far, total, path + [next]))
+                    frontier.push(node: far, cost: total, path: path + [next])
                 }
             }
         }
 
-        for (index, _) in remaining.flatMap({ $0.value }).map({ ($0, 0) }) {
+        for index in remaining.values.flatMap({ $0 }) where direct[index] == nil {
             answers.append((index, found[index]))
         }
         return answers
+    }
+
+    /// A plain binary heap. The search pops the cheapest node thousands of
+    /// times per walk, and finding it by scanning the list was most of what
+    /// the matcher spent its time on.
+    private struct Heap {
+        private var items: [(node: Int32, cost: Double, path: [Int32])] = []
+
+        mutating func push(node: Int32, cost: Double, path: [Int32]) {
+            items.append((node, cost, path))
+            var child = items.count - 1
+            while child > 0 {
+                let parent = (child - 1) / 2
+                guard items[child].cost < items[parent].cost else { break }
+                items.swapAt(child, parent)
+                child = parent
+            }
+        }
+
+        mutating func pop() -> (node: Int32, cost: Double, path: [Int32])? {
+            guard !items.isEmpty else { return nil }
+            items.swapAt(0, items.count - 1)
+            let smallest = items.removeLast()
+            var parent = 0
+            while true {
+                let left = parent * 2 + 1, right = left + 1
+                var smallestIndex = parent
+                if left < items.count, items[left].cost < items[smallestIndex].cost { smallestIndex = left }
+                if right < items.count, items[right].cost < items[smallestIndex].cost { smallestIndex = right }
+                guard smallestIndex != parent else { break }
+                items.swapAt(parent, smallestIndex)
+                parent = smallestIndex
+            }
+            return smallest
+        }
     }
 
     /// Which stretches of which edges a step covered.

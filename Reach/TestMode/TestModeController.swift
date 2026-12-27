@@ -122,7 +122,14 @@ final class TestModeController {
     func apply(_ preset: TestPreset) {
         run(label: "Building \(preset.title.lowercased())") { [self] report in
             clearStoreContents()
-            let outings = preset.outings(endingOn: Date())
+            // The real network, so every generated walk is on a street or
+            // a path a person could use, with GPS error put back on top.
+            // Reading it takes a couple of seconds, which is why it happens
+            // here and off the main thread.
+            let network = await Task.detached(priority: .userInitiated) {
+                CityNetwork.load()
+            }.value
+            let outings = preset.outings(endingOn: Date(), network: network)
             guard !outings.isEmpty else { return }
             await ingest(outings, report: report)
         }
