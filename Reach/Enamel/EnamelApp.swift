@@ -28,14 +28,14 @@ struct EnamelApp: View {
     @State private var section = EnamelSection.map
     @State private var showingSettings = false
     @State private var summary = ExploredSummary()
-    /// Where you have been, against the city's own boundaries. Nil only
-    /// while it is being worked out, or if the bundled geography is
-    /// unreadable — in which case no percentage is shown at all.
+    /// Where you have been, against the city's own boundaries.
+    ///
+    /// Counted but not shown. The boundaries are real; what is counted
+    /// against them is still hexagons, and hexagons are about to stop
+    /// being what the map draws. Showing a borough percentage now would
+    /// mean showing a number the map no longer agrees with. The borough
+    /// pages are written and waiting behind the design preview.
     @State private var progress: ExploredProgress?
-    /// Which borough the page is on. Nil means "wherever the phone is",
-    /// and the chooser if it cannot tell.
-    @State private var chosenBorough: String?
-    @State private var here = CurrentBorough()
     #if DEBUG
     /// Opens a screen straight from a launch argument, for taking
     /// screenshots on a machine with no Simulator.app to tap in. Debug
@@ -130,29 +130,15 @@ struct EnamelApp: View {
                             summary: summary,
                             routes: shownRoutes,
                             isRecording: recorder.isRunning,
-                            canFindMe: permissions.hasAnyLocation,
-                            progress: progress)
-        case .boroughs:
-            EnamelBoroughHost(section: $section,
-                              progress: progress,
-                              chosen: $chosenBorough,
-                              here: here,
-                              cells: shownCells,
-                              routes: shownRoutes)
+                            canFindMe: permissions.hasAnyLocation)
         case .you:
             EnamelYouScreen(section: $section,
                             summary: summary,
-                            openSettings: { showingSettings = true },
-                            progress: progress,
-                            openBorough: { id in
-                                chosenBorough = id
-                                section = .boroughs
-                            })
+                            openSettings: { showingSettings = true })
         }
     }
 
-    /// The explored cells behind whichever dataset is on screen, for the
-    /// borough page's drawing. Read with the figures, not separately.
+    /// The explored cells behind whichever dataset is on screen.
     @State private var shownCells: [H3Cell] = []
 }
 

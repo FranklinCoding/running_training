@@ -17,9 +17,9 @@ struct EnamelMapScreen: View {
     /// appear once it has: offering "find me" before then would be a
     /// button that can only fail.
     var canFindMe: Bool = false
-    /// Where you have been, against the city's own boundaries. Nil when
-    /// the bundled geography could not be read, and then no percentage and
-    /// no place name is shown at all.
+    /// Where you have been, against the city's own boundaries. The map
+    /// shows no share of the city while what it draws and what it counts
+    /// are about to part company; see `EnamelApp`.
     var progress: ExploredProgress?
     /// Where to open. Nil means "wherever the walking is", which is what
     /// the app wants; the preview harness passes fixed regions.

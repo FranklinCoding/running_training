@@ -1,11 +1,12 @@
 // The borough page and the chooser.
 //
-// Stage 2 drew these against `PreviewGeography`, which divided a published
-// land area by one hexagon and treated a neighbourhood as a circle around a
-// hand-picked point. They stayed behind `#if DEBUG` the whole time for that
-// reason. Every number on them now comes from the city's own 2020
-// Neighborhood Tabulation Areas, clipped to the shoreline, counted hexagon
-// by hexagon — so they ship.
+// Every number on them now comes from the city's own 2020 Neighborhood
+// Tabulation Areas, clipped to the shoreline — real boundaries, not the
+// circles `PreviewGeography` drew. They still wait behind `#if DEBUG`, and
+// for a different reason than before: what they count is hexagons, and
+// hexagons are about to stop being what the map draws. They ship when the
+// percentages are counted the same way the map is drawn.
+#if DEBUG
 import ReachCore
 import SwiftUI
 
@@ -533,3 +534,4 @@ func distanceLine(_ progress: ExploredProgress.BoroughProgress, uppercased: Bool
     let line = "\(Figures.distance(metres: metres)) \(ExploredProgress.compassPoint(bearing))"
     return uppercased ? line.uppercased() : line.lowercased()
 }
+#endif

@@ -105,25 +105,20 @@ extension EnvironmentValues {
 /// Where the direction's navigation lives. Three plates bolted together
 /// like a sign post; no system tab bar anywhere.
 enum EnamelSection: String, CaseIterable, Identifiable {
-    case map, boroughs, you
+    case map, you
 
     var id: String { rawValue }
 
     var name: String {
         switch self {
         case .map: return "Map"
-        case .boroughs: return "Boroughs"
         case .you: return "You"
         }
     }
 
-    /// What the rail says. Four letters, because that is what fits on a
-    /// plate this size at every text setting — and because BORO is what
-    /// the city itself writes on a sign.
     var shortName: String {
         switch self {
         case .map: return "MAP"
-        case .boroughs: return "BORO"
         case .you: return "YOU"
         }
     }

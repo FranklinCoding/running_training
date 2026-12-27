@@ -35,7 +35,6 @@ struct EnamelYouScreen: View {
                 card
                 if hasWalked {
                     shareRow
-                    boroughs
                     table
                     streetNames
                 }  else {

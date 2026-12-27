@@ -1,3 +1,4 @@
+#if DEBUG
 import ReachCore
 import SwiftUI
 
@@ -116,3 +117,4 @@ struct EnamelBoroughHost: View {
             .flatMap(\.rings)
     }
 }
+#endif
