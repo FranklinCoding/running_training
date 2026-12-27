@@ -21,6 +21,8 @@ struct EnamelApp: View {
     /// real ones are kept, so turning test mode off shows your own map
     /// again without reloading it.
     @State private var testRoutes: WalkedRoutes?
+    /// Which version of the test store `testRoutes` was built from.
+    @State private var shownTestData = -1
     #endif
 
     @State private var section = EnamelSection.map
@@ -74,7 +76,7 @@ struct EnamelApp: View {
     /// Changes whenever new ground is reached, or test mode is switched.
     private var reloadKey: String {
         #if DEBUG
-        return "\(coverage.revision)-\(testMode.isOn)-\(testMode.cellCount)"
+        return "\(coverage.revision)-\(testMode.isOn)-\(testMode.cellCount)-\(testMode.dataRevision)"
         #else
         return "\(coverage.revision)"
         #endif
@@ -87,7 +89,12 @@ struct EnamelApp: View {
         #if DEBUG
         if testMode.isOn {
             summary = ExploredSummary.build(from: testMode.store.context)
-            if testRoutes == nil {
+            // Rebuilt, not reloaded, whenever the test store's contents
+            // change: clearing it replaces the store object, so a model
+            // built against the old one would poll a store nothing writes
+            // to any more and show a map from the last preset.
+            if testRoutes == nil || shownTestData != testMode.dataRevision {
+                shownTestData = testMode.dataRevision
                 let routes = WalkedRoutes(container: testMode.container,
                                           store: testMode.store)
                 testRoutes = routes
@@ -106,7 +113,8 @@ struct EnamelApp: View {
             EnamelMapScreen(section: $section,
                             summary: summary,
                             routes: shownRoutes,
-                            isRecording: recorder.isRunning)
+                            isRecording: recorder.isRunning,
+                            canFindMe: permissions.hasAnyLocation)
         case .you:
             EnamelYouScreen(section: $section,
                             summary: summary,
@@ -139,6 +147,12 @@ struct EnamelSettingsHost: View {
     #if DEBUG
     @State private var showingTestMode = false
     #endif
+
+    /// How much of the battery log to show. The Recording tab showed 300
+    /// and that is the floor: a day of walking with the GPS waking and
+    /// sleeping writes a few hundred lines, and a log that stops before
+    /// the morning cannot answer what the log is for.
+    static let logLimit = 500
 
     private var version: String {
         let info = Bundle.main.infoDictionary
@@ -223,9 +237,11 @@ struct EnamelSettingsHost: View {
         today = TodayStats(samples: AppServices.shared.store
             .samples(since: Calendar.autoupdatingCurrent.startOfDay(for: .now)))
 
-        let entries = (try? context.fetch(
-            FetchDescriptor<RecorderLogEntry>(sortBy: [SortDescriptor(\.date, order: .reverse)]))) ?? []
-        log = entries.prefix(120).enumerated().map { index, entry in
+        var descriptor = FetchDescriptor<RecorderLogEntry>(
+            sortBy: [SortDescriptor(\.date, order: .reverse)])
+        descriptor.fetchLimit = Self.logLimit
+        let entries = (try? context.fetch(descriptor)) ?? []
+        log = entries.prefix(Self.logLimit).enumerated().map { index, entry in
             EnamelSettingsScreen.Entry(id: index, kind: entry.kind, message: entry.message,
                                        date: entry.date, battery: entry.battery)
         }

@@ -74,6 +74,13 @@ final class TestModeController {
     /// Rough size of the test history, for the panel.
     var cellCount: Int { coverage.cellCount }
 
+    /// Bumped whenever the test store's contents change: a preset built, a
+    /// path drawn, the data cleared. Anything reading the test store has to
+    /// read it again — the store object itself is replaced when it is
+    /// emptied, so a model holding the old one is holding a store that is
+    /// no longer the one test mode is writing to.
+    private(set) var dataRevision = 0
+
     // MARK: Unlocking
 
     @discardableResult
@@ -152,6 +159,7 @@ final class TestModeController {
                 self?.activity = Activity(label: label, fraction: fraction)
             }
             self?.store.flush()
+            self?.dataRevision += 1
             self?.activity = nil
             self?.job = nil
         }
@@ -227,6 +235,7 @@ final class TestModeController {
         // cells survive into the next preset.
         store = RecordingStore(context: ModelContext(container))
         coverage = CoverageModel(cells: [])
+        dataRevision += 1
         filter = PointFilter()
         tracer = CoverageTracer()
     }

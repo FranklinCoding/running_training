@@ -131,14 +131,43 @@ enum RouteBuilder {
 
 // MARK: - The overlay
 
+/// One stretch of walked street, kept once however many times it was
+/// walked, with an identity of its own.
+///
+/// The identity matters: a stretch sits in every bucket its bounds touch,
+/// so a tile spanning two buckets meets some of them twice and has to
+/// recognise the repeat. It used to be recognised by point count and first
+/// x-coordinate, which two different stretches can share — and when they
+/// did, the second was silently dropped and a street went missing from the
+/// map. A number handed out once each cannot collide.
+struct WalkedStroke {
+    let id: Int
+    let points: [MKMapPoint]
+}
+
 /// The walked lines the map paints, indexed so a tile only pays for the
 /// ground it shows.
-final class SoftOverlay: NSObject, MKOverlay {
+///
+/// MapKit draws overlay tiles on its own background threads while the app
+/// adds new walking on the main one, so every piece of mutable state here
+/// sits behind a lock, exactly as `HexOverlay` does. Nothing is handed out
+/// by reference that is mutated afterwards: the accessors copy what they
+/// return while they hold the lock, and `RouteLine` and `WalkedStroke` are
+/// values.
+final class SoftOverlay: NSObject, MKOverlay, @unchecked Sendable {
     let coordinate = CLLocationCoordinate2D(latitude: 40.7128, longitude: -73.9560)
     let boundingMapRect = MKMapRect.world
 
-    private(set) var lines: [RouteLine] = []
+    private let lock = NSLock()
+
+    /// Everything below is guarded by `lock`. The unlocked helpers that
+    /// touch it are named `locked…` and must only be called with it held.
+    private var storedLines: [RouteLine] = []
     private var animatingUntil: CFTimeInterval?
+    /// Where the lines currently painting themselves in start. Settling
+    /// folds in from here, so a year already reduced is not reduced again
+    /// just because something new finished arriving.
+    private var animatingFrom = 0
 
     /// Lines bucketed by position, so a tile only has to look at the ones
     /// near it. Without this every tile walks every line in the city, which
@@ -158,9 +187,11 @@ final class SoftOverlay: NSObject, MKOverlay {
     /// Graphics is asked for the outline of a wide round-jointed stroke over
     /// fifty thousand points, which it does not finish — MapKit abandons the
     /// tile and draws nothing at all.
-    private var strokeBuckets: [Int: [[MKMapPoint]]] = [:]
-    private var coarseStrokeBuckets: [Int: [[MKMapPoint]]] = [:]
-    private(set) var strokePointCount = 0
+    private var strokeBuckets: [Int: [WalkedStroke]] = [:]
+    private var coarseStrokeBuckets: [Int: [WalkedStroke]] = [:]
+    private var storedStrokePointCount = 0
+    /// Handed out one per stretch, never reused. See `WalkedStroke`.
+    private var nextStrokeID = 0
     /// How finely a stretch is identified, in metres. Two passes along the
     /// same street land in the same cell of this grid and are drawn once.
     /// About half a street wide: fine enough to keep two sides of an avenue
@@ -172,7 +203,7 @@ final class SoftOverlay: NSObject, MKOverlay {
     /// ones that must not pay for detail nobody can see.
     static let coarseStrokeGrid: Double = 38
 
-    /// How much of `lines` has already been reduced into the buckets.
+    /// How much of `storedLines` has already been reduced into the buckets.
     /// Walking with a year of history behind you must not mean reducing
     /// that year again every few seconds, so new lines are folded in and
     /// the rest is left alone.
@@ -180,27 +211,222 @@ final class SoftOverlay: NSObject, MKOverlay {
     private var seenFine = Set<Int64>()
     private var seenCoarse = Set<Int64>()
 
-    private func foldInNewLines() {
+    init(lines: [RouteLine] = []) {
+        super.init()
+        lock.withLock {
+            storedLines = lines
+            lockedIndex(from: 0)
+            lockedRebuildStrokes()
+        }
+    }
+
+    // MARK: - What the map asks for
+
+    /// The settled stretches inside a rectangle, at the detail asked for.
+    func strokes(in rect: MKMapRect, coarse: Bool = false) -> [WalkedStroke] {
+        lock.withLock {
+            let source = coarse ? coarseStrokeBuckets : strokeBuckets
+            var seen = Set<Int>()
+            var found: [WalkedStroke] = []
+            Self.eachBucket(of: source, touching: rect) { bucket in
+                for stroke in bucket where seen.insert(stroke.id).inserted {
+                    found.append(stroke)
+                }
+            }
+            return found
+        }
+    }
+
+    /// Hands over the buckets a rectangle could touch.
+    ///
+    /// Two ways round, and which is cheaper depends on the rectangle. A
+    /// tile asks about a few buckets, so walking the grid is the cheap way.
+    /// But the whole world is 16,384 buckets across — a quarter of a
+    /// billion of them — and the map asks for exactly that when it is
+    /// zoomed all the way out. Past the point where the grid is bigger
+    /// than the number of buckets that exist, going through the ones that
+    /// do is the cheap way instead.
+    private static func eachBucket<Value>(of source: [Int: [Value]],
+                                          touching rect: MKMapRect,
+                                          _ body: ([Value]) -> Void) {
+        guard !source.isEmpty else { return }
+        let lowX = Int((rect.minX / bucketSize).rounded(.down))
+        let highX = Int((rect.maxX / bucketSize).rounded(.down))
+        let lowY = Int((rect.minY / bucketSize).rounded(.down))
+        let highY = Int((rect.maxY / bucketSize).rounded(.down))
+        guard lowX <= highX, lowY <= highY else { return }
+        let across = (highX - lowX + 1).multipliedReportingOverflow(by: highY - lowY + 1)
+        if across.overflow || across.partialValue > source.count {
+            for bucket in source.values { body(bucket) }
+            return
+        }
+        for x in lowX...highX {
+            for y in lowY...highY {
+                if let bucket = source[bucketKey(x, y)] { body(bucket) }
+            }
+        }
+    }
+
+    /// The lines that could touch a rectangle.
+    func lines(in rect: MKMapRect) -> [RouteLine] {
+        lock.withLock {
+            var seen = Set<Int>()
+            var found: [RouteLine] = []
+            Self.eachBucket(of: buckets, touching: rect) { bucket in
+                for position in bucket where seen.insert(position).inserted {
+                    if storedLines[position].bounds.intersects(rect) {
+                        found.append(storedLines[position])
+                    }
+                }
+            }
+            return found
+        }
+    }
+
+    /// Everything walked, as one rectangle. Built from the lines' own
+    /// bounds rather than by union, because `MKMapRect.union` with a
+    /// zero-size rectangle gives an empty one that intersects nothing.
+    var walkedRect: MKMapRect? {
+        lock.withLock {
+            guard !storedLines.isEmpty else { return nil }
+            var minX = Double.greatestFiniteMagnitude, minY = Double.greatestFiniteMagnitude
+            var maxX = -Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
+            for line in storedLines {
+                minX = min(minX, line.bounds.minX); maxX = max(maxX, line.bounds.maxX)
+                minY = min(minY, line.bounds.minY); maxY = max(maxY, line.bounds.maxY)
+            }
+            guard maxX > minX, maxY > minY else { return nil }
+            return MKMapRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        }
+    }
+
+    /// Whether the map has anything at all to draw. A new user's overlay is
+    /// empty, and an overlay that draws nothing on its first pass is one
+    /// MapKit may never ask again — see `WalkedRoutes`.
+    var isEmpty: Bool { lock.withLock { storedLines.isEmpty } }
+
+    var lineCount: Int { lock.withLock { storedLines.count } }
+
+    var strokePointCount: Int { lock.withLock { storedStrokePointCount } }
+
+    /// Every stretch held, whatever part of the city it is in. Not used in
+    /// drawing — a tile asks only for what it shows — but it is what a
+    /// test needs to say "and nothing went missing".
+    func allStrokes(coarse: Bool = false) -> [WalkedStroke] {
+        lock.withLock {
+            var seen = Set<Int>()
+            var found: [WalkedStroke] = []
+            for bucket in (coarse ? coarseStrokeBuckets : strokeBuckets).values {
+                for stroke in bucket where seen.insert(stroke.id).inserted {
+                    found.append(stroke)
+                }
+            }
+            return found
+        }
+    }
+
+    /// How many buckets hold stretches. Only for the test that proves a
+    /// zoomed-all-the-way-out tile does not walk a grid of a quarter of a
+    /// billion cells to find them.
+    var strokeBucketCount: Int { lock.withLock { strokeBuckets.count } }
+
+    /// Every line, copied out. For tests and for rebuilding an overlay.
+    var allLines: [RouteLine] { lock.withLock { storedLines } }
+
+    var isAnimating: Bool {
+        lock.withLock {
+            guard let until = animatingUntil else { return false }
+            if CACurrentMediaTime() < until { return true }
+            animatingUntil = nil
+            // What was being drawn has settled. Clearing the times is what
+            // settles it: a line with times is skipped by the reduction
+            // and drawn point by point instead.
+            for position in animatingFrom..<storedLines.count {
+                storedLines[position].times = []
+            }
+            reducedThrough = min(reducedThrough, animatingFrom)
+            lockedFoldInNewLines()
+            return false
+        }
+    }
+
+    // MARK: - Adding walking
+
+    /// Adds walked lines. With a duration, the ribbon draws itself along the
+    /// path at a steady pace instead of appearing whole.
+    func add(_ newLines: [RouteLine], over duration: TimeInterval = 0) {
+        guard !newLines.isEmpty else { return }
+        lock.withLock {
+            guard duration > 0 else {
+                let start = storedLines.count
+                storedLines.append(contentsOf: newLines)
+                lockedIndex(from: start)
+                lockedFoldInNewLines()
+                return
+            }
+            let start = CACurrentMediaTime()
+            animatingFrom = storedLines.count
+            let total = max(1, newLines.reduce(0) { $0 + $1.points.count })
+            var drawn = 0
+            for var line in newLines {
+                line.times = line.points.indices.map { index in
+                    start + duration * Double(drawn + index) / Double(total)
+                }
+                drawn += line.points.count
+                storedLines.append(line)
+                lockedIndex(from: storedLines.count - 1)
+            }
+            animatingUntil = start + duration + 0.3
+        }
+    }
+
+    // MARK: - Indexing, all of it under the lock
+
+    private static func bucketKey(_ x: Int, _ y: Int) -> Int {
+        x &* 73_856_093 &+ y &* 19_349_663
+    }
+
+    private func lockedIndex(from start: Int) {
+        for position in start..<storedLines.count {
+            let bounds = storedLines[position].bounds
+            let lowX = Int(bounds.minX / Self.bucketSize), highX = Int(bounds.maxX / Self.bucketSize)
+            let lowY = Int(bounds.minY / Self.bucketSize), highY = Int(bounds.maxY / Self.bucketSize)
+            for x in lowX...highX {
+                for y in lowY...highY {
+                    buckets[Self.bucketKey(x, y), default: []].append(position)
+                }
+            }
+        }
+    }
+
+    private func lockedFoldInNewLines() {
         let metre = MKMapPointsPerMeterAtLatitude(coordinate.latitude)
-        let fresh = Array(lines[reducedThrough...]).filter { !$0.isAnimating }
-        reducedThrough = lines.count
+        let fresh = Array(storedLines[reducedThrough...]).filter { !$0.isAnimating }
+        reducedThrough = storedLines.count
         guard !fresh.isEmpty else { return }
+        // Counted as stretches are made, not by walking every bucket
+        // afterwards. Catching up runs every three seconds while you walk,
+        // and a recount over a year of stretches each time would make the
+        // work grow with the history rather than with the new walking.
         Self.reduce(fresh, grid: Self.strokeGrid * metre,
-                    seen: &seenFine, into: &strokeBuckets)
+                    seen: &seenFine, nextID: &nextStrokeID,
+                    points: &storedStrokePointCount, into: &strokeBuckets)
+        var ignoredCount = 0
         Self.reduce(fresh, grid: Self.coarseStrokeGrid * metre,
-                    seen: &seenCoarse, into: &coarseStrokeBuckets)
-        strokePointCount = strokeBuckets.values.reduce(0) { $0 + $1.reduce(0) { $0 + $1.count } }
+                    seen: &seenCoarse, nextID: &nextStrokeID,
+                    points: &ignoredCount, into: &coarseStrokeBuckets)
     }
 
     /// Starts again from nothing. Only for when the lines are replaced
     /// wholesale rather than added to.
-    private func rebuildStrokes() {
+    private func lockedRebuildStrokes() {
         strokeBuckets = [:]
         coarseStrokeBuckets = [:]
         seenFine = []
         seenCoarse = []
         reducedThrough = 0
-        foldInNewLines()
+        storedStrokePointCount = 0
+        lockedFoldInNewLines()
     }
 
     /// Keeps each stretch of ground once, and hands back runs of real fixes
@@ -209,7 +435,9 @@ final class SoftOverlay: NSObject, MKOverlay {
     /// on.
     private static func reduce(_ lines: [RouteLine], grid: Double,
                                seen: inout Set<Int64>,
-                               into buckets: inout [Int: [[MKMapPoint]]]) {
+                               nextID: inout Int,
+                               points: inout Int,
+                               into buckets: inout [Int: [WalkedStroke]]) {
 
         func key(_ a: MKMapPoint, _ b: MKMapPoint) -> Int64 {
             var ax = Int64((a.x / grid).rounded()), ay = Int64((a.y / grid).rounded())
@@ -229,11 +457,14 @@ final class SoftOverlay: NSObject, MKOverlay {
                 let minY = min(rect.minY, point.y), maxY = max(rect.maxY, point.y)
                 rect = MKMapRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
             }
+            let stroke = WalkedStroke(id: nextID, points: run)
+            nextID += 1
+            points += run.count
             let lowX = Int(rect.minX / bucketSize), highX = Int(rect.maxX / bucketSize)
             let lowY = Int(rect.minY / bucketSize), highY = Int(rect.maxY / bucketSize)
             for x in lowX...highX {
                 for y in lowY...highY {
-                    buckets[x &* 73_856_093 &+ y &* 19_349_663, default: []].append(run)
+                    buckets[bucketKey(x, y), default: []].append(stroke)
                 }
             }
         }
@@ -278,123 +509,6 @@ final class SoftOverlay: NSObject, MKOverlay {
             }
             emit(run)
         }
-    }
-
-    private static func bucket(for point: MKMapPoint) -> Int {
-        Int(point.x / bucketSize) &* 73_856_093 &+ Int(point.y / bucketSize) &* 19_349_663
-    }
-
-    /// The settled stretches inside a rectangle, at the detail asked for.
-    func strokes(in rect: MKMapRect, coarse: Bool = false) -> [[MKMapPoint]] {
-        let source = coarse ? coarseStrokeBuckets : strokeBuckets
-        let lowX = Int(rect.minX / Self.bucketSize), highX = Int(rect.maxX / Self.bucketSize)
-        let lowY = Int(rect.minY / Self.bucketSize), highY = Int(rect.maxY / Self.bucketSize)
-        guard lowX <= highX, lowY <= highY else { return [] }
-        var seen = Set<Int>()
-        var found: [[MKMapPoint]] = []
-        for x in lowX...highX {
-            for y in lowY...highY {
-                for run in source[x &* 73_856_093 &+ y &* 19_349_663] ?? [] {
-                    // One run can sit in several buckets; identity is
-                    // enough to tell two runs apart here.
-                    guard seen.insert(run.count &* 31 &+ Int(run[0].x)).inserted else { continue }
-                    found.append(run)
-                }
-            }
-        }
-        return found
-    }
-
-    init(lines: [RouteLine] = []) {
-        self.lines = lines
-        super.init()
-        index(from: 0)
-        rebuildStrokes()
-    }
-
-    private func index(from start: Int) {
-        for position in start..<lines.count {
-            let bounds = lines[position].bounds
-            let lowX = Int(bounds.minX / Self.bucketSize), highX = Int(bounds.maxX / Self.bucketSize)
-            let lowY = Int(bounds.minY / Self.bucketSize), highY = Int(bounds.maxY / Self.bucketSize)
-            for x in lowX...highX {
-                for y in lowY...highY {
-                    buckets[x &* 73_856_093 &+ y &* 19_349_663, default: []].append(position)
-                }
-            }
-        }
-    }
-
-    /// Everything walked, as one rectangle. Built from the lines' own
-    /// bounds rather than by union, because `MKMapRect.union` with a
-    /// zero-size rectangle gives an empty one that intersects nothing.
-    var walkedRect: MKMapRect? {
-        guard !lines.isEmpty else { return nil }
-        var minX = Double.greatestFiniteMagnitude, minY = Double.greatestFiniteMagnitude
-        var maxX = -Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
-        for line in lines {
-            minX = min(minX, line.bounds.minX); maxX = max(maxX, line.bounds.maxX)
-            minY = min(minY, line.bounds.minY); maxY = max(maxY, line.bounds.maxY)
-        }
-        guard maxX > minX, maxY > minY else { return nil }
-        return MKMapRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-    }
-
-    /// The lines that could touch a rectangle.
-    func lines(in rect: MKMapRect) -> [RouteLine] {
-        let lowX = Int(rect.minX / Self.bucketSize), highX = Int(rect.maxX / Self.bucketSize)
-        let lowY = Int(rect.minY / Self.bucketSize), highY = Int(rect.maxY / Self.bucketSize)
-        guard lowX <= highX, lowY <= highY else { return [] }
-        var seen = Set<Int>()
-        var found: [RouteLine] = []
-        for x in lowX...highX {
-            for y in lowY...highY {
-                for position in buckets[x &* 73_856_093 &+ y &* 19_349_663] ?? [] where seen.insert(position).inserted {
-                    if lines[position].bounds.intersects(rect) { found.append(lines[position]) }
-                }
-            }
-        }
-        return found
-    }
-
-    /// Adds walked lines. With a duration, the ribbon draws itself along the
-    /// path at a steady pace instead of appearing whole.
-    func add(_ newLines: [RouteLine], over duration: TimeInterval = 0) {
-        guard !newLines.isEmpty else { return }
-        guard duration > 0 else {
-            let start = lines.count
-            lines.append(contentsOf: newLines)
-            index(from: start)
-            foldInNewLines()
-            return
-        }
-        let start = CACurrentMediaTime()
-        let total = max(1, newLines.reduce(0) { $0 + $1.points.count })
-        var drawn = 0
-        for var line in newLines {
-            line.times = line.points.indices.map { index in
-                start + duration * Double(drawn + index) / Double(total)
-            }
-            drawn += line.points.count
-            lines.append(line)
-            index(from: lines.count - 1)
-        }
-        animatingUntil = start + duration + 0.3
-    }
-
-    var isAnimating: Bool {
-        guard let until = animatingUntil else { return false }
-        if CACurrentMediaTime() < until { return true }
-        animatingUntil = nil
-        // What was being drawn has settled: fold it into the cached
-        // stretches.
-        reducedThrough = 0
-        seenFine = []
-        seenCoarse = []
-        strokeBuckets = [:]
-        coarseStrokeBuckets = [:]
-        foldInNewLines()
-        return false
     }
 }
 
@@ -526,8 +640,8 @@ final class SoftCoverageRenderer: MKOverlayRenderer {
             // Once the line is wider than the finer grid can tell apart,
             // the coarser reduction says the same thing for less.
             let coarse = half * 2 >= SoftOverlay.strokeGrid * metre
-            for run in overlay.strokes(in: padded, coarse: coarse) {
-                let thinned = thin(run, by: step, with: transform)
+            for stroke in overlay.strokes(in: padded, coarse: coarse) {
+                let thinned = thin(stroke.points, by: step, with: transform)
                 if thinned.count >= 2 { shape.lines.append(thinned) }
             }
         }
@@ -565,19 +679,6 @@ final class SoftCoverageRenderer: MKOverlayRenderer {
             lastY = y
         }
         return kept
-    }
-
-    /// One number standing for a stretch of ground, so a stretch already
-    /// drawn can be recognised. Both ends are snapped to a grid and the
-    /// pair is put in a fixed order, so walking a street the other way
-    /// counts as the same stretch.
-    private func segmentKey(_ a: CGPoint, _ b: CGPoint, grid: Double) -> Int64 {
-        var ax = Int64((Double(a.x) / grid).rounded()), ay = Int64((Double(a.y) / grid).rounded())
-        var bx = Int64((Double(b.x) / grid).rounded()), by = Int64((Double(b.y) / grid).rounded())
-        if (bx, by) < (ax, ay) { swap(&ax, &bx); swap(&ay, &by) }
-        var key: Int64 = 1_469_598_103
-        for part in [ax, ay, bx, by] { key = (key &* 1_099_511_628_211) ^ part }
-        return key
     }
 
     // MARK: Drawing

@@ -83,6 +83,18 @@ final class WalkedRoutes {
         revision += 1
     }
 
+    /// Throws away what was loaded and loads again. Test mode replaces its
+    /// whole store when a preset is built, a path is drawn or the data is
+    /// cleared, so the lines read from the old one are no longer what is
+    /// in it.
+    func reload() async {
+        guard container != nil else { return }
+        drawnThrough = 0
+        isLoading = true
+        overlay = nil
+        await load()
+    }
+
     // MARK: Keeping up
 
     /// Starts watching for new fixes. Safe to call again; the second call
@@ -130,8 +142,18 @@ final class WalkedRoutes {
             return
         }
         drawnThrough = newest
-        // Painted in along the path, the way new hexagons are.
-        overlay.add(lines, over: 0)
+
+        // A new user's overlay is empty, and MapKit stops asking a
+        // renderer whose first draw produced nothing — so the first walk
+        // would never appear without relaunching. Handing the map a new
+        // overlay object makes it drop the old renderer and build one
+        // whose first draw has the walk in it. Only ever on the first
+        // lines; after that the overlay is added to in place.
+        if overlay.isEmpty {
+            self.overlay = SoftOverlay(lines: lines)
+        } else {
+            overlay.add(lines, over: 0)
+        }
         revision += 1
     }
 }

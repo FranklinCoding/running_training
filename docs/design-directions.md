@@ -491,8 +491,63 @@ Settings behind You.
 - **Settings** keeps every control the Settings and Recording tabs had
   between them: the recording switch, the permission states and both
   buttons, the live recorder rows, today's figures, today's raw track, and
-  the whole battery log with its times and percentages.
+  the whole battery log with its times and percentages. The log shows the
+  last 500 entries — the Recording tab showed 300, and a day of the GPS
+  waking and sleeping writes a few hundred, so a log that stops before
+  the morning cannot answer the question it exists for.
 - **Onboarding** is the same four pages, word for word, drawn as signs.
+
+### Six things found after it shipped
+
+- **The overlay was not thread-safe.** MapKit draws tiles on its own
+  threads while catching up adds lines on the main one, and the only
+  thing between them was luck. `HexOverlay` had a lock for exactly this
+  and the new one had none. Everything mutable now sits behind an
+  `NSLock`, `isAnimating` included — it reads as a question but it is a
+  writer, because settling folds the finished paint into the cached
+  stretches. Checked under Thread Sanitizer with a year of history, lines
+  arriving every fraction of a millisecond and four threads asking for
+  different parts of the city: clean. With the lock taken out again the
+  same test reports the race and fails, which is how we know the test
+  can see one.
+- **Stretches could collide and go missing.** A stretch sits in every
+  bucket its bounds touch, so a tile spanning two meets some twice and
+  has to recognise the repeat. It recognised them by point count and
+  first x-coordinate, which two different stretches can share — and when
+  they did the second was dropped and a street was silently not drawn.
+  Each stretch now carries a number handed out once. An hour of live
+  three-second updates, 1,200 of them, now proves every stretch made is
+  still found, both from one query and tile by tile.
+- **A new user's first walk would not have appeared.** `load()` hands
+  back an empty overlay, the map puts it up, MapKit asks the renderer
+  once, nothing is drawn — and MapKit never asks again. The walk was in
+  the overlay and no tile was ever redrawn to show it. The first lines
+  now arrive in a *new* overlay object, which makes the map drop the old
+  renderer and build one whose first draw has the walk in it. Only the
+  first: swapping every three seconds would throw away every tile
+  already drawn.
+- **Zoomed all the way out, a tile asked for the whole world** — and the
+  lookup walked a bucket grid 16,384 cells across, a quarter of a billion
+  of them, to find a few hundred. It now goes through the buckets that
+  exist whenever the grid is bigger than their number.
+- **Catching up got slower the longer the history.** The stroke point
+  count was recomputed by walking every bucket after every add, so the
+  three-second poll did work proportional to the whole year. It is
+  counted as stretches are made.
+- **The test map could show the last preset.** Test mode replaces its
+  store object whenever the data is cleared, so the model reading it was
+  reading a store nothing writes to any more. The test lines are now
+  rebuilt whenever the test store's contents change — a preset built, a
+  path drawn, the data cleared.
+
+### The map's own controls
+
+The blue dot and a way back to it are on the map again, as they were
+before the restyle: a sign-shaped button in the top right, once location
+has been allowed and not before, because a find-me button you cannot use
+is worse than none. Pressed once it follows you, pressed again it turns
+with you, and panning lets go — which MapKit does by itself and reports,
+so the button never claims to be following when it is not.
 
 ### What is deliberately not shown
 

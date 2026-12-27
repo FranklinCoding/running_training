@@ -21,6 +21,13 @@ struct SoftMapView: UIViewRepresentable {
         center: CLLocationCoordinate2D(latitude: 40.6830, longitude: -73.9720),
         span: MKCoordinateSpan(latitudeDelta: 0.040, longitudeDelta: 0.040))
     var bottomInset: CGFloat = 0
+    /// Whether to show the blue dot at all. Off until location has been
+    /// allowed, so the map does not ask for a permission the onboarding
+    /// has not explained yet.
+    var showsUser = false
+    /// Follow mode, owned by the screen so the sign-shaped button outside
+    /// the map can show what it is and change it.
+    @Binding var following: MKUserTrackingMode
 
     func makeUIView(context: Context) -> MKMapView {
         let map = MKMapView()
@@ -30,7 +37,12 @@ struct SoftMapView: UIViewRepresentable {
         map.preferredConfiguration = configuration
         map.showsCompass = false
         map.showsScale = false
-        map.showsUserLocation = false
+        map.showsUserLocation = showsUser
+        // The dot follows the map's tint, which would otherwise be the
+        // app's amber — and amber means new ground and nothing else.
+        // Apple's blue is also the one colour every iPhone owner already
+        // reads as "you are here", and it is nothing like the ribbon.
+        map.tintColor = .systemBlue
         map.overrideUserInterfaceStyle = dark ? .dark : .light
         map.setRegion(region, animated: false)
         // Under the labels. Street names were the thing hardest to read
@@ -40,12 +52,19 @@ struct SoftMapView: UIViewRepresentable {
         context.coordinator.shown = overlay
         context.coordinator.revision = revision
         map.layoutMargins.bottom = bottomInset
+        map.setUserTrackingMode(following, animated: false)
         return map
     }
 
     func updateUIView(_ map: MKMapView, context: Context) {
         map.overrideUserInterfaceStyle = dark ? .dark : .light
         map.layoutMargins.bottom = bottomInset
+        map.showsUserLocation = showsUser
+        // Only when it actually differs: setting the same mode again
+        // re-centres the map under someone who is reading it.
+        if map.userTrackingMode != following {
+            map.setUserTrackingMode(following, animated: true)
+        }
         if context.coordinator.shown !== overlay {
             if let previous = context.coordinator.shown { map.removeOverlay(previous) }
             context.coordinator.shown = overlay
@@ -58,18 +77,28 @@ struct SoftMapView: UIViewRepresentable {
         if overlay.isAnimating { context.coordinator.keepDrawing(overlay) }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(paint: paint) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(paint: paint) { mode in following = mode }
+    }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         let paint: SoftPaint
+        /// Tells the screen when MapKit drops follow mode of its own
+        /// accord, which it does the moment the map is panned.
+        let followingChanged: (MKUserTrackingMode) -> Void
         var revision = 0
         var shown: SoftOverlay?
         private weak var renderer: MKOverlayRenderer?
         private weak var drawing: SoftOverlay?
         private var link: CADisplayLink?
 
-        init(paint: SoftPaint) {
+        init(paint: SoftPaint, followingChanged: @escaping (MKUserTrackingMode) -> Void) {
             self.paint = paint
+            self.followingChanged = followingChanged
+        }
+
+        func mapView(_ mapView: MKMapView, didChange mode: MKUserTrackingMode, animated: Bool) {
+            followingChanged(mode)
         }
 
         deinit { link?.invalidate() }

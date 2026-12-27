@@ -44,11 +44,28 @@ targets:
         CODE_SIGN_STYLE: Automatic
         ENABLE_PREVIEWS: YES
 
+  ReachTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - ReachTests
+    dependencies:
+      - target: Reach
+      - package: ReachCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+
 schemes:
   Reach:
     build:
       targets:
         Reach: all
+        ReachTests: [test]
+    test:
+      config: Debug
+      targets:
+        - ReachTests
     run:
       config: Debug
       simulateLocation:

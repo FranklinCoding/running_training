@@ -71,6 +71,28 @@ drawing across subway GPS gaps), the packed point format, GPX parsing, the
 tracking state machine, including a replay of a walk–stop–walk GPX file, and
 test mode's path geometry and preset generation.
 
+The map layer needs MapKit and a simulator, so its tests are an app target:
+
+```bash
+xcodegen generate     # if you have not already
+xcodebuild -project Reach.xcodeproj -scheme Reach \
+  -destination 'platform=iOS Simulator,name=iPhone 17' test
+```
+
+Those cover what the map draws: that every stretch of walked street it is
+given is still found when a tile asks for it, including after an hour of
+live three-second updates; that a new user's first walk reaches the screen
+without relaunching; that the lines are reloaded when test mode replaces its
+store; and that the overlay holds up with MapKit drawing on its own threads
+while new walking arrives on the main one. That last one only means
+something with the sanitizer on:
+
+```bash
+xcodebuild -project Reach.xcodeproj -scheme Reach \
+  -destination 'platform=iOS Simulator,name=iPhone 17' \
+  -enableThreadSanitizer YES test
+```
+
 ## Test mode ("god mode")
 
 Debug builds only. Fake histories to design and test screens against, so later

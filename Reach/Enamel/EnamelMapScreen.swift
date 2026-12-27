@@ -13,10 +13,15 @@ struct EnamelMapScreen: View {
     let summary: ExploredSummary
     let routes: WalkedRoutes
     let isRecording: Bool
+    /// Whether location has been allowed. The dot and the button only
+    /// appear once it has: offering "find me" before then would be a
+    /// button that can only fail.
+    var canFindMe: Bool = false
     /// Where to open. Nil means "wherever the walking is", which is what
     /// the app wants; the preview harness passes fixed regions.
     var region: MKCoordinateRegion?
     @State private var barHeight: CGFloat = 0
+    @State private var following: MKUserTrackingMode = .none
 
     var body: some View {
         ZStack {
@@ -34,11 +39,18 @@ struct EnamelMapScreen: View {
                             // Pushes Apple's logo and Legal link up above
                             // the readout instead of letting the sign
                             // cover them.
-                            bottomInset: barHeight)
+                            bottomInset: barHeight,
+                            showsUser: canFindMe,
+                            following: $following)
                     .ignoresSafeArea()
             }
         }
         .overlay(alignment: .topLeading) { lamp.padding(.horizontal, 16).padding(.top, 8) }
+        .overlay(alignment: .topTrailing) {
+            if canFindMe, routes.overlay != nil {
+                findMe.padding(.horizontal, 16).padding(.top, 8)
+            }
+        }
         .overlay(alignment: .bottom) { bottom }
         .task {
             if routes.overlay == nil { await routes.load() }
@@ -94,6 +106,45 @@ struct EnamelMapScreen: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(isRecording ? "Recording" : "Not recording")
+    }
+
+    // MARK: Find me
+
+    /// Centres on where you are, and keeps up if you ask twice. A sign
+    /// like everything else on this screen, because Apple's own button is
+    /// a grey glass square that belongs to a different app.
+    ///
+    /// Pressed once it follows you; pressed again it follows your heading
+    /// too; panning the map lets go, which MapKit does by itself and tells
+    /// us about.
+    private var findMe: some View {
+        Button {
+            switch following {
+            case .none: following = .follow
+            case .follow: following = .followWithHeading
+            default: following = .none
+            }
+        } label: {
+            EnamelPlate(corner: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(following == .none ? palette.inkOnSurface : palette.live)
+                    .frame(width: 38, height: 34)
+            }
+        }
+        .buttonStyle(SignPress())
+        .accessibilityLabel(following == .none ? "Find me" : "Following you")
+        .accessibilityHint(following == .none
+                           ? "Centres the map on where you are"
+                           : "Stops following")
+    }
+
+    private var symbol: String {
+        switch following {
+        case .follow: return "location.fill"
+        case .followWithHeading: return "location.north.line.fill"
+        default: return "location"
+        }
     }
 
     // MARK: The readout
