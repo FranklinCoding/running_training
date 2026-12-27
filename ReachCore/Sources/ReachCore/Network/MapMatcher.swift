@@ -1,0 +1,497 @@
+import Foundation
+
+/// Lays a walk onto the streets it was actually walked on.
+///
+/// Not "the nearest street to each fix". On two parallel streets twenty
+/// metres apart — half of Brooklyn — nearest-point matching hops between
+/// them, and a walk down one comes out as a zigzag across both. What decides
+/// it is the whole walk at once: how far each fix is from a street, which way
+/// the walk is heading, and whether the streets chosen for one fix and the
+/// next actually join up. A route that stays on one street beats a route that
+/// teleports, even when the second is nearer fix by fix.
+///
+/// This is a hidden Markov model solved by Viterbi, which is the standard
+/// answer to that problem. Each fix has candidate places it might be; each
+/// candidate has a cost from how far the fix is from it, and each step from
+/// one candidate to the next has a cost from how much the walk along the
+/// network differs from the walk as the crow flies. The cheapest path
+/// through all of them is the route.
+public struct MapMatcher: Sendable {
+    public struct Configuration: Sendable {
+        /// How far to look for candidate streets, before accuracy widens it.
+        public var searchRadius: Double = 35
+        /// The furthest it will ever look.
+        public var widestSearch: Double = 90
+        /// The spread of the error on a fix, before accuracy widens it. GPS
+        /// in open sky is good to a few metres; this is deliberately looser,
+        /// because being too sure is what makes a matcher jump streets.
+        public var spread: Double = 9
+        /// How much of the reported accuracy to believe. Near tall buildings
+        /// the phone reports 30 m and more, and it is usually right to.
+        public var trustInAccuracy: Double = 0.7
+        /// The scale of the penalty for a step where the network says one
+        /// distance and the crow says another, in metres.
+        public var detourScale: Double = 7
+        /// Walking, generously, in metres per second. Anything faster than
+        /// this between two fixes is not walking.
+        public var walkingSpeed: Double = 2.8
+        /// A gap longer than this starts a new leg, never joined to the last.
+        public var gapSeconds: Double = 45
+        /// So does a jump further than this.
+        public var gapMetres: Double = 180
+        /// A fix this far from every street is off the network.
+        public var offNetwork: Double = 32
+        /// And a run of them this long is somewhere worth opening up.
+        public var offNetworkSeconds: Double = 40
+        /// Or this far.
+        public var offNetworkMetres: Double = 35
+        /// How many candidates to keep per fix.
+        public var candidates: Int = 12
+
+        public init() {}
+    }
+
+    /// A stretch of one edge that was walked, measured from its start.
+    public struct Run: Sendable, Equatable {
+        public var edge: Int32
+        public var from: Double
+        public var to: Double
+        public init(edge: Int32, from: Double, to: Double) {
+            self.edge = edge
+            self.from = min(from, to)
+            self.to = max(from, to)
+        }
+    }
+
+    /// One continuous piece of walking. Legs are never joined to each other:
+    /// a subway ride between two of them is a hole, not a line across the
+    /// river.
+    public struct Leg: Sendable {
+        public var runs: [Run] = []
+        /// Stretches that were nowhere near a street or path — a lawn, a
+        /// beach, the middle of a plaza — kept as they were recorded.
+        public var openGround: [[GeoCoordinate]] = []
+        public var started: Double = 0
+        public var ended: Double = 0
+        /// How much of the leg found a street, from 0 to 1. A low number on
+        /// a leg that is not open ground means the match is guessing.
+        public var confidence: Double = 0
+    }
+
+    public var configuration: Configuration
+    private let network: StreetNetwork
+
+    public init(network: StreetNetwork, configuration: Configuration = Configuration()) {
+        self.network = network
+        self.configuration = configuration
+    }
+
+    // MARK: Legs
+
+    /// Splits a walk where it stops being one walk.
+    ///
+    /// A gap in time, or a jump too far to have been walked. A subway ride is
+    /// both: the fixes stop at one station and start at another, minutes and
+    /// kilometres away. Joining those would paint a line under the river.
+    public func legs(of samples: [LocationSample]) -> [[LocationSample]] {
+        let usable = samples.filter { $0.horizontalAccuracy >= 0 }
+            .sorted { $0.timestamp < $1.timestamp }
+        var result: [[LocationSample]] = []
+        var current: [LocationSample] = []
+        for sample in usable {
+            if let last = current.last {
+                let seconds = sample.timestamp - last.timestamp
+                let metres = Geo.distance(last.coordinate, sample.coordinate)
+                let tooLong = seconds > configuration.gapSeconds
+                let tooFar = metres > configuration.gapMetres
+                // Faster than walking, over a distance worth noticing. A
+                // single wild fix is not a subway ride.
+                let tooFast = seconds > 0 && metres > 60
+                    && metres / seconds > configuration.walkingSpeed * 2
+                if tooLong || tooFar || tooFast {
+                    if current.count >= 2 { result.append(current) }
+                    current = []
+                }
+            }
+            current.append(sample)
+        }
+        if current.count >= 2 { result.append(current) }
+        return result
+    }
+
+    // MARK: Matching
+
+    public func match(_ samples: [LocationSample]) -> [Leg] {
+        legs(of: samples).compactMap { match(leg: $0) }
+    }
+
+    /// One leg, start to finish.
+    func match(leg samples: [LocationSample]) -> Leg? {
+        guard samples.count >= 2 else { return nil }
+        var leg = Leg()
+        leg.started = samples[0].timestamp
+        leg.ended = samples[samples.count - 1].timestamp
+
+        // Which fixes are nowhere near anything. Worked out first, because a
+        // walk across a lawn should not drag the streets at either end out of
+        // shape trying to explain it.
+        let strays = offNetwork(samples)
+
+        var matchedFixes = 0
+        var index = 0
+        while index < samples.count {
+            if strays[index] {
+                var end = index
+                while end < samples.count, strays[end] { end += 1 }
+                let stretch = Array(samples[index..<end])
+                // Only a stretch that lasted, or went somewhere. One wild fix
+                // behind a tower block is not a field.
+                let seconds = (stretch.last?.timestamp ?? 0) - (stretch.first?.timestamp ?? 0)
+                let metres = pathLength(stretch)
+                if stretch.count >= 3,
+                   seconds >= configuration.offNetworkSeconds || metres >= configuration.offNetworkMetres {
+                    leg.openGround.append(stretch.map(\.coordinate))
+                } 
+                index = end
+                continue
+            }
+            var end = index
+            while end < samples.count, !strays[end] { end += 1 }
+            let stretch = Array(samples[index..<end])
+            if stretch.count >= 2 {
+                let (runs, matched) = viterbi(stretch)
+                leg.runs.append(contentsOf: runs)
+                matchedFixes += matched
+                // Fixes near a street that still could not be explained as a
+                // route along one. Rather than force them onto a street they
+                // were not on, keep them as they were recorded: the fog opens
+                // where the walking was, which is the honest answer.
+                if matched < stretch.count - 1, stretch.count >= 3 {
+                    leg.openGround.append(stretch.map(\.coordinate))
+                }
+            }
+            index = end
+        }
+        leg.confidence = samples.isEmpty ? 0 : Double(matchedFixes) / Double(samples.count)
+        return leg.runs.isEmpty && leg.openGround.isEmpty ? nil : leg
+    }
+
+    /// Fixes that are too far from every street and path to be on one.
+    private func offNetwork(_ samples: [LocationSample]) -> [Bool] {
+        samples.map { sample in
+            let radius = searchRadius(for: sample)
+            var best = Double.greatestFiniteMagnitude
+            for edge in network.edges(near: sample.coordinate, radius: radius) {
+                best = min(best, network.closest(on: edge, to: sample.coordinate).distance)
+                if best < configuration.offNetwork { break }
+            }
+            // The phone's own uncertainty is part of the judgement: a fix good
+            // to 5 m that is 40 m from every path really is off the path, and
+            // one good to 40 m is not evidence of anything.
+            let allowance = configuration.offNetwork
+                + max(0, sample.horizontalAccuracy - 10) * configuration.trustInAccuracy
+            return best > allowance
+        }
+    }
+
+    private func searchRadius(for sample: LocationSample) -> Double {
+        min(configuration.widestSearch,
+            max(configuration.searchRadius,
+                sample.horizontalAccuracy * 2.5))
+    }
+
+    private func pathLength(_ samples: [LocationSample]) -> Double {
+        guard samples.count > 1 else { return 0 }
+        var total = 0.0
+        for index in 1..<samples.count {
+            total += Geo.distance(samples[index - 1].coordinate, samples[index].coordinate)
+        }
+        return total
+    }
+
+    // MARK: The model
+
+    private struct Candidate {
+        var edge: Int32
+        var along: Double
+        var distance: Double
+        var position: GeoCoordinate
+    }
+
+    /// The cheapest route through every fix's candidates.
+    ///
+    /// Returns the stretches covered and how many fixes were explained. A walk
+    /// is not all or nothing: if one step cannot be joined up — a tunnel, a
+    /// stretch of fence that OpenStreetMap has as a gap, a wild fix — the
+    /// route is cut there and picked up again on the far side, rather than
+    /// the whole walk being thrown away. A walk of a thousand fixes should not
+    /// turn into nothing because of one of them.
+    private func viterbi(_ samples: [LocationSample]) -> (runs: [Run], matched: Int) {
+        var runs: [Run] = []
+        var matched = 0
+
+        var segmentStart = 0
+        var layers: [[Candidate]] = []
+        var cost: [Double] = []
+        var back: [[Int]] = []
+        var route: [[[Int32]]] = []
+
+        /// Walks the best path back through what has been built so far.
+        func close() {
+            guard layers.count >= 2,
+                  let endIndex = cost.indices.max(by: { cost[$0] < cost[$1] }),
+                  cost[endIndex] > -.greatestFiniteMagnitude else { return }
+            var at = endIndex
+            var step = layers.count - 1
+            var found = 0
+            while step > 0 {
+                let previous = back[step][at]
+                guard previous >= 0 else { break }
+                runs.append(contentsOf: stretches(from: layers[step - 1][previous],
+                                                  to: layers[step][at],
+                                                  via: route[step][at]))
+                at = previous
+                step -= 1
+                found += 1
+            }
+            if found > 0 { matched += found + 1 }
+        }
+
+        func restart(at index: Int) {
+            close()
+            segmentStart = index
+            layers = []
+            cost = []
+            back = []
+            route = []
+        }
+
+        var index = 0
+        while index < samples.count {
+            let found = candidates(for: samples[index])
+            if found.isEmpty {
+                // Nowhere to put this fix. Cut here.
+                restart(at: index + 1)
+                index += 1
+                continue
+            }
+            if layers.isEmpty {
+                layers = [found]
+                cost = found.map { emission($0, samples[index]) }
+                back = [[]]
+                route = [found.map { _ in [] }]
+                index += 1
+                continue
+            }
+
+            let step = layers.count
+            let previousSample = samples[index - 1]
+            let sample = samples[index]
+            let previousLayer = layers[step - 1]
+            let crow = Geo.distance(previousSample.coordinate, sample.coordinate)
+            let seconds = max(1, sample.timestamp - previousSample.timestamp)
+            // What the pair of fixes could be hiding between them. Two fixes
+            // good to twenty-five metres each, three seconds apart, can look
+            // fifty metres apart while the walker took two steps — so the
+            // limit on how far it is possible to have walked has to allow for
+            // what the phone was unsure of.
+            let slack = (max(0, previousSample.horizontalAccuracy) + max(0, sample.horizontalAccuracy)) * 1.5
+            let couldHaveWalked = configuration.walkingSpeed * 2.5 * seconds + slack + 30
+            let furthest = min(1_500.0, max(80, crow * 3 + slack + 80))
+
+            var nextCost = [Double](repeating: -.greatestFiniteMagnitude, count: found.count)
+            var nextBack = [Int](repeating: -1, count: found.count)
+            var nextRoute = [[Int32]](repeating: [], count: found.count)
+
+            for (fromIndex, from) in previousLayer.enumerated() {
+                guard cost[fromIndex] > -.greatestFiniteMagnitude else { continue }
+                for (toIndex, reached) in paths(from: from, to: found, within: furthest) {
+                    guard let (networkMetres, path) = reached else { continue }
+                    guard networkMetres <= couldHaveWalked else { continue }
+                    let detour = abs(networkMetres - crow)
+                    let score = cost[fromIndex]
+                        + emission(found[toIndex], sample)
+                        - detour / configuration.detourScale
+                    if score > nextCost[toIndex] {
+                        nextCost[toIndex] = score
+                        nextBack[toIndex] = fromIndex
+                        nextRoute[toIndex] = path
+                    }
+                }
+            }
+
+            if nextCost.allSatisfy({ $0 == -.greatestFiniteMagnitude }) {
+                // Nothing joined up. Close what we have and begin again here,
+                // so one impossible step costs one step.
+                restart(at: index)
+                continue
+            }
+
+            layers.append(found)
+            cost = nextCost
+            back.append(nextBack)
+            route.append(nextRoute)
+            index += 1
+        }
+        close()
+        _ = segmentStart
+        return (runs, min(matched, samples.count))
+    }
+
+    /// How well a candidate explains a fix, as a log likelihood.
+    private func emission(_ candidate: Candidate, _ sample: LocationSample) -> Double {
+        let kind = network.edges[Int(candidate.edge)].kind
+        // Tall buildings: the phone's own uncertainty widens the bell curve,
+        // so a fix it is unsure of pulls the route around much less.
+        let spread = configuration.spread
+            + max(0, sample.horizontalAccuracy - 8) * configuration.trustInAccuracy
+            + kind.matchTolerance * 0.25
+        let z = candidate.distance / spread
+        var score = -0.5 * z * z
+        // A fix that knows which way it was going says a lot: on two parallel
+        // streets, direction is often the only thing that tells them apart.
+        if sample.course >= 0, sample.speed > 0.4 {
+            let points = network.points(of: candidate.edge)
+            if points.count >= 2 {
+                let heading = sample.course * .pi / 180
+                let along = atan2(
+                    (points[points.count - 1].longitude - points[0].longitude) * StreetNetwork.longitudeScale,
+                    points[points.count - 1].latitude - points[0].latitude)
+                var difference = abs(heading - along).truncatingRemainder(dividingBy: .pi * 2)
+                if difference > .pi { difference = .pi * 2 - difference }
+                // Either way along the street is the same street.
+                difference = min(difference, .pi - difference)
+                score -= difference * 1.6
+            }
+        }
+        return score
+    }
+
+    private func candidates(for sample: LocationSample) -> [Candidate] {
+        let radius = searchRadius(for: sample)
+        var found: [Candidate] = []
+        for edge in network.edges(near: sample.coordinate, radius: radius) {
+            let (distance, along) = network.closest(on: edge, to: sample.coordinate)
+            guard distance <= radius else { continue }
+            found.append(Candidate(edge: edge, along: along, distance: distance,
+                                   position: position(on: edge, along: along)))
+        }
+        found.sort { $0.distance < $1.distance }
+        // One candidate per edge already; keeping the nearest handful is
+        // enough, and the cost of the search is quadratic in this number.
+        return Array(found.prefix(configuration.candidates))
+    }
+
+    private func position(on edge: Int32, along: Double) -> GeoCoordinate {
+        let points = network.points(of: edge)
+        guard points.count >= 2 else { return points.first ?? GeoCoordinate(latitude: 0, longitude: 0) }
+        var travelled = 0.0
+        for step in 1..<points.count {
+            let segment = StreetNetwork.metres(points[step - 1], points[step])
+            if travelled + segment >= along {
+                let fraction = segment > 0 ? (along - travelled) / segment : 0
+                return Geo.interpolate(points[step - 1], points[step], fraction: fraction)
+            }
+            travelled += segment
+        }
+        return points[points.count - 1]
+    }
+
+    // MARK: Walking the graph
+
+    /// The shortest way along the network from one candidate to each of a
+    /// layer's candidates, and the edges it goes through.
+    ///
+    /// One Dijkstra per source rather than one per pair, stopped as soon as it
+    /// is further than any answer could be worth.
+    private func paths(from: Candidate, to layer: [Candidate],
+                       within limit: Double) -> [(Int, (Double, [Int32])?)] {
+        var wanted: [Int32: [Int]] = [:]
+        for (index, candidate) in layer.enumerated() {
+            wanted[candidate.edge, default: []].append(index)
+        }
+        var answers = [(Int, (Double, [Int32])?)]()
+        answers.reserveCapacity(layer.count)
+
+        // Staying on the same edge needs no search at all.
+        var remaining = wanted
+        if let sameEdge = remaining.removeValue(forKey: from.edge) {
+            for index in sameEdge {
+                answers.append((index, (abs(layer[index].along - from.along), [from.edge])))
+            }
+        }
+        guard !remaining.isEmpty else { return answers }
+
+        let edge = network.edges[Int(from.edge)]
+        // Leaving the edge means reaching one of its ends first.
+        var frontier: [(node: Int32, cost: Double, path: [Int32])] = [
+            (edge.from, from.along, [from.edge]),
+            (edge.to, max(0, edge.length - from.along), [from.edge])
+        ]
+        var best: [Int32: Double] = [:]
+        var found: [Int: (Double, [Int32])] = [:]
+        var visits = 0
+
+        while !frontier.isEmpty, visits < 4_000 {
+            visits += 1
+            guard let pick = frontier.indices.min(by: { frontier[$0].cost < frontier[$1].cost }) else { break }
+            let (node, cost, path) = frontier.remove(at: pick)
+            if cost > limit { break }
+            if let known = best[node], known <= cost { continue }
+            best[node] = cost
+
+            for next in network.outgoing[Int(node)] {
+                let e = network.edges[Int(next)]
+                // Reaching a wanted edge: the cost is the walk to its near end
+                // plus the walk along it.
+                if let indices = remaining[next] {
+                    let fromStart = e.from == node
+                    for index in indices {
+                        let along = layer[index].along
+                        let extra = fromStart ? along : e.length - along
+                        let total = cost + extra
+                        if total <= limit, found[index] == nil || total < found[index]!.0 {
+                            found[index] = (total, path + [next])
+                        }
+                    }
+                }
+                let far = network.other(next, from: node)
+                let total = cost + e.length
+                if total <= limit, (best[far] ?? .greatestFiniteMagnitude) > total {
+                    frontier.append((far, total, path + [next]))
+                }
+            }
+        }
+
+        for (index, _) in remaining.flatMap({ $0.value }).map({ ($0, 0) }) {
+            answers.append((index, found[index]))
+        }
+        return answers
+    }
+
+    /// Which stretches of which edges a step covered.
+    private func stretches(from: Candidate, to: Candidate, via path: [Int32]) -> [Run] {
+        guard !path.isEmpty else { return [] }
+        if path.count == 1 {
+            return [Run(edge: from.edge, from: from.along, to: to.along)]
+        }
+        var runs: [Run] = []
+        for (position, edge) in path.enumerated() {
+            let e = network.edges[Int(edge)]
+            if position == 0 {
+                // From where we were to whichever end we left by. Which end is
+                // the one the next edge shares.
+                let next = network.edges[Int(path[1])]
+                let shared = (next.from == e.to || next.to == e.to) ? e.length : 0
+                runs.append(Run(edge: edge, from: from.along, to: shared))
+            } else if position == path.count - 1 {
+                let previous = network.edges[Int(path[position - 1])]
+                let entered = (previous.from == e.from || previous.to == e.from) ? 0 : e.length
+                runs.append(Run(edge: edge, from: entered, to: to.along))
+            } else {
+                runs.append(Run(edge: edge, from: 0, to: e.length))
+            }
+        }
+        return runs
+    }
+}

@@ -1,0 +1,45 @@
+Reach's street network comes from OpenStreetMap.
+
+    Map data © OpenStreetMap contributors
+    Available under the Open Database License (ODbL) 1.0
+    https://www.openstreetmap.org/copyright
+    https://opendatacommons.org/licenses/odbl/1-0/
+
+What Reach uses it for
+----------------------
+
+Reach/Resources/Network.bin is a derived database: New York City's walkable
+streets, sidewalks, park paths, plazas, stairs and bridges, together with the
+blocks they bound. It was produced from a BBBike extract of OpenStreetMap by
+tools/build-network, whose source is in this repository and whose rules are
+written out in tools/build-network/README.md.
+
+Honouring the licence
+---------------------
+
+ODbL asks three things of anyone who publicly uses a derived database, and
+this is how each is met.
+
+  Attribution. The app credits OpenStreetMap in Settings, where a person can
+  read it, and this notice ships in the repository. The credit names
+  OpenStreetMap contributors and links to the copyright page.
+
+  Share alike. Network.bin is in this public repository alongside the code
+  that produced it and the extract it came from, and is itself offered under
+  ODbL 1.0. Anyone may take it, rebuild it, or improve it.
+
+  No technical restriction. Nothing in the app or the file restricts what
+  can be done with it. It is a plain binary, documented in its own README and
+  readable by anything that follows that document.
+
+The produced work — Reach itself, its drawing of where you have walked — is
+not the database. ODbL does not ask the app to be ODbL, and it is not. The
+database is.
+
+Contributing back
+-----------------
+
+Reach never sends anything anywhere, so it cannot report a wrong street even
+if it wanted to. If this app draws a path that is not there, or misses one
+that is, the fix belongs in OpenStreetMap itself, at openstreetmap.org, where
+it helps everyone rather than one phone.

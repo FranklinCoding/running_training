@@ -98,6 +98,7 @@ struct EnamelSettingsScreen: View {
                 if let testMode {
                     group("TEST MODE") { testMode }
                 }
+                group("MAP DATA") { credits }
                 Text("Reach \(version)")
                     .font(ReachFont.label(direction, size: 10))
                     .tracking(1.2)
@@ -124,6 +125,36 @@ struct EnamelSettingsScreen: View {
         }
         #endif
         }
+    }
+
+    /// The credit OpenStreetMap is owed, and that its licence requires.
+    ///
+    /// The streets, sidewalks, park paths, stairs and bridges Reach draws on
+    /// and counts with are OpenStreetMap's, bundled with the app and never
+    /// fetched — the phone asks nobody anything. The licence is ODbL 1.0,
+    /// which wants attribution where a person can read it. This is that
+    /// place, and `docs/licenses/OpenStreetMap-ODbL.txt` is the rest of it.
+    private var credits: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Street map © OpenStreetMap contributors")
+                .font(ReachFont.body(15))
+                .foregroundStyle(palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Open Database License (ODbL) 1.0")
+                .font(ReachFont.body(13))
+                .foregroundStyle(palette.inkDim)
+            Link("openstreetmap.org/copyright",
+                 destination: URL(string: "https://www.openstreetmap.org/copyright")!)
+                .font(ReachFont.body(13))
+                .foregroundStyle(palette.signature)
+            Text("Neighborhood boundaries from NYC Open Data. Both are bundled with the app — Reach never downloads a map or asks anyone where you are.")
+                .font(ReachFont.body(13))
+                .foregroundStyle(palette.inkDim)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+        }
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var header: some View {
