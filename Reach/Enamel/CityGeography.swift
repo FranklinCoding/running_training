@@ -16,7 +16,20 @@ enum CityGeography {
     /// broken build rather than anything a person can cause. Everything that
     /// reads this copes with nil by showing no percentages at all, which is
     /// the same thing Stage 2 did and is still better than a wrong number.
-    static let shared: Geography? = {
+    /// Held rather than kept: the boundaries are only wanted while there
+    /// is a screen to show them on, and an app in the background that is
+    /// holding the shape of every neighbourhood is an app iOS has a reason
+    /// to close. `unload()` gives them back; the next reader loads them
+    /// again in a few milliseconds.
+    nonisolated(unsafe) private static var loaded: Geography?
+    nonisolated(unsafe) private static var tried = false
+    private static let lock = NSLock()
+
+    static var shared: Geography? {
+        lock.lock()
+        defer { lock.unlock() }
+        if tried { return loaded }
+        tried = true
         guard let url = Bundle.main.url(forResource: "Geography", withExtension: "bin") else {
             logger.error("Geography.bin is not in the bundle")
             return nil
@@ -24,10 +37,19 @@ enum CityGeography {
         do {
             let geography = try Geography(data: try Data(contentsOf: url, options: .mappedIfSafe))
             logger.info("geography: \(geography.areas.count) areas, \(geography.cityHexagonTotal) hexagons")
-            return geography
+            loaded = geography
         } catch {
             logger.error("geography unreadable: \(String(describing: error), privacy: .public)")
-            return nil
         }
-    }()
+        return loaded
+    }
+
+    static func unload() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard loaded != nil else { return }
+        loaded = nil
+        tried = false
+        logger.notice("geography released")
+    }
 }

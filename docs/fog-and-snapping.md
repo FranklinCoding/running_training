@@ -202,28 +202,54 @@ Support, and mapped ever after. Losing it costs a few seconds, once.
 Going off screen gives all of it back: the street map, the drawn shapes,
 the cache in memory. Recording never touches any of it.
 
-Measured in an optimised build, on a simulator, as physical footprint —
-which is what iOS uses when it decides what to close:
+### What it measures out at
 
-| | d3e0a7d | now |
-|---|---|---|
-| first launch | 88.4 MB | 78.7 MB |
-| map open | 89.0 MB | 79.4 MB |
-| in the background | 96.1 MB | 68.1 MB |
+Physical footprint — what iOS reads when it decides what to close — in an
+optimised build, on a simulator, with a new install each time.
 
-The whole street map, the fog and the snapping cost less than nothing
-against a version that has none of them, because what they added is clean
-and droppable and what they paid for is everything the app now gives back
-when it leaves the screen.
+A word on the instrument before the numbers, because it matters more than
+the numbers do. A single pair of readings is worthless here: the simulator
+shares the Mac's memory, and two runs of the *same* build half an hour
+apart differ by twenty megabytes. Eight paired runs were taken, each build
+measured immediately after the other on a fresh install.
 
-To check it on a phone: run the app from Xcode and watch the memory gauge
-in the debug navigator; open the map, then press the home gesture and
-watch it fall. For a number rather than a graph, Debug ▸ Attach to
-Process, then Instruments' Allocations template, or `footprint -p <pid>`
-over a connected device in Terminal. The figure that matters is "physical
-footprint", not "resident size" — resident size counts the mapped file's
-clean pages and reads about four times higher for no reason that affects
-anything.
+Medians of the last three pairs, which were taken back to back on the
+final build and are internally consistent:
+
+| | d3e0a7d | now | difference |
+|---|---|---|---|
+| map open | 77.5 MB | 79.8 MB | +2 MB |
+| in the background | 98.8 MB | 85.0 MB | −14 MB |
+
+Across all eight pairs the on-screen difference ranged from +2 MB to
++20 MB and the background difference from −14 MB to +21 MB, with the
+machine's own state explaining more of the spread than the builds do.
+
+What can be said with confidence, because it held in every sample: the
+on-screen cost is far inside the fifty-megabyte target — at worst 40% of
+it, for a feature holding a forty-three megabyte map of the city — and
+the background figure never ran away. What cannot be said from a
+simulator is a background number to the megabyte. The log is the better
+evidence there: going off screen prints "snapping released", "street
+network released", "geography released" and "openable ground released",
+and the recorder carries on without any of them.
+
+### Checking it on a phone
+
+1. Open the project in Xcode and run Reach on the phone (⌘R).
+2. Click the **Debug navigator** (the dial icon in the left bar), then
+   **Memory**. The gauge shows the live footprint.
+3. Let the map finish drawing and read the number.
+4. Swipe up to the Home Screen, leave it half a minute, and read it again.
+   It should fall, not rise. That fall is the whole point of the work: it
+   is what makes iOS less likely to close the app while it is recording.
+5. For a figure without Xcode attached, Terminal: `footprint -p <pid>`
+   against a connected device.
+
+Read "physical footprint", not "resident size". Resident size counts the
+mapped file's clean pages — pages the system can drop at any moment and
+reload from the bundle — and reads several times higher while costing the
+app nothing.
 
 ## While a walk is happening
 

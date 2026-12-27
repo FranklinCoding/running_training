@@ -31,4 +31,13 @@ enum CityOpenable {
         }
         return loaded
     }
+
+    static func unload() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard loaded != nil else { return }
+        loaded = nil
+        tried = false
+        log.notice("openable ground released")
+    }
 }

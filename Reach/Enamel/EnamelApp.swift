@@ -135,7 +135,13 @@ struct EnamelApp: View {
                 clearing = Clearing(openings: [])
                 snapped = .nothing
                 shownDataset = nil
+                shownCells = []
                 await engine.release()
+                // The boundaries and the openable figures are only wanted
+                // while there is a screen showing them. Recording needs
+                // neither, so an app in the background holds neither.
+                CityGeography.unload()
+                CityOpenable.unload()
             }
             #if DEBUG
             .task(id: "\(fogStrength)-\(showsRawTrack)") {
