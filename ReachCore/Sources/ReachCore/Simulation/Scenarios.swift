@@ -46,7 +46,7 @@ public enum Scenarios {
     }
 
     // Places the cases are built around. Public landmarks, nothing personal.
-    static let bergenStreet = GeoCoordinate(latitude: 40.6815, longitude: -73.9771)
+    public static let bergenStreet = GeoCoordinate(latitude: 40.6815, longitude: -73.9771)
     static let prospectPark = GeoCoordinate(latitude: 40.6602, longitude: -73.9690)
     static let longMeadow = GeoCoordinate(latitude: 40.6646, longitude: -73.9721)
     static let brooklynBridge = GeoCoordinate(latitude: 40.7061, longitude: -73.9969)

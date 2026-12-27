@@ -52,14 +52,26 @@ struct EnamelYouScreen: View {
                 EnamelRail(section: $section)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 10)
+            // The fade is as tall as this padding, so the buttons
+            // themselves always sit on solid colour. With less, a line of
+            // type shows through them — on the You page it was the first
+            // walk's date reading through MAP.
+            .padding(.top, 24)
             .padding(.bottom, 8)
             // The page scrolls under the rail, so the rail needs
-            // something behind it or a line of type reads through it.
+            // something solid behind it. A gradient that is still only
+            // half opaque where the buttons sit lets a line of type read
+            // through them — on the You page it was the first walk's date
+            // showing through MAP — so the fade is short and everything
+            // below it is the page's own colour.
             .background {
-                LinearGradient(colors: [palette.canvas.opacity(0), palette.canvas],
-                               startPoint: .top, endPoint: .center)
-                    .ignoresSafeArea()
+                VStack(spacing: 0) {
+                    LinearGradient(colors: [palette.canvas.opacity(0), palette.canvas],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: 24)
+                    palette.canvas
+                }
+                .ignoresSafeArea()
             }
         }
         .task(id: summary) { cardImage = rendered() }

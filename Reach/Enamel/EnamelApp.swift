@@ -99,6 +99,12 @@ struct EnamelApp: View {
             // them, and it keeps the figures honest without a second copy
             // of the truth to keep in step.
             .task(id: reloadKey) {
+                // Not in the background. The key carries the scene phase,
+                // so leaving the app restarts this task — and counting
+                // reloads the boundaries and the stored cells that going
+                // to the background has just given back, which is the one
+                // moment the app can least afford to be holding them.
+                guard scenePhase != .background else { return }
                 recount()
                 // Then the slow half: laying the walking onto the streets.
                 // The figures are up before it starts, and the map fills

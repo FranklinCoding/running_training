@@ -58,6 +58,10 @@ public struct ExploredNetwork: Sendable {
     /// Routes the matcher offered but was not sure of. Drawn as soft areas
     /// and counted as area, never as streets walked.
     public private(set) var unsure: [[GeoCoordinate]] = []
+    /// The same doubtful walking, kept as intervals along the streets it
+    /// might have been on, so that going round a block still counts as
+    /// going round a block. Nothing is drawn or counted from this.
+    private var doubted: [Int32: Stretch] = [:]
     private var unsureWhen: [Double] = []
     /// When each edge was first walked, so "what the last walk added" can be
     /// answered without keeping the walks themselves.
@@ -76,28 +80,47 @@ public struct ExploredNetwork: Sendable {
     }
 
     public mutating func add(_ leg: MapMatcher.Leg) {
-        // A leg the matcher is not sure of is not put on the streets at
-        // all. It goes down as a soft area over the route it guessed, it
-        // does not close any blocks, and it is not counted as a street
-        // walked — because it may not be.
-        guard leg.confidence >= Self.sureEnough || leg.runs.isEmpty else {
-            var shape: [GeoCoordinate] = []
-            for run in leg.runs {
-                let points = network.points(of: run.edge)
-                let piece = Self.slice(points, from: min(run.from, run.to),
-                                       to: max(run.from, run.to))
-                if piece.count >= 2 { shape.append(contentsOf: piece) }
-            }
-            if shape.count >= 2 {
-                unsure.append(shape)
-                unsureWhen.append(leg.started)
-            }
-            openGround.append(contentsOf: leg.openGround)
-            openGroundWhen.append(contentsOf:
-                Array(repeating: leg.started, count: leg.openGround.count))
-            return
-        }
+        // Judged stretch by stretch, not leg by leg. A walk down Sixth
+        // Avenue that strayed onto Seventh for one block is eleven
+        // confident stretches and one doubtful one, and saying "the leg
+        // is 92% sure" throws away exactly the thing worth knowing. Each
+        // stretch the matcher could not clearly tell from its neighbours
+        // goes down as a soft area over the route it guessed: it closes
+        // no blocks, adds no mileage, and lights no street.
+        var sure: [MapMatcher.Run] = []
+        var guesses: [MapMatcher.Run] = []
         for run in leg.runs {
+            if run.confidence >= Self.sureEnough { sure.append(run) } else { guesses.append(run) }
+        }
+
+        // Kept in walking order so a doubtful stretch that crosses several
+        // edges is drawn as one haze rather than a string of beads.
+        var shape: [GeoCoordinate] = []
+        for run in guesses {
+            let points = network.points(of: run.edge)
+            let piece = Self.slice(points, from: min(run.from, run.to),
+                                   to: max(run.from, run.to))
+            guard piece.count >= 2 else { continue }
+            if let last = shape.last, Geo.distance(last, piece[0]) > Self.unsureWidth {
+                if shape.count >= 2 { unsure.append(shape); unsureWhen.append(leg.started) }
+                shape = []
+            }
+            shape.append(contentsOf: piece)
+        }
+        if shape.count >= 2 { unsure.append(shape); unsureWhen.append(leg.started) }
+
+        for run in guesses {
+            let edge = network.edges[Int(run.edge)]
+            var stretch = doubted[run.edge] ?? Stretch(intervals: [], length: edge.length)
+            stretch.length = edge.length
+            let from = min(max(0, run.from), edge.length)
+            let to = min(max(0, run.to), edge.length)
+            stretch.intervals = Self.merge(stretch.intervals
+                + [Interval(from: min(from, to), to: max(from, to))])
+            doubted[run.edge] = stretch
+        }
+
+        for run in sure {
             let edge = network.edges[Int(run.edge)]
             var stretch = stretches[run.edge] ?? Stretch(intervals: [], length: edge.length)
             stretch.length = edge.length
@@ -154,15 +177,34 @@ public struct ExploredNetwork: Sendable {
     /// the whole point: nobody on foot walks down the middle of the road, and
     /// if the two sidewalks counted separately then going round a block once
     /// would read as going round half of it.
+    /// How much of a block's edge has been walked.
+    ///
+    /// This counts stretches the matcher was unsure of as well as the ones
+    /// it lit. Whether somebody went round a block and which of two
+    /// parallel streets each side was are different questions: a walk can
+    /// settle the first while leaving the second open, and when it does,
+    /// the block should still fill. Needing nine tenths of the way round
+    /// is what keeps that honest — walking one street alongside a block
+    /// never comes near it.
     public func perimeterWalked(of block: Int32) -> Double {
         let boundary = network.boundary(of: Int(block))
         guard !boundary.isEmpty else { return 0 }
         var walked = 0.0
         var total = 0.0
+        var both = stretches
+        for (edge, doubtful) in doubted {
+            if var already = both[edge] {
+                already.intervals = Self.merge(already.intervals + doubtful.intervals)
+                both[edge] = already
+            } else {
+                both[edge] = doubtful
+            }
+        }
         for edge in boundary {
-            let length = network.edges[Int(edge)].length
-            total += length
-            walked += coveredLength(ofStreet: edge)
+            let street = network.edges[Int(edge)]
+            total += street.length
+            walked += intervalsOnStreet(edge, in: both)
+                .reduce(0) { $0 + max(0, min(street.length, $1.to) - max(0, $1.from)) }
         }
         return total > 0 ? min(1, walked / total) : 0
     }
@@ -191,6 +233,10 @@ public struct ExploredNetwork: Sendable {
     /// side while leaving the middle of the road fogged, and the mileage
     /// added the street and both its sidewalks up as three streets.
     public func intervalsOnStreet(_ edge: Int32) -> [Interval] {
+        intervalsOnStreet(edge, in: stretches)
+    }
+
+    func intervalsOnStreet(_ edge: Int32, in stretches: [Int32: Stretch]) -> [Interval] {
         let street = network.edges[Int(edge)]
         var intervals = stretches[edge]?.intervals ?? []
         for servant in network.servants(of: edge) {
@@ -274,6 +320,9 @@ public struct ExploredNetwork: Sendable {
     /// Open ground opens wider than a path, because that is what being on a
     /// lawn is like: you are not on a line, you are in a place.
     public static let openGroundWidth = 26.0
+    /// How far a fix can land from a street somebody was walking and
+    /// still be that street rather than the ground beside it.
+    public static let besideTheStreet = 16.0
 
     /// Below this, the matcher is guessing.
     ///
@@ -348,11 +397,17 @@ public struct ExploredNetwork: Sendable {
     }
 
     private func isInsideAWalkedStreet(_ point: GeoCoordinate, walked: Set<Int32>) -> Bool {
-        for edge in network.edges(near: point, radius: 30) {
+        for edge in network.edges(near: point, radius: 30 + Self.besideTheStreet) {
             guard walked.contains(edge) else { continue }
             let (distance, along) = network.closest(on: edge, to: point)
             let width = network.edges[Int(edge)].kind.openedWidth
-            guard distance <= width / 2 else { continue }
+            // Wider than the street the map opens, on purpose. A fix that
+            // lands fifteen metres into the verge beside an avenue
+            // somebody was walking down is the phone being wrong about
+            // where they were, not a walk across the verge — and drawn as
+            // open ground it becomes a bump on the side of the street.
+            // Actually leaving the pavement takes you further than this.
+            guard distance <= width / 2 + Self.besideTheStreet else { continue }
             // And on a part of it that was actually walked, not merely on
             // a street that was walked at the other end.
             if let stretch = stretches[edge]?.intervals ?? stretchOnParent(edge) {
@@ -436,6 +491,11 @@ public struct ExploredNetwork: Sendable {
             result.append((.ground(points: ground, width: Self.openGroundWidth), when))
         }
         for (index, guess) in unsure.enumerated() where guess.count >= 2 {
+            // Doubt about which of two streets somebody was on is worth
+            // drawing. Doubt that sits on top of a street they definitely
+            // walked is not: it is the same walking twice, and it shows
+            // as a bump on the side of a street that is already lit.
+            guard isWorthShowing(guess, walked: walkedEdges) else { continue }
             let when = index < unsureWhen.count ? unsureWhen[index] : 0
             result.append((.unsure(points: guess, width: Self.unsureWidth), when))
         }
@@ -563,7 +623,9 @@ public struct ExploredNetwork: Sendable {
         for ground in groundWorthShowing() {
             result.append(.ground(points: ground, width: Self.openGroundWidth))
         }
+        let walkedEdges = Set(walkedStretches().map(\.edge))
         for guess in unsure where guess.count >= 2 {
+            guard isWorthShowing(guess, walked: walkedEdges) else { continue }
             result.append(.unsure(points: guess, width: Self.unsureWidth))
         }
         return result
@@ -600,12 +662,51 @@ extension ExploredNetwork {
     /// Puts back what was saved. Only for a cache being reloaded: everything
     /// here can also be worked out again from the recorded fixes, and is
     /// whenever the rules or the street map change.
-    public mutating func restore(edges: [Int32], intervals: [[Double]],
-                                 firstWalked: [Double], blocks: [Int32],
-                                 ground: [[Double]]) {
-        for (position, edge) in edges.enumerated() {
-            guard Int(edge) < network.edges.count, position < intervals.count else { continue }
-            let flat = intervals[position]
+    /// Everything about where you have been that cannot be worked out
+    /// again from the network alone.
+    ///
+    /// Each list is parallel to the one it belongs with — `groundWhen` to
+    /// `ground`, `unsureWhen` to `unsure`, `blockFilled` to `blocks` — and
+    /// `restore` keeps them in step even when it has to drop something,
+    /// because a shape that loses its day becomes a walk in 1970 and drags
+    /// the first-walk date back with it.
+    public struct Keepsake: Codable, Sendable, Equatable {
+        public var edges: [Int32] = []
+        public var intervals: [[Double]] = []
+        public var firstWalked: [Double] = []
+        public var blocks: [Int32] = []
+        public var blockFilled: [Double] = []
+        public var ground: [[Double]] = []
+        public var groundWhen: [Double] = []
+        public var unsure: [[Double]] = []
+        public var unsureWhen: [Double] = []
+
+        public init() {}
+    }
+
+    /// Everything worth keeping, ready to write down.
+    public var keepsake: Keepsake {
+        var kept = Keepsake()
+        for (edge, stretch) in stretches {
+            kept.edges.append(edge)
+            kept.intervals.append(stretch.intervals.flatMap { [$0.from, $0.to] })
+            kept.firstWalked.append(firstWalked[edge] ?? 0)
+        }
+        for block in filledBlocks {
+            kept.blocks.append(block)
+            kept.blockFilled.append(blockFilled[block] ?? 0)
+        }
+        kept.ground = openGround.map { Self.flatten($0) }
+        kept.groundWhen = openGroundWhen
+        kept.unsure = unsure.map { Self.flatten($0) }
+        kept.unsureWhen = unsureWhen
+        return kept
+    }
+
+    public mutating func restore(_ kept: Keepsake) {
+        for (position, edge) in kept.edges.enumerated() {
+            guard Int(edge) < network.edges.count, position < kept.intervals.count else { continue }
+            let flat = kept.intervals[position]
             var stretch = Stretch(intervals: [], length: network.edges[Int(edge)].length)
             var index = 0
             while index + 1 < flat.count {
@@ -614,14 +715,39 @@ extension ExploredNetwork {
             }
             guard !stretch.intervals.isEmpty else { continue }
             stretches[edge] = stretch
-            if position < firstWalked.count { self.firstWalked[edge] = firstWalked[position] }
-        }
-        filledBlocks = Set(blocks.filter { Int($0) < network.blocks.count })
-        openGround = ground.map { flat in
-            stride(from: 0, to: flat.count - 1, by: 2).map {
-                GeoCoordinate(latitude: flat[$0], longitude: flat[$0 + 1])
+            if position < kept.firstWalked.count {
+                self.firstWalked[edge] = kept.firstWalked[position]
             }
-        }.filter { $0.count >= 2 }
+        }
+        filledBlocks = []
+        for (position, block) in kept.blocks.enumerated() where Int(block) < network.blocks.count {
+            filledBlocks.insert(block)
+            if position < kept.blockFilled.count { blockFilled[block] = kept.blockFilled[position] }
+        }
+        (openGround, openGroundWhen) = Self.shapes(kept.ground, when: kept.groundWhen)
+        (unsure, unsureWhen) = Self.shapes(kept.unsure, when: kept.unsureWhen)
+    }
+
+    static func flatten(_ points: [GeoCoordinate]) -> [Double] {
+        points.flatMap { [$0.latitude, $0.longitude] }
+    }
+
+    /// Rebuilds shapes and their days together, so dropping a shape that
+    /// is too short to draw drops its day with it and the rest stay paired
+    /// with the right ones.
+    static func shapes(_ flat: [[Double]],
+                       when: [Double]) -> ([[GeoCoordinate]], [Double]) {
+        var points: [[GeoCoordinate]] = []
+        var days: [Double] = []
+        for (position, one) in flat.enumerated() {
+            let shape = stride(from: 0, to: one.count - 1, by: 2).map {
+                GeoCoordinate(latitude: one[$0], longitude: one[$0 + 1])
+            }
+            guard shape.count >= 2 else { continue }
+            points.append(shape)
+            days.append(position < when.count ? when[position] : 0)
+        }
+        return (points, days)
     }
 
     /// The network this was counted against, for callers that need it.

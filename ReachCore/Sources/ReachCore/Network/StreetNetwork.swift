@@ -618,6 +618,25 @@ public struct StreetNetwork: Sendable {
         return result
     }
 
+    /// What counts as one street when asking whether a match was obvious.
+    ///
+    /// A sidewalk and its roadway are the same street, and so are two
+    /// stretches of one named avenue, so a fix that cannot tell them apart
+    /// is not in any doubt about where somebody walked. A nameless path is
+    /// only itself.
+    public func street(of edge: Int32) -> Int32 {
+        // Up to the roadway first, then by name. Doing it the other way
+        // round keys a named roadway by its name and its own unnamed
+        // sidewalk by the roadway's index, so the two never match and a
+        // street ends up counted as its own rival — which makes every
+        // match look like a coin toss between a street and its pavement.
+        let own = edges[Int(edge)]
+        let top = own.parent >= 0 && own.parent != edge ? own.parent : edge
+        let street = edges[Int(top)]
+        if street.nameID > 0 { return -2 - street.nameID }
+        return top
+    }
+
     public func name(of edge: Int32) -> String? {
         let id = edges[Int(edge)].nameID
         guard id >= 0, Int(id) < names.count else { return nil }

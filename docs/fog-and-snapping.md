@@ -68,12 +68,75 @@ has.
 Both numbers are given: how much of what was painted is on a street that
 was walked, and how much of the route that was really walked was found.
 
+Both figures count only the streets the map lights. Walking the matcher
+is unsure of is drawn as haze and counted as ground, but it is not a
+street in these numbers, so "route found" is the share of the walk the
+map is willing to name.
+
 | | on the right street | route found |
 |---|---|---|
-| Brooklyn, 8 m drift | 95.2% | 82.3% |
-| Brooklyn, 5 m drift | 95.3% | 83.4% |
-| Brooklyn, 30 m drift | 59.1% | 72.4% |
-| Midtown, 22 m drift | 56.7% | 64.9% |
+| Brooklyn, 8 m drift | 95.0% | 79.1% |
+| Brooklyn, 5 m drift | 95.1% | 80.0% |
+| Brooklyn, 30 m drift | 62.8% | 70.9% |
+| Midtown, 22 m drift | 66.2% | 57.3% |
+
+### How sure is sure
+
+The first version of this asked the wrong question. It counted what
+fraction of a leg's fixes had been placed on *some* street, which in
+Midtown is nearly all of them whichever avenue the match picked — so a
+walk up Sixth that came back as Seventh scored full marks and the map lit
+Seventh brightly.
+
+It is now asked per stretch, and it asks how clearly that stretch beat the
+streets it could have been instead. Two kinds of evidence, added:
+
+- **How far ahead the route is.** Viterbi's running score already carries
+  the whole walk behind it, so the gap between the best route along this
+  street and the best route along any other, at the fixes that chose it,
+  is the evidence that the route went this way.
+- **How consistently the fixes preferred it.** The margin between this
+  street and the next-nearest at each fix, added up along the walk. A
+  street chosen slightly but repeatedly becomes certain; one that only
+  ever drew level never gets past a half however long it runs.
+
+A wrong street often has one of these — in Midtown "I was on Seventh all
+along" is a perfectly coherent route — and rarely has both.
+
+The two sides of an avenue, and a sidewalk and the roadway it belongs to,
+are one street for this purpose: being unable to tell a street from its
+own pavement is not doubt about where somebody walked. Getting that
+grouping wrong was worth most of the difference on its own — a named
+roadway was keyed by its name and its unnamed sidewalk by the roadway's
+index, so the two never matched, every street was counted as its own
+rival, and nearly every match looked like a coin toss.
+
+Midtown's brightly lit streets went from 56.7% right to 66.2%. What the
+change holds back is not lost: it is drawn as haze, and it still counts
+towards the square mileage and the percentages.
+
+### Going round a block
+
+Whether somebody went round a block and which of two parallel streets each
+side was are different questions. A walk can settle the first and leave
+the second open, and when it does the block still fills: the perimeter is
+counted from the doubtful stretches as well as the lit ones. Needing nine
+tenths of the way round is what keeps that honest — walking one street
+alongside a block never comes near it.
+
+### Bumps beside the street
+
+A few fixes thrown fifteen metres sideways — a tall building, a tree, a
+bus shelter — used to open a blob of soft ground on the verge of a street
+somebody was plainly walking down. Two things did it. The matcher opened
+the *whole* of a stretch as raw track when any part of it went
+unexplained, so one bad moment in two hundred fixes became two hundred
+fixes' worth of blob; it now opens only the unexplained part, with a fix
+either side so it joins up. And soft ground is now measured against a
+street's width plus sixteen metres rather than its width alone, because
+landing in the verge of a street you are walking is the phone being wrong
+about where you are. Actually leaving the pavement takes you further than
+that, and crossing a lawn still opens a lawn.
 
 ### Where the missing route goes
 

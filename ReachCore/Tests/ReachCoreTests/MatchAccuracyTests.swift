@@ -70,6 +70,29 @@ final class MatchAccuracyTests: XCTestCase {
     /// which is what sends a matcher onto the next street over; headings
     /// with fifteen degrees of noise on them; and one fix in six with no
     /// heading at all, as happens when you slow down at a corner.
+    /// What the confidence is worth as a filter: of the stretches it
+    /// calls sure, how many were on a street that was really walked, and
+    /// how much true walking the doubtful ones hold back.
+    private func reportConfidence(_ name: String,
+                                  _ all: [(sure: Double, right: Bool, metres: Double)]) {
+        guard !all.isEmpty else { return }
+        var line = "CONFIDENCE \(name):"
+        for bar in [0.5, 0.6, 0.72, 0.8, 0.9] {
+            let bright = all.filter { $0.sure >= bar }
+            let metres = bright.reduce(0) { $0 + $1.metres }
+            let right = bright.filter(\.right).reduce(0) { $0 + $1.metres }
+            let share = metres > 0 ? right / metres * 100 : 0
+            line += String(format: " | >=%.2f: %.0f%% right of %.0f m", bar, share, metres)
+        }
+        print(line)
+        let sorted = all.map(\.sure).sorted()
+        func at(_ q: Double) -> Double {
+            sorted[min(sorted.count - 1, Int(Double(sorted.count) * q))]
+        }
+        print(String(format: "CONFIDENCE %@ spread: 10%% %.2f, 50%% %.2f, 90%% %.2f, of %d stretches",
+                     name, at(0.1), at(0.5), at(0.9), sorted.count))
+    }
+
     private func fixes(along route: [Int32], in network: StreetNetwork,
                        drift: Double, seed: UInt64) -> [LocationSample] {
         var generator = Wobble(seed: seed &+ 99)
@@ -154,6 +177,12 @@ final class MatchAccuracyTests: XCTestCase {
         var missedWhole = 0.0, missedPart = 0.0
         var missedWholeCount = 0, missedPartCount = 0
         var walksMeasured = 0
+        /// Every stretch the matcher produced: how sure it was, whether it
+        /// was right, and how long it was. What the report is for is
+        /// deciding where to put the line between "light this street" and
+        /// "show a haze", and that cannot be done without seeing both
+        /// sides of it.
+        var confidences: [(sure: Double, right: Bool, metres: Double)] = []
 
         for (number, start) in starts.prefix(walks * 3).enumerated() {
             guard walksMeasured < walks else { break }
@@ -194,6 +223,14 @@ final class MatchAccuracyTests: XCTestCase {
             // kilometres walked. Folded onto the streets they belong to,
             // the two are comparable.
             let legs = matcher.match(samples)
+            for leg in legs {
+                for run in leg.runs {
+                    let metres = abs(run.to - run.from)
+                    guard metres > 0.5 else { continue }
+                    confidences.append((run.confidence,
+                                        truthStreets.contains(run.edge), metres))
+                }
+            }
             var explored = ExploredNetwork(network: network)
             explored.add(legs)
             for (edge, intervals) in explored.walkedStretches() {
@@ -243,6 +280,7 @@ final class MatchAccuracyTests: XCTestCase {
         }
         let score = allMetres > 0 ? rightMetres / allMetres : 0
         let found = walkedMetres > 0 ? foundMetres / walkedMetres : 0
+        reportConfidence(name, confidences)
         print(String(format: "ACCURACY %@: %.1f%% of the match on the right street, "
                      + "%.1f%% of the route walked found "
                      + "(%d walks, %.0f m of drift, %.0f m matched of %.0f m walked)",

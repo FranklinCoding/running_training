@@ -32,6 +32,16 @@ public struct MapMatcher: Sendable {
         /// The scale of the penalty for a step where the network says one
         /// distance and the crow says another, in metres.
         public var detourScale: Double = 7
+        /// How much better one street has to explain the walking than its
+        /// rivals, in nats, before a single fix counts as having settled
+        /// the matter.
+        ///
+        /// Evidence this strong at one fix reads as about 73% sure, and
+        /// two or three such fixes in a row take it past 90%. Smaller
+        /// margins still add up — a street chosen slightly but repeatedly
+        /// is a street you walked — and a street that never did better
+        /// than draw level stays at a half however far it runs.
+        public var clearEnough: Double = 1.0
         /// Walking, generously, in metres per second. Anything faster than
         /// this between two fixes is not walking.
         public var walkingSpeed: Double = 2.8
@@ -75,10 +85,23 @@ public struct MapMatcher: Sendable {
         public var edge: Int32
         public var from: Double
         public var to: Double
-        public init(edge: Int32, from: Double, to: Double) {
+        /// How clearly this stretch beat the other streets it could have
+        /// been, from 0 to 1.
+        ///
+        /// Not "how many fixes landed somewhere". A walk down Sixth Avenue
+        /// puts every fix on some street and would score full marks by
+        /// that measure while sitting on Seventh. This is the share of the
+        /// likelihood that the chosen street holds against its rivals at
+        /// the fixes that made it: 1.0 where nothing else came close, 0.5
+        /// where two streets explained the walking equally well. Defaults
+        /// to sure, because anything building a run by hand is stating
+        /// where somebody went rather than guessing at it.
+        public var confidence: Double
+        public init(edge: Int32, from: Double, to: Double, confidence: Double = 1) {
             self.edge = edge
             self.from = min(from, to)
             self.to = max(from, to)
+            self.confidence = confidence
         }
     }
 
@@ -206,16 +229,19 @@ public struct MapMatcher: Sendable {
             while end < samples.count, !strays[end] { end += 1 }
             let stretch = Array(samples[index..<end])
             if stretch.count >= 2 {
-                let (runs, matched) = viterbi(stretch)
+                let (runs, matched, explained) = viterbi(stretch)
                 leg.runs.append(contentsOf: runs)
                 matchedFixes += matched
-                // Fixes near a street that still could not be explained as a
-                // route along one. Rather than force them onto a street they
-                // were not on, keep them as they were recorded: the fog opens
-                // where the walking was, which is the honest answer.
-                if matched < stretch.count - 1, stretch.count >= 3 {
-                    leg.openGround.append(stretch.map(\.coordinate))
-                }
+                // Fixes near a street that still could not be explained as
+                // a route along one. Rather than force them onto a street
+                // they were not on, they are kept as they were recorded —
+                // but only they. Opening the whole stretch because a few
+                // fixes in the middle of it went unexplained painted a
+                // twenty-six metre blob along every street that had one
+                // bad moment, which is what put the bumps beside Flatbush
+                // Avenue.
+                leg.openGround.append(contentsOf:
+                    Self.unexplainedRuns(of: stretch, explained: explained))
             }
             index = end
         }
@@ -276,7 +302,8 @@ public struct MapMatcher: Sendable {
     /// different leg entirely and these two never meet.
     private func bridges(between segments: [(first: Candidate, last: Candidate,
                                              from: Int, to: Int)],
-                         in samples: [LocationSample]) -> [Run] {
+                         in samples: [LocationSample],
+                         clarity: [Double]) -> [Run] {
         Self.cuts += max(0, segments.count - 1)
         guard segments.count >= 2 else { return [] }
         // Built back to front by `close`, so put them in walking order.
@@ -301,9 +328,42 @@ public struct MapMatcher: Sendable {
             // other, and joining them would paint a street nobody walked.
             guard metres <= max(60, crow * 3) else { continue }
             Self.bridged += 1
-            filled.append(contentsOf: stretches(from: before.last, to: after.first, via: path))
+            // A bridge is an inference, and it is worth no more than the
+            // two fixes it reasons from.
+            let atStart = before.to < clarity.count ? clarity[before.to] : 1
+            let atEnd = after.from < clarity.count ? clarity[after.from] : 1
+            let sure = min(atStart, atEnd)
+            filled.append(contentsOf: stretches(from: before.last, to: after.first,
+                                                via: path, confidence: sure))
         }
         return filled
+    }
+
+    /// The pieces of a stretch that the match could not account for, each
+    /// long enough to be worth drawing.
+    ///
+    /// A fix on either side is included where there is one, so a gap of
+    /// three fixes is drawn as the line through five and joins up with the
+    /// walking at both ends instead of floating beside it.
+    static func unexplainedRuns(of samples: [LocationSample],
+                                explained: [Bool]) -> [[GeoCoordinate]] {
+        var pieces: [[GeoCoordinate]] = []
+        var index = 0
+        while index < samples.count {
+            guard index < explained.count, !explained[index] else {
+                index += 1
+                continue
+            }
+            var end = index
+            while end < samples.count, end < explained.count, !explained[end] { end += 1 }
+            let first = max(0, index - 1)
+            let last = min(samples.count, end + 1)
+            if last - first >= 3 {
+                pieces.append(samples[first..<last].map(\.coordinate))
+            }
+            index = end + 1
+        }
+        return pieces
     }
 
     private struct Candidate {
@@ -321,9 +381,18 @@ public struct MapMatcher: Sendable {
     /// route is cut there and picked up again on the far side, rather than
     /// the whole walk being thrown away. A walk of a thousand fixes should not
     /// turn into nothing because of one of them.
-    private func viterbi(_ samples: [LocationSample]) -> (runs: [Run], matched: Int) {
+    private func viterbi(_ samples: [LocationSample])
+        -> (runs: [Run], matched: Int, explained: [Bool]) {
         var runs: [Run] = []
         var matched = 0
+        /// Which fixes ended up on a route. The ones left over are what
+        /// the match could not account for, and only those become open
+        /// ground: a stretch where three fixes in two hundred went astray
+        /// is two hundred fixes' worth of street and three fixes' worth of
+        /// something else, not a two-hundred-fix blob beside the street.
+        var explained = [Bool](repeating: false, count: samples.count)
+        /// How clearly each fix picked its street, by absolute index.
+        var clarityAt = [Double](repeating: 0, count: samples.count)
 
         var segmentStart = 0
         /// Where each stretch of successfully matched walking began and
@@ -331,8 +400,73 @@ public struct MapMatcher: Sendable {
         var segments: [(first: Candidate, last: Candidate, from: Int, to: Int)] = []
         var layers: [[Candidate]] = []
         var cost: [Double] = []
+        /// Every layer's scores, not just the latest, because how clearly
+        /// a fix chose its street can only be seen beside what it turned
+        /// down at that moment.
+        var costs: [[Double]] = []
         var back: [[Int]] = []
         var route: [[[Int32]]] = []
+
+        /// How much better each street explained one fix than the best
+        /// street that is not it, in nats, by step.
+        ///
+        /// Candidates are grouped by street first — the two sides of an
+        /// avenue, and a sidewalk and its roadway, are not rivals — so
+        /// this asks only the question worth asking: could this fix have
+        /// been on a *different* street? A margin near zero means two
+        /// streets explained it equally well.
+        var margins: [[Int32: Double]] = []
+
+        func marginsOf(_ found: [Candidate], _ sample: LocationSample) -> [Int32: Double] {
+            var best: [Int32: Double] = [:]
+            for candidate in found {
+                let street = network.street(of: candidate.edge)
+                let score = emission(candidate, sample)
+                if let already = best[street] { best[street] = max(already, score) }
+                else { best[street] = score }
+            }
+            // Nothing else within reach at all is strong evidence, not
+            // faint evidence: there was no other street to be on.
+            guard best.count > 1 else {
+                return best.mapValues { _ in configuration.clearEnough * 2 }
+            }
+            var margin: [Int32: Double] = [:]
+            for (street, score) in best {
+                let rival = best.filter { $0.key != street }.values.max() ?? -.infinity
+                margin[street] = score - rival
+            }
+            return margin
+        }
+
+        /// How much better the best route along one street is than the
+        /// best route along any other, at one fix, in nats.
+        func routeMargin(step: Int, street: Int32) -> Double {
+            guard step < costs.count, step < layers.count else { return 0 }
+            var mine = -Double.greatestFiniteMagnitude
+            var theirs = -Double.greatestFiniteMagnitude
+            for (index, candidate) in layers[step].enumerated() {
+                let score = costs[step][index]
+                guard score > -.greatestFiniteMagnitude else { continue }
+                if network.street(of: candidate.edge) == street { mine = max(mine, score) }
+                else { theirs = max(theirs, score) }
+            }
+            guard mine > -.greatestFiniteMagnitude else { return 0 }
+            // Nothing else was in reach: there was no other street to be
+            // on, which is as clear as it gets.
+            guard theirs > -.greatestFiniteMagnitude else { return configuration.clearEnough * 4 }
+            return min(mine - theirs, configuration.clearEnough * 8)
+        }
+
+        /// Turns the evidence gathered along a walk into a confidence.
+        ///
+        /// Evidence adds up: a street picked out clearly once is probably
+        /// right, and a street picked out slightly but repeatedly, fix
+        /// after fix, becomes certain — which is what "until the walk
+        /// makes it clear" means. A street that only ever drew level with
+        /// its neighbour never gets past a half however long it goes on.
+        func sureness(_ nats: Double) -> Double {
+            1 / (1 + exp(-nats / configuration.clearEnough))
+        }
 
         /// Walks the best path back through what has been built so far.
         func close() {
@@ -343,17 +477,74 @@ public struct MapMatcher: Sendable {
             var at = endIndex
             var step = layers.count - 1
             var found = 0
+            // Built as we walk back, then applied: a run's confidence is
+            // everything the whole segment had to say about its street,
+            // not what one fix happened to think.
+            var evidence: [Int32: Double] = [:]
+            var nearness: [Int32: Double] = [:]
+            // Each run remembers the street the fix at its step was put
+            // on. Most runs are edges the route passed straight through
+            // between two fixes and were never candidates themselves, so
+            // asking what the evidence says about *their* street would
+            // find nothing at all and call every one of them a coin toss.
+            // A stretch walked through is as sure as the step that walked
+            // it.
+            var made: [(street: Int32, run: Run)] = []
             while step > 0 {
                 let previous = back[step][at]
                 guard previous >= 0 else { break }
-                runs.append(contentsOf: stretches(from: layers[step - 1][previous],
-                                                  to: layers[step][at],
-                                                  via: route[step][at]))
+                let chosen = layers[step][at]
+                let street = network.street(of: chosen.edge)
+                // How far ahead this street's best route is of the best
+                // route along any other street, given everything the walk
+                // has shown so far. Viterbi's running score already has
+                // the adding-up in it — each step carries the whole route
+                // behind it — so this is the evidence, not a term in it.
+                evidence[street] = max(evidence[street] ?? 0, routeMargin(step: step,
+                                                                         street: street))
+                // And separately, how often the fixes themselves came out
+                // in favour of this street. A wrong street can carry a
+                // coherent route — in Midtown "I was on Seventh all
+                // along" explains the walking almost as well as Sixth
+                // does — but it rarely also stays the nearest street fix
+                // after fix. A stretch is lit only when both agree.
+                if step < margins.count, let nats = margins[step][street] {
+                    nearness[street, default: 0] += min(nats, configuration.clearEnough * 4)
+                }
+                for run in stretches(from: layers[step - 1][previous], to: chosen,
+                                     via: route[step][at]) {
+                    made.append((street, run))
+                }
+                explained[segmentStart + step] = true
                 at = previous
                 step -= 1
                 found += 1
             }
+            for (street, var run) in made {
+                let own = network.street(of: run.edge)
+                // Two kinds of evidence, added together: how far ahead
+                // the chosen route is of the best route along anything
+                // else, and how consistently the fixes themselves came
+                // out nearest this street. A wrong street often has one
+                // of them — in Midtown "I was on Seventh all along" is a
+                // perfectly coherent route, and a walk beside a park can
+                // hug a path it never set foot on — and rarely has both.
+                //
+                // Taking the lower of the two instead buys about two more
+                // points of Midtown precision for five of recall, which
+                // is a poor trade: what the stricter rule holds back is
+                // not wrong, it is walking that gets drawn as haze.
+                let route = max(evidence[street] ?? 0, evidence[own] ?? 0)
+                let near = max(nearness[street] ?? 0, nearness[own] ?? 0)
+                run.confidence = sureness(route + near)
+                runs.append(run)
+            }
+            for position in segmentStart...(segmentStart + layers.count - 1)
+            where position < clarityAt.count {
+                clarityAt[position] = sureness(evidence.values.max() ?? 0)
+            }
             if found > 0 {
+                explained[segmentStart + step] = true
                 matched += found + 1
                 segments.append((first: layers[step][at], last: endCandidate,
                                  from: segmentStart + step,
@@ -366,6 +557,8 @@ public struct MapMatcher: Sendable {
             segmentStart = index
             layers = []
             cost = []
+            costs = []
+            margins = []
             back = []
             route = []
         }
@@ -382,6 +575,8 @@ public struct MapMatcher: Sendable {
             if layers.isEmpty {
                 layers = [found]
                 cost = found.map { emission($0, samples[index]) }
+                costs = [cost]
+                margins = [marginsOf(found, samples[index])]
                 back = [[]]
                 route = [found.map { _ in [] }]
                 index += 1
@@ -433,13 +628,17 @@ public struct MapMatcher: Sendable {
 
             layers.append(found)
             cost = nextCost
+            costs.append(nextCost)
+            margins.append(marginsOf(found, sample))
             back.append(nextBack)
             route.append(nextRoute)
             index += 1
         }
         close()
-        runs.append(contentsOf: bridges(between: segments, in: samples))
-        return (runs, min(matched, samples.count))
+        for bridge in bridges(between: segments, in: samples, clarity: clarityAt) {
+            runs.append(bridge)
+        }
+        return (runs, min(matched, samples.count), explained)
     }
 
     /// How well a candidate explains a fix, as a log likelihood.
@@ -480,7 +679,13 @@ public struct MapMatcher: Sendable {
             found.append(Candidate(edge: edge, along: along, distance: distance,
                                    position: position(on: edge, along: along)))
         }
-        found.sort { $0.distance < $1.distance }
+        // Nearest first, and where two are the same distance — the two
+        // halves of a path meeting at the point a fix landed on — by
+        // edge, so the order does not depend on how the candidates were
+        // found. The indexed search and the plain scan hand them over in
+        // different orders, and a tie settled by that is a walk that
+        // snaps one way with a cache and the other way without one.
+        found.sort { $0.distance != $1.distance ? $0.distance < $1.distance : $0.edge < $1.edge }
         // One candidate per edge already; keeping the nearest handful is
         // enough, and the cost of the search is quadratic in this number.
         return Array(found.prefix(configuration.candidates))
@@ -637,10 +842,12 @@ public struct MapMatcher: Sendable {
     }
 
     /// Which stretches of which edges a step covered.
-    private func stretches(from: Candidate, to: Candidate, via path: [Int32]) -> [Run] {
+    private func stretches(from: Candidate, to: Candidate, via path: [Int32],
+                           confidence: Double = 1) -> [Run] {
         guard !path.isEmpty else { return [] }
         if path.count == 1 {
-            return [Run(edge: from.edge, from: from.along, to: to.along)]
+            return [Run(edge: from.edge, from: from.along, to: to.along,
+                        confidence: confidence)]
         }
         var runs: [Run] = []
         for (position, edge) in path.enumerated() {
@@ -650,13 +857,16 @@ public struct MapMatcher: Sendable {
                 // the one the next edge shares.
                 let next = network.edges[Int(path[1])]
                 let shared = (next.from == e.to || next.to == e.to) ? e.length : 0
-                runs.append(Run(edge: edge, from: from.along, to: shared))
+                runs.append(Run(edge: edge, from: from.along, to: shared,
+                                confidence: confidence))
             } else if position == path.count - 1 {
                 let previous = network.edges[Int(path[position - 1])]
                 let entered = (previous.from == e.from || previous.to == e.from) ? 0 : e.length
-                runs.append(Run(edge: edge, from: entered, to: to.along))
+                runs.append(Run(edge: edge, from: entered, to: to.along,
+                                confidence: confidence))
             } else {
-                runs.append(Run(edge: edge, from: 0, to: e.length))
+                runs.append(Run(edge: edge, from: 0, to: e.length,
+                                confidence: confidence))
             }
         }
         return runs

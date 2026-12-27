@@ -34,7 +34,19 @@ actor SnapEngine {
                  fixes: @Sendable (Date) async -> ([Data], [LocationSample]),
                  now: Date = Date()) async -> SnappedWalking? {
         guard let network = CityNetwork.load() else { return nil }
+        // Which generation of the engine this run belongs to. Reading the
+        // record and the fixes happens on the main actor, and an actor
+        // lets something else in at every await — so the app can go to
+        // the background, and `release` can run, in the middle of this.
+        // A run that comes back to find the world has been given away
+        // must give its own work away too, rather than quietly reloading
+        // the street map and the cache into an app that is meant to be
+        // holding neither.
         if dataset != self.dataset { release(keepingNetwork: true) }
+        // Noted after that, not before: swapping datasets is a release
+        // too, and a run that counted itself out because of its own
+        // tidying up would never show anything at all.
+        let generation = releases
         let size = CityNetwork.size
         if store == nil {
             store = SnappedStore(network: network,
@@ -45,9 +57,15 @@ actor SnapEngine {
         guard let store else { return nil }
 
         let fingerprint = await mark()
+        guard generation == releases else { return nil }
         store.reconcile(with: fingerprint, networkSize: size)
         let since = store.start(networkSize: size)
         let (payloads, unsaved) = await fixes(since)
+        guard generation == releases else {
+            // Let go of whatever was loaded on the way here.
+            release()
+            return nil
+        }
         var samples: [LocationSample] = []
         for payload in payloads {
             samples.append(contentsOf: (try? PointCodec.decode(payload)) ?? [])
@@ -79,6 +97,10 @@ actor SnapEngine {
                                     metresWalked: store.explored.metresWalked,
                                     blocksFilled: store.explored.blocksFilled,
                                     progress: progress)
+        guard generation == releases else {
+            release()
+            return nil
+        }
         shown = result
         return result
     }
@@ -92,7 +114,12 @@ actor SnapEngine {
     /// Drops everything: the cache in memory, the shapes, and the street
     /// map itself. What is on disk stays, so coming back is a read rather
     /// than a rebuild.
+    /// Counted up on every release, so a run that is already under way
+    /// can tell that it is now working for nobody.
+    private var releases = 0
+
     func release(keepingNetwork: Bool = false) {
+        releases &+= 1
         store = nil
         dataset = nil
         shown = nil

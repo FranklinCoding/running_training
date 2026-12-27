@@ -251,3 +251,133 @@ final class ExploredNetworkTests: XCTestCase {
                                drift: 6)
     }
 }
+
+/// What survives being put away and brought back.
+///
+/// The cache is the only thing standing between reopening the app and
+/// snapping a year of walking again, so what it leaves out is invisible
+/// until somebody notices their uncertain areas have gone and their first
+/// walk is dated 1970.
+final class KeepsakeTests: XCTestCase {
+    private func network() throws -> StreetNetwork { try BundledNetwork.required() }
+
+    /// A walk with all four kinds in it: lit streets, a filled block,
+    /// doubtful stretches and soft ground.
+    private func walked(_ network: StreetNetwork) throws -> ExploredNetwork {
+        let matcher = MapMatcher(network: network)
+        var explored = ExploredNetwork(network: network)
+        for scenario in Scenarios.all(network: network) {
+            explored.add(matcher.match(
+                scenario.samples(from: Date(timeIntervalSince1970: 1_700_000_000))))
+        }
+        return explored
+    }
+
+    func testEverythingComesBackTheSame() throws {
+        let network = try network()
+        let before = try walked(network)
+        XCTAssertFalse(before.unsure.isEmpty, "the scenarios should include doubtful walking")
+        XCTAssertFalse(before.openGround.isEmpty, "and some soft ground")
+        XCTAssertFalse(before.filledBlocks.isEmpty, "and a filled block")
+
+        // Through the same encoder the cache uses, so a type that cannot
+        // survive JSON fails here rather than on somebody's phone.
+        let written = try JSONEncoder().encode(before.keepsake)
+        let read = try JSONDecoder().decode(ExploredNetwork.Keepsake.self, from: written)
+        var after = ExploredNetwork(network: network)
+        after.restore(read)
+
+        XCTAssertEqual(after.unsure.count, before.unsure.count, "uncertain areas")
+        XCTAssertEqual(after.openGround.count, before.openGround.count, "soft ground")
+        XCTAssertEqual(after.filledBlocks, before.filledBlocks, "filled blocks")
+        XCTAssertEqual(after.squareMetres, before.squareMetres, accuracy: 1, "the map")
+        XCTAssertEqual(after.metresWalked, before.metresWalked, accuracy: 1, "the mileage")
+    }
+
+    func testTheDaysComeBackToo() throws {
+        let network = try network()
+        let before = try walked(network)
+        var after = ExploredNetwork(network: network)
+        after.restore(before.keepsake)
+
+        // Several counting squares can fall in one hexagon, so the cell
+        // alone does not order them; the day breaks the tie.
+        func inOrder(_ cells: [MapProgress.OpenedSquare]) -> [MapProgress.OpenedSquare] {
+            cells.sorted {
+                $0.cell != $1.cell ? $0.cell < $1.cell : $0.firstOpened < $1.firstOpened
+            }
+        }
+        let was = inOrder(before.openedCells())
+        let now = inOrder(after.openedCells())
+        XCTAssertEqual(now.count, was.count, "the same squares")
+        XCTAssertEqual(now.map(\.cell), was.map(\.cell))
+        XCTAssertEqual(now.map { $0.firstOpened.timeIntervalSince1970 },
+                       was.map { $0.firstOpened.timeIntervalSince1970 },
+                       "and each one opened on the same day as before")
+        // The thing that goes wrong when a day is missing.
+        let earliest = try XCTUnwrap(now.map(\.firstOpened).min())
+        XCTAssertGreaterThan(earliest.timeIntervalSince1970, 1_600_000_000,
+                             "nothing should come back dated 1970")
+    }
+
+    func testDroppingAShapeDropsItsDay() throws {
+        // A shape too short to draw must take its day with it, or every
+        // day after it is paired with the wrong shape.
+        var kept = ExploredNetwork.Keepsake()
+        kept.ground = [[1, 2], [40.6, -73.9, 40.61, -73.9], [40.7, -73.95, 40.71, -73.95]]
+        kept.groundWhen = [100, 200, 300]
+        let (shapes, days) = ExploredNetwork.shapes(kept.ground, when: kept.groundWhen)
+        XCTAssertEqual(shapes.count, 2, "the one-point shape is dropped")
+        XCTAssertEqual(days, [200, 300], "and its day with it")
+    }
+}
+
+/// Soft ground is for ground, not for the phone being wrong.
+final class VergeTests: XCTestCase {
+    private func network() throws -> StreetNetwork { try BundledNetwork.required() }
+
+    /// A walk straight down an avenue, with a handful of fixes thrown
+    /// fifteen metres into the verge, must not open a blob beside it.
+    /// That is what the bumps along Flatbush Avenue were.
+    func testStrayFixesBesideAWalkedStreetOpenNothing() throws {
+        let network = try network()
+        let matcher = MapMatcher(network: network)
+        let scenario = try XCTUnwrap(Scenarios.roundTheBlock(network: network,
+                                                             seed: 0xB0DE_6A00))
+        var samples = scenario.samples(from: Date(timeIntervalSince1970: 1_700_000_000))
+        try XCTSkipIf(samples.count < 20, "no circuit near Bergen Street")
+
+        // Three fixes in a row thrown sideways, which is what a phone does
+        // beside a tall building or under a tree.
+        let sideways = 15.0 / StreetNetwork.metresPerDegree
+        for index in 8...10 { samples[index].latitude += sideways }
+
+        var explored = ExploredNetwork(network: network)
+        explored.add(matcher.match(samples))
+
+        let blobs = explored.openings().filter {
+            if case .ground = $0 { return true }
+            return false
+        }
+        XCTAssertTrue(blobs.isEmpty,
+                      "a few fixes in the verge of a street being walked are the street")
+    }
+
+    /// And the opposite: really leaving the street still opens ground, or
+    /// the rule has eaten the feature it was meant to tidy.
+    func testWalkingWellOffTheStreetStillOpensGround() throws {
+        let network = try network()
+        let matcher = MapMatcher(network: network)
+        let scenario = try XCTUnwrap(Scenarios.acrossTheLawn(network: network,
+                                                             seed: 0xB0DE_6A02))
+        var explored = ExploredNetwork(network: network)
+        explored.add(matcher.match(
+            scenario.samples(from: Date(timeIntervalSince1970: 1_700_000_000))))
+
+        let blobs = explored.openings().filter {
+            if case .ground = $0 { return true }
+            return false
+        }
+        XCTAssertFalse(blobs.isEmpty, "crossing a lawn is still crossing a lawn")
+    }
+}

@@ -24,7 +24,7 @@ final class SnappedStore: @unchecked Sendable {
     /// Bumped whenever the snapping would produce a different answer. The
     /// bundled network's own size is part of it, so rebuilding the map data
     /// rebuilds everybody's walks without anyone having to remember to.
-    static let rulesVersion = 4
+    static let rulesVersion = 5
 
     /// How long after its last fix a walk counts as over.
     ///
@@ -263,11 +263,7 @@ final class SnappedStore: @unchecked Sendable {
     /// a cache that cannot be read is a cache that gets rebuilt.
     private struct Saved: Codable {
         var header: Header
-        var edges: [Int32]
-        var intervals: [[Double]]
-        var firstWalked: [Double]
-        var blocks: [Int32]
-        var ground: [[Double]]
+        var kept: ExploredNetwork.Keepsake
     }
 
     private func load(networkSize: Int) {
@@ -282,9 +278,7 @@ final class SnappedStore: @unchecked Sendable {
             return
         }
         var rebuilt = ExploredNetwork(network: network)
-        rebuilt.restore(edges: saved.edges, intervals: saved.intervals,
-                        firstWalked: saved.firstWalked, blocks: saved.blocks,
-                        ground: saved.ground)
+        rebuilt.restore(saved.kept)
         settled = rebuilt
         explored = rebuilt
         upTo = saved.header.upTo
@@ -293,20 +287,10 @@ final class SnappedStore: @unchecked Sendable {
     }
 
     private func save(networkSize: Int) {
-        var edges: [Int32] = []
-        var intervals: [[Double]] = []
-        var firstWalked: [Double] = []
-        for (edge, stretch) in settled.stretches {
-            edges.append(edge)
-            intervals.append(stretch.intervals.flatMap { [$0.from, $0.to] })
-            firstWalked.append(settled.firstWalked[edge] ?? 0)
-        }
         let saved = Saved(
             header: Header(rulesVersion: Self.rulesVersion, networkSize: networkSize, upTo: upTo,
                            batches: fingerprint.batches, firstFix: fingerprint.firstFix),
-            edges: edges, intervals: intervals, firstWalked: firstWalked,
-            blocks: Array(settled.filledBlocks),
-            ground: settled.openGround.map { $0.flatMap { [$0.latitude, $0.longitude] } })
+            kept: settled.keepsake)
         do {
             try JSONEncoder().encode(saved).write(to: url, options: .atomic)
         } catch {

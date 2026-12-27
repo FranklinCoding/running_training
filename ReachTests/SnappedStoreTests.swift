@@ -377,3 +377,53 @@ final class RecordingUntouchedTests: XCTestCase {
         }
     }
 }
+
+/// What the app must not do once it has been put down.
+final class LettingGoTests: XCTestCase {
+    private func source(_ name: String) throws -> String {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+    }
+
+    /// Counting reloads the boundaries and the stored cells. The reload
+    /// key carries the scene phase, so leaving the app restarts that task
+    /// — and without a guard it would load back everything that going to
+    /// the background had just given away.
+    func testCountingDoesNotRunInTheBackground() throws {
+        let app = try source("Reach/Enamel/EnamelApp.swift")
+        let task = try XCTUnwrap(app.range(of: ".task(id: reloadKey) {"))
+        let body = app[task.upperBound...].prefix(900)
+        XCTAssertTrue(body.contains("guard scenePhase != .background"),
+                      "the recount task must stand down in the background")
+        let guardAt = try XCTUnwrap(body.range(of: "guard scenePhase")).lowerBound
+        let countAt = try XCTUnwrap(body.range(of: "recount()")).lowerBound
+        XCTAssertLessThan(guardAt, countAt, "and before it counts anything")
+    }
+
+    /// A snapping run suspends twice to read the record on the main
+    /// actor. The app can go to the background in either gap, so the run
+    /// has to check that it still belongs to anybody before it keeps what
+    /// it built — or the memory the release gave back comes straight back.
+    func testASnapThatOutlivesItsReleaseKeepsNothing() throws {
+        let engine = try source("Reach/Enamel/SnapEngine.swift")
+        XCTAssertTrue(engine.contains("let generation = releases"),
+                      "a run should note which generation it belongs to")
+        let checks = engine.components(separatedBy: "generation == releases").count - 1
+        XCTAssertGreaterThanOrEqual(checks, 3,
+                                    "and check it after each await and before keeping a result")
+        // Swapping datasets releases too, so a run that noted its
+        // generation before doing that would count itself out on its own
+        // tidying up and never show anything — a blank map on every cold
+        // launch, which is exactly what it did the first time.
+        let swap = try XCTUnwrap(engine.range(of: "release(keepingNetwork: true)")).lowerBound
+        let noted = try XCTUnwrap(engine.range(of: "let generation = releases")).lowerBound
+        XCTAssertLessThan(swap, noted,
+                          "the generation must be noted after the dataset swap, not before")
+
+        let keeping = try XCTUnwrap(engine.range(of: "shown = result"))
+        let before = engine[..<keeping.lowerBound].suffix(200)
+        XCTAssertTrue(before.contains("generation == releases"),
+                      "the check must come immediately before the result is kept")
+    }
+}
