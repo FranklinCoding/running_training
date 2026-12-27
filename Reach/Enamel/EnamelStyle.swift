@@ -267,8 +267,17 @@ extension View {
 
 enum Figures {
     /// Two decimals below 10%, one above, so small progress still moves.
+    /// Two decimals below 10%, one above. A kilometre of walking is about
+    /// 28 hexagons, which is a few hundredths of a percent of a borough,
+    /// and rounding that to one decimal would show every early walk as
+    /// nothing at all.
     static func percent(_ fraction: Double) -> String {
         let value = fraction * 100
+        // Below a hundredth there is no honest way to write it in two
+        // decimals, and "0.00" for ground somebody actually walked is the
+        // one answer that is wrong. Say it is small instead of saying it
+        // is nothing.
+        if value > 0, value < 0.005 { return "<0.01" }
         return String(format: value < 10 ? "%.2f" : "%.1f", value)
     }
 

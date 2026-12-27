@@ -60,6 +60,19 @@ struct SoftMapView: UIViewRepresentable {
         map.overrideUserInterfaceStyle = dark ? .dark : .light
         map.layoutMargins.bottom = bottomInset
         map.showsUserLocation = showsUser
+
+        // Switching the phone to dark mode while the map is open used to
+        // leave the line in its day colours: the renderer is built once,
+        // with the paint it was given, and MapKit keeps it for as long as
+        // the overlay is on the map. Taking the overlay off and putting it
+        // back is what makes MapKit ask for a renderer again.
+        if context.coordinator.paint != paint {
+            context.coordinator.paint = paint
+            if let shown = context.coordinator.shown {
+                map.removeOverlay(shown)
+                map.addOverlay(shown, level: .aboveRoads)
+            }
+        }
         // Only when it actually differs: setting the same mode again
         // re-centres the map under someone who is reading it.
         if map.userTrackingMode != following {
@@ -82,7 +95,9 @@ struct SoftMapView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
-        let paint: SoftPaint
+        /// Not a `let`: the map is repainted when the phone changes
+        /// appearance while it is open.
+        var paint: SoftPaint
         /// Tells the screen when MapKit drops follow mode of its own
         /// accord, which it does the moment the map is panned.
         let followingChanged: (MKUserTrackingMode) -> Void

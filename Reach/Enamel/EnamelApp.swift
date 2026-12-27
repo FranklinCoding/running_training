@@ -28,6 +28,14 @@ struct EnamelApp: View {
     @State private var section = EnamelSection.map
     @State private var showingSettings = false
     @State private var summary = ExploredSummary()
+    /// Where you have been, against the city's own boundaries. Nil only
+    /// while it is being worked out, or if the bundled geography is
+    /// unreadable — in which case no percentage is shown at all.
+    @State private var progress: ExploredProgress?
+    /// Which borough the page is on. Nil means "wherever the phone is",
+    /// and the chooser if it cannot tell.
+    @State private var chosenBorough: String?
+    @State private var here = CurrentBorough()
     #if DEBUG
     /// Opens a screen straight from a launch argument, for taking
     /// screenshots on a machine with no Simulator.app to tap in. Debug
@@ -86,9 +94,14 @@ struct EnamelApp: View {
     /// drawing them, and it keeps the figures honest without a second copy
     /// of the truth to keep in step.
     private func recount() {
+        let geography = CityGeography.shared
         #if DEBUG
         if testMode.isOn {
-            summary = ExploredSummary.build(from: testMode.store.context)
+            let built = ExploredSummary.buildWithProgress(from: testMode.store.context,
+                                                          geography: geography)
+            summary = built.summary
+            progress = built.progress
+            shownCells = ExploredSummary.cells(from: testMode.store.context)
             // Rebuilt, not reloaded, whenever the test store's contents
             // change: clearing it replaces the store object, so a model
             // built against the old one would poll a store nothing writes
@@ -103,7 +116,10 @@ struct EnamelApp: View {
             return
         }
         #endif
-        summary = ExploredSummary.build(from: context)
+        let built = ExploredSummary.buildWithProgress(from: context, geography: geography)
+        summary = built.summary
+        progress = built.progress
+        shownCells = ExploredSummary.cells(from: context)
     }
 
     @ViewBuilder
@@ -114,13 +130,30 @@ struct EnamelApp: View {
                             summary: summary,
                             routes: shownRoutes,
                             isRecording: recorder.isRunning,
-                            canFindMe: permissions.hasAnyLocation)
+                            canFindMe: permissions.hasAnyLocation,
+                            progress: progress)
+        case .boroughs:
+            EnamelBoroughHost(section: $section,
+                              progress: progress,
+                              chosen: $chosenBorough,
+                              here: here,
+                              cells: shownCells,
+                              routes: shownRoutes)
         case .you:
             EnamelYouScreen(section: $section,
                             summary: summary,
-                            openSettings: { showingSettings = true })
+                            openSettings: { showingSettings = true },
+                            progress: progress,
+                            openBorough: { id in
+                                chosenBorough = id
+                                section = .boroughs
+                            })
         }
     }
+
+    /// The explored cells behind whichever dataset is on screen, for the
+    /// borough page's drawing. Read with the figures, not separately.
+    @State private var shownCells: [H3Cell] = []
 }
 
 /// Settings with the running app's own state in it: the recording switch,

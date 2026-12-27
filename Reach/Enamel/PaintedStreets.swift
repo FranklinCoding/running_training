@@ -514,7 +514,7 @@ final class SoftOverlay: NSObject, MKOverlay, @unchecked Sendable {
 
 // MARK: - Paint
 
-struct SoftPaint {
+struct SoftPaint: Equatable {
     /// The line drawn along the streets you walked. Its alpha becomes the
     /// whole layer's, so the city still reads underneath.
     var ribbon: UIColor

@@ -41,7 +41,7 @@ struct DesignPreviewScreen: View {
     @State private var realHistory = false
 
     private var selectedBorough: String {
-        boroughID ?? data.busiestBorough?.id ?? PreviewGeography.brooklyn.id
+        boroughID ?? data.busiestBorough?.id ?? "brooklyn"
     }
 
     var body: some View {
@@ -196,7 +196,7 @@ struct DesignScreenHost: View {
         return nil
     }
 
-    private var progress: PreviewGeography.BoroughProgress? {
+    private var progress: ExploredProgress.BoroughProgress? {
         boroughID.flatMap { data.borough($0) }
     }
 
@@ -280,7 +280,8 @@ struct DesignScreenHost: View {
             }
         case (.enamel, .you):
             EnamelYouScreen(section: $railSection, summary: data.summary,
-                            openSettings: { showingSettings = true })
+                            openSettings: { showingSettings = true },
+                            progress: data.progress)
         case (.enamel, .settings):
             settings
         case (.enamel, .onboarding):
@@ -291,6 +292,11 @@ struct DesignScreenHost: View {
                 EnamelBoroughScreen(progress: progress,
                                     cells: data.cellsByBorough[progress.id] ?? [],
                                     lines: data.routesByBorough[progress.id] ?? [],
+                                    outlines: CityGeography.shared.map { geography in
+                                        geography.areas
+                                            .filter { $0.boroughCode == progress.borough.code }
+                                            .flatMap(\.rings)
+                                    } ?? [],
                                     chooseAgain: { chosen = .some(nil) })
             } else if data.boroughs.isEmpty {
                 missing

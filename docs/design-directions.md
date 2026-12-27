@@ -148,8 +148,8 @@ get deleted.
 | Direction | Face | Licence |
 | --- | --- | --- |
 | Enamel | Overpass | `docs/licenses/Overpass-OFL.txt` |
-| Countdown | IBM Plex Mono | `docs/licenses/IBMPlexMono-OFL.txt` |
-| Atlas | Zilla Slab | `docs/licenses/ZillaSlab-OFL.txt` |
+| Countdown | IBM Plex Mono | removed with the direction |
+| Atlas | Zilla Slab | removed with the direction |
 
 ## The recommendation: A, Enamel
 

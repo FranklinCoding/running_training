@@ -5,13 +5,10 @@ import SwiftData
 /// Everything the Enamel screens say about where you have been, counted
 /// from the stored cells and nothing else.
 ///
-/// What is *not* in here matters as much as what is. Boroughs,
-/// neighbourhoods and "percentage of the city" all rest on
-/// `PreviewGeography`, which divides a published land area by one hexagon
-/// and treats each neighbourhood as a circle. That was fine for judging a
-/// design against generated data. It is not fine to show somebody as a fact
-/// about their own walking, so none of it is here. Stage 3 brings the real
-/// 2020 Neighborhood Tabulation Areas, and these figures grow then.
+/// Boroughs, neighbourhoods and the share of the city are not in here.
+/// They need the city's own boundaries, which `Geography` holds and
+/// `ExploredProgress` counts against; this is the part that needs no map at
+/// all, and the two are built together in one pass over the store.
 struct ExploredSummary: Equatable {
     var hexagons = 0
     /// The day the history starts.
@@ -84,5 +81,30 @@ struct ExploredSummary: Equatable {
     static func build(from context: ModelContext) -> ExploredSummary {
         let cells = (try? context.fetch(FetchDescriptor<ExploredCell>())) ?? []
         return build(from: cells)
+    }
+
+    /// The summary and the borough figures from one pass over the store.
+    ///
+    /// Together, because they read the same rows: with a year of history
+    /// that is a few hundred thousand of them, and fetching twice to count
+    /// twice would double the only expensive thing the screens do.
+    @MainActor
+    static func buildWithProgress(from context: ModelContext,
+                                  geography: Geography?,
+                                  calendar: Calendar = .autoupdatingCurrent)
+    -> (summary: ExploredSummary, progress: ExploredProgress?) {
+        let cells = (try? context.fetch(FetchDescriptor<ExploredCell>())) ?? []
+        let summary = build(from: cells, calendar: calendar)
+        guard let geography else { return (summary, nil) }
+        let visited = cells.map {
+            ExploredProgress.VisitedCell(cell: $0.cell, firstVisited: $0.firstVisited)
+        }
+        return (summary, ExploredProgress(cells: visited, geography: geography, calendar: calendar))
+    }
+
+    /// Every explored cell, for the borough page's drawing.
+    @MainActor
+    static func cells(from context: ModelContext) -> [H3Cell] {
+        ((try? context.fetch(FetchDescriptor<ExploredCell>())) ?? []).map(\.cell)
     }
 }

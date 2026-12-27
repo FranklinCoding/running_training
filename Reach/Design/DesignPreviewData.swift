@@ -13,7 +13,7 @@ import SwiftData
 @MainActor
 final class DesignPreviewData {
     struct Discovery: Equatable {
-        /// Where it happened. Provisional until Stage 3; see `PreviewGeography`.
+        /// Where it happened, by the city's own 2020 boundaries.
         var neighborhood: String
         var boroughID: String
         var boroughName: String
@@ -25,7 +25,9 @@ final class DesignPreviewData {
     /// True once the store has been read, so views that have to wait for
     /// the data know when to stop waiting.
     private(set) var isLoaded = false
-    private(set) var boroughs: [PreviewGeography.BoroughProgress] = []
+    private(set) var boroughs: [ExploredProgress.BoroughProgress] = []
+    /// The whole thing, including the city share and ground off the map.
+    private(set) var progress: ExploredProgress?
     private(set) var totalCells = 0
     private(set) var latest: Discovery?
     /// The day the history starts, for "since" lines.
@@ -88,13 +90,9 @@ final class DesignPreviewData {
     }
 
     /// The whole city, for the map screen.
-    var cityFraction: Double {
-        let total = PreviewGeography.boroughs.reduce(0) { $0 + $1.hexagonTotal }
-        guard total > 0 else { return 0 }
-        return Double(totalCells) / Double(total)
-    }
+    var cityFraction: Double { progress?.cityFraction ?? 0 }
 
-    func borough(_ id: String) -> PreviewGeography.BoroughProgress? {
+    func borough(_ id: String) -> ExploredProgress.BoroughProgress? {
         boroughs.first { $0.id == id }
     }
 
@@ -102,7 +100,7 @@ final class DesignPreviewData {
     /// that has something in it. Nothing walked anywhere means no answer,
     /// not the first name on the list: the page then opens the chooser
     /// rather than putting someone in Manhattan who has never been.
-    var busiestBorough: PreviewGeography.BoroughProgress? {
+    var busiestBorough: ExploredProgress.BoroughProgress? {
         boroughs.filter { $0.hexagons > 0 }.max { $0.hexagons < $1.hexagons }
     }
 
@@ -110,7 +108,8 @@ final class DesignPreviewData {
     /// the screens are asked to draw nothing explored.
     func clear() {
         totalCells = 0
-        boroughs = PreviewGeography.progress(for: [], asOf: Date())
+        progress = CityGeography.shared.map { ExploredProgress(cells: [], geography: $0) }
+        boroughs = progress?.boroughs ?? []
         firstDay = nil
         latest = nil
         centresByBorough = [:]
@@ -132,16 +131,19 @@ final class DesignPreviewData {
     func reload(from context: ModelContext, now: Date = Date()) {
         let rows = (try? context.fetch(FetchDescriptor<ExploredCell>())) ?? []
         totalCells = rows.count
-        boroughs = PreviewGeography.progress(
-            for: rows.map { PreviewGeography.VisitedCell(cell: $0.cell, firstVisited: $0.firstVisited) },
-            asOf: now)
+        progress = CityGeography.shared.map { geography in
+            ExploredProgress(cells: rows.map {
+                ExploredProgress.VisitedCell(cell: $0.cell, firstVisited: $0.firstVisited)
+            }, geography: geography, asOf: now)
+        }
+        boroughs = progress?.boroughs ?? []
         firstDay = rows.map(\.firstVisited).min()
 
         var centres: [String: [GeoCoordinate]] = [:]
         var cells: [String: [H3Cell]] = [:]
         for row in rows {
-            guard let centre = H3.center(of: row.cell) else { continue }
-            let id = PreviewGeography.borough(at: centre).id
+            guard let centre = H3.center(of: row.cell),
+                  let id = CityGeography.shared?.borough(of: row.cell)?.id else { continue }
             centres[id, default: []].append(centre)
             cells[id, default: []].append(row.cell)
         }
@@ -178,9 +180,8 @@ final class DesignPreviewData {
         let calendar = TestPreset.calendar
         let day = calendar.startOfDay(for: newest.firstVisited)
         let sameDay = rows.filter { calendar.startOfDay(for: $0.firstVisited) == day }.count
-        let centre = H3.center(of: newest.cell)
-        let area = centre.flatMap { PreviewGeography.neighborhood(at: $0) }
-        let borough = centre.map { PreviewGeography.borough(at: $0) }
+        let area = CityGeography.shared?.area(of: newest.cell)
+        let borough = CityGeography.shared?.borough(of: newest.cell)
         latest = Discovery(neighborhood: area?.name ?? borough?.name ?? "Somewhere",
                            boroughID: borough?.id ?? "",
                            boroughName: borough?.name ?? "",
@@ -215,8 +216,9 @@ final class DesignPreviewData {
             for line in lines {
                 guard let first = line.points.first else { continue }
                 let centre = first.coordinate
-                let id = PreviewGeography.borough(at: GeoCoordinate(latitude: centre.latitude,
-                                                                    longitude: centre.longitude)).id
+                guard let cell = H3.cell(at: GeoCoordinate(latitude: centre.latitude,
+                                                           longitude: centre.longitude)),
+                      let id = CityGeography.shared?.borough(of: cell)?.id else { continue }
                 byBorough[id, default: []].append(line)
             }
         }

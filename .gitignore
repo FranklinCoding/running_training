@@ -18,3 +18,6 @@ __pycache__/
 
 # Local signing settings (team ID, bundle ID) - never commit
 Local.xcconfig
+
+# Swift package build output for the tools
+tools/**/.build/

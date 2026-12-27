@@ -17,6 +17,10 @@ struct EnamelMapScreen: View {
     /// appear once it has: offering "find me" before then would be a
     /// button that can only fail.
     var canFindMe: Bool = false
+    /// Where you have been, against the city's own boundaries. Nil when
+    /// the bundled geography could not be read, and then no percentage and
+    /// no place name is shown at all.
+    var progress: ExploredProgress?
     /// Where to open. Nil means "wherever the walking is", which is what
     /// the app wants; the preview harness passes fixed regions.
     var region: MKCoordinateRegion?
@@ -173,21 +177,23 @@ struct EnamelMapScreen: View {
     @ViewBuilder
     private var readout: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // New ground, the one thing yellow is for. It says how much and
-            // when — not where. Naming the neighbourhood needs real
-            // boundaries, and Stage 3 has not laid them yet; a guessed one
-            // on your own map would read as a fact.
+            // New ground, the one thing yellow is for: how much, and now
+            // where. The name is the city's own — the neighbourhood the
+            // hexagon's centre falls in, by the 2020 boundaries — so it is
+            // a fact rather than a guess.
             if let latest = summary.latest, summary.hasWalked, latest.hexagons > 0,
                Calendar.autoupdatingCurrent.isDateInToday(latest.date) {
                 EnamelPlate(fill: palette.support, keyline: palette.surface.opacity(0.85), corner: 6) {
-                    Text("NEW TODAY · \(Figures.count(latest.hexagons))")
+                    Text(newTodayLine(latest.hexagons))
                         .font(ReachFont.label(direction, size: 12))
                         .tracking(1.3)
                         .foregroundStyle(Color(hex: 0x14201C))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 9)
                 }
-                .accessibilityLabel("\(latest.hexagons) new hexagons today")
+                .accessibilityLabel("\(latest.hexagons) new hexagons today\(newestPlace.map { ", in \($0)" } ?? "")")
             }
 
             EnamelPlate {
@@ -223,11 +229,12 @@ struct EnamelMapScreen: View {
                                 .lineLimit(1)
                                 .fixedSize()
                         }
-                        Text("\(Figures.count(summary.hexagons)) HEXAGONS")
+                        Text(hexagonLine)
                             .font(ReachFont.label(direction, size: 11))
                             .tracking(1.1)
                             .foregroundStyle(palette.inkOnSurfaceDim)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.7)
                             .padding(.top, 4)
                     }
                     .padding(.horizontal, 18)
@@ -236,8 +243,40 @@ struct EnamelMapScreen: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(summary.hasWalked
-                ? "\(Figures.area(squareMetres: summary.squareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres") explored, \(Figures.count(summary.hexagons)) hexagons"
+                ? "\(Figures.area(squareMetres: summary.squareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres") explored, \(Figures.count(summary.hexagons)) hexagons\(cityShare.map { ", \($0) percent of New York" } ?? "")"
                 : "Nothing painted yet. Walk out the door and the map fills in behind you.")
         }
+    }
+
+    // MARK: What the readout says
+
+    /// "1,208 HEXAGONS · 0.35% OF NEW YORK". The share is left off when
+    /// there is no geography to measure it against — never guessed.
+    private var hexagonLine: String {
+        let hexagons = "\(Figures.count(summary.hexagons)) HEXAGONS"
+        guard let share = cityShare else { return hexagons }
+        return "\(hexagons) · \(share)% OF NEW YORK"
+    }
+
+    private var cityShare: String? {
+        guard let progress, progress.cityHexagonTotal > 0, progress.cityFraction > 0 else { return nil }
+        return Figures.percent(progress.cityFraction)
+    }
+
+    /// The neighbourhood the most recent new ground is in. Taken from the
+    /// borough figures rather than from a fresh lookup, so the plate and
+    /// the borough page can never disagree.
+    private var newestPlace: String? {
+        guard let progress else { return nil }
+        let places = progress.boroughs
+            .flatMap(\.everywhere)
+            .filter { $0.hexagonsOnLastWalk > 0 }
+        guard let best = places.max(by: { $0.hexagonsOnLastWalk < $1.hexagonsOnLastWalk }) else { return nil }
+        return best.name
+    }
+
+    private func newTodayLine(_ hexagons: Int) -> String {
+        guard let place = newestPlace else { return "NEW TODAY · \(Figures.count(hexagons))" }
+        return "NEW TODAY · \(Figures.count(hexagons)) · \(place.uppercased())"
     }
 }

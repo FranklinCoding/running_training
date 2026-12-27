@@ -19,6 +19,10 @@ struct EnamelYouScreen: View {
     /// Opens Settings. The rail has two stops and Settings is not one of
     /// them: it belongs behind the page about you.
     var openSettings: (() -> Void)?
+    /// Where you have been, against the city's own boundaries.
+    var progress: ExploredProgress?
+    /// Tapping a borough opens its page.
+    var openBorough: ((String) -> Void)?
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .body) private var valueColumn: CGFloat = 96
     @State private var cardImage: Image?
@@ -31,6 +35,7 @@ struct EnamelYouScreen: View {
                 card
                 if hasWalked {
                     shareRow
+                    boroughs
                     table
                     streetNames
                 }  else {
@@ -79,7 +84,7 @@ struct EnamelYouScreen: View {
     ///
     /// It had five borough bars when it was drawn against generated data.
     /// They are gone, because every one of them rested on
-    /// `PreviewGeography` guessing which borough a hexagon sits in, and a
+    /// a guess at which borough a hexagon sits in, and a
     /// guess is not something to put on somebody's own card. Stage 3's
     /// real boundaries bring them back.
     private var card: some View {
@@ -102,10 +107,12 @@ struct EnamelYouScreen: View {
                         .fixedSize()
                 }
                 .padding(.top, 2)
-                Text("\(Figures.count(summary.hexagons)) HEXAGONS WALKED")
+                Text(cardHexagonLine)
                     .font(ReachFont.label(direction, size: 11))
                     .tracking(1.3)
                     .foregroundStyle(palette.inkOnSurfaceDim)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
 
                 if let first = summary.firstDay {
                     Text("SINCE \(first.formatted(.dateTime.month(.abbreviated).year()).uppercased())")
@@ -130,6 +137,14 @@ struct EnamelYouScreen: View {
         .padding(.top, 10)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(Figures.area(squareMetres: summary.squareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres"), \(Figures.count(summary.hexagons)) hexagons")
+    }
+
+    /// "1,208 HEXAGONS WALKED · 0.35% OF NEW YORK", with the share left
+    /// off when there is nothing real to measure it against.
+    private var cardHexagonLine: String {
+        let hexagons = "\(Figures.count(summary.hexagons)) HEXAGONS WALKED"
+        guard let progress, progress.cityHexagonTotal > 0, progress.cityFraction > 0 else { return hexagons }
+        return "\(hexagons) · \(Figures.percent(progress.cityFraction))% OF NEW YORK"
     }
 
     private func cardFigure(_ value: String, _ caption: String) -> some View {
@@ -173,6 +188,69 @@ struct EnamelYouScreen: View {
         }
     }
 
+    // MARK: Boroughs
+
+    /// One bar per borough, the whole city on one screen. A bar is a share
+    /// of a real borough: the hexagons walked inside the city's own
+    /// boundary, over every hexagon inside it once airports and cemeteries
+    /// are left out.
+    @ViewBuilder
+    private var boroughs: some View {
+        if let progress {
+            VStack(spacing: 0) {
+                heading("BOROUGHS")
+                ForEach(progress.boroughs) { borough in
+                    Button { openBorough?(borough.id) } label: { bar(for: borough) }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(borough.hexagons > 0
+                            ? "\(borough.name), \(Figures.percent(borough.fraction)) percent walked, \(Figures.count(borough.hexagons)) hexagons"
+                            : "\(borough.name), not walked yet")
+                        .accessibilityHint("Opens the borough page")
+                    Rectangle().fill(palette.hairline).frame(height: 0.5)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 24)
+        }
+    }
+
+    private func bar(for borough: ExploredProgress.BoroughProgress) -> some View {
+        let walked = borough.hexagons > 0
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(borough.name)
+                    .font(ReachFont.body(16))
+                    .foregroundStyle(walked ? palette.ink : palette.inkDim)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer(minLength: 8)
+                Text(walked ? "\(Figures.percent(borough.fraction))%" : "not yet")
+                    .font(walked ? ReachFont.display(direction, size: 16, relativeTo: .body)
+                                 : ReachFont.body(13))
+                    .foregroundStyle(walked ? palette.signature : palette.inkDim)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+            // The bar itself. A borough you have barely started is a thin
+            // sliver, not nothing: the point of the page is that early
+            // progress is visible.
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(palette.hairline)
+                    if walked {
+                        Rectangle()
+                            .fill(BoroughColor.color(for: borough.id))
+                            .frame(width: max(2, proxy.size.width * borough.fraction))
+                    }
+                }
+            }
+            .frame(height: 7)
+        }
+        .padding(.vertical, 11)
+        .contentShape(Rectangle())
+    }
+
     // MARK: All time
 
     private var table: some View {
@@ -185,6 +263,18 @@ struct EnamelYouScreen: View {
             row("Best day", summary.bestDay.map { Figures.count($0.hexagons) } ?? "—",
                 note: summary.bestDay.map { $0.date.formatted(.dateTime.month(.abbreviated).day()) })
             row("Hexagons", Figures.count(summary.hexagons))
+            if let progress, progress.cityHexagonTotal > 0 {
+                row("Share of New York", "\(Figures.percent(progress.cityFraction))%")
+                // Ground that belongs to no neighbourhood — bridges,
+                // piers, the odd sliver the shoreline cut off. It is in
+                // your total and in no percentage, and saying so is
+                // better than letting the numbers quietly disagree.
+                if progress.hexagonsOutsideEveryArea > 0 {
+                    row("Bridges and the water's edge",
+                        Figures.count(progress.hexagonsOutsideEveryArea),
+                        note: "in no borough")
+                }
+            }
             row("Ground covered", "\(Figures.area(squareMetres: summary.squareMetres).value) \(Figures.area(squareMetres: summary.squareMetres).symbol.lowercased())",
                 numeric: false)
         }

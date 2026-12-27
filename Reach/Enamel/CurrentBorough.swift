@@ -1,4 +1,3 @@
-#if DEBUG
 import CoreLocation
 import Observation
 import ReachCore
@@ -58,13 +57,21 @@ final class CurrentBorough: NSObject, CLLocationManagerDelegate {
             place = .elsewhere
             return
         }
-        place = PreviewGeography.borough(containing: coordinate).map { .inside($0.id) } ?? .elsewhere
+        place = Self.borough(at: coordinate).map { .inside($0) } ?? .elsewhere
+    }
+
+    /// Which borough a point is in, by the same boundaries everything else
+    /// uses: the hexagon under your feet, looked up in the bundled city.
+    private static func borough(at coordinate: GeoCoordinate) -> String? {
+        guard let geography = CityGeography.shared,
+              let cell = H3.cell(at: coordinate) else { return nil }
+        return geography.borough(of: cell)?.id
     }
 
     private func settle(_ location: CLLocation) {
         let coordinate = GeoCoordinate(latitude: location.coordinate.latitude,
                                        longitude: location.coordinate.longitude)
-        place = PreviewGeography.borough(containing: coordinate).map { .inside($0.id) } ?? .elsewhere
+        place = Self.borough(at: coordinate).map { .inside($0) } ?? .elsewhere
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
@@ -76,4 +83,3 @@ final class CurrentBorough: NSObject, CLLocationManagerDelegate {
         Task { @MainActor in if place == .locating { place = .elsewhere } }
     }
 }
-#endif
