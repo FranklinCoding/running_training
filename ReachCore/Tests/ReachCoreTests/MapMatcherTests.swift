@@ -273,8 +273,23 @@ struct Wobble {
     }
 
     /// Two numbers roughly normally distributed, scaled to metres.
+    ///
+    /// The sum of four uniforms has a standard deviation of 1/3, so the
+    /// result's deviation is a third of `metres`, not `metres`. Anything
+    /// that wants the figure it asked for should use `gaussian` below.
     mutating func nudge(_ metres: Double) -> (north: Double, east: Double) {
         let a = next(), b = next(), c = next(), d = next()
         return ((a + b + c + d - 2) * metres, (next() + next() + next() + next() - 2) * metres)
     }
+
+    /// Somewhere between nought and one.
+    mutating func unit() -> Double { next() }
+
+    /// A normal deviate with a standard deviation of one, by Box–Muller.
+    mutating func gaussian() -> Double {
+        let u = Swift.max(1e-12, next())
+        let v = next()
+        return (-2 * Foundation.log(u)).squareRoot() * Foundation.cos(2 * Double.pi * v)
+    }
 }
+

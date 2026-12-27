@@ -25,6 +25,10 @@ import os
 struct FogPaint: Equatable {
     /// The colour of the fog itself.
     var veil: UIColor
+    /// The light that runs along the edge of an opening, and how much of
+    /// it there is.
+    var rim: UIColor = .white
+    var rimStrength: Double = 0
     /// How much of it: 0 is clear, 1 would be opaque.
     var strength: Double
     /// How far the edge of an opening fades, in points on screen.
@@ -55,14 +59,15 @@ struct FogPaint: Equatable {
 
         func value(dark: Bool) -> Double {
             switch self {
-            // Dark mode needs about as much, not less. The first guess was
-            // that a dim map needs less fog; on the phone it was the other
-            // way round. Dark over dark is a small difference, so the fog
-            // and the walking barely parted company, and the park came out
-            // teal. A little more fog is what separates them.
-            case .light: return dark ? 0.42 : 0.38
-            case .medium: return dark ? 0.60 : 0.56
-            case .heavy: return dark ? 0.76 : 0.74
+            // Dark mode is a little heavier than light, but only a little.
+            // More fog is not the answer there and never was: dark over
+            // dark is a small difference however much of it you add, and
+            // past a point the city simply goes out. What separates the
+            // walking from the rest in the dark is the light along the edge
+            // of it — see `rimStrength`.
+            case .light: return dark ? 0.36 : 0.38
+            case .medium: return dark ? 0.50 : 0.56
+            case .heavy: return dark ? 0.64 : 0.74
             }
         }
     }
@@ -82,6 +87,15 @@ struct FogPaint: Equatable {
             veil: dark
                 ? UIColor(red: 0.03, green: 0.05, blue: 0.07, alpha: 1)
                 : UIColor(red: 0.16, green: 0.22, blue: 0.30, alpha: 1),
+            // A line of light where the fog gives way, strong in the dark
+            // and barely there in daylight. In the dark it is what makes a
+            // walked street read as walked rather than as a slightly less
+            // dark part of a dark map; in daylight the map is already
+            // bright inside the opening and a rim would only be a smudge.
+            rim: dark
+                ? UIColor(red: 0.74, green: 0.88, blue: 0.86, alpha: 1)
+                : UIColor(red: 1.00, green: 1.00, blue: 0.98, alpha: 1),
+            rimStrength: (dark ? 0.62 : 0.16) * scale,
             strength: strength.value(dark: dark) * scale,
             feather: 9)
     }
@@ -391,15 +405,29 @@ final class FogRenderer: MKOverlayRenderer {
         defer { rgba.deallocate() }
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, ignored: CGFloat = 0
         paint.veil.getRed(&red, green: &green, blue: &blue, alpha: &ignored)
-        let r = Double(red) * 255, g = Double(green) * 255, b = Double(blue) * 255
+        let r = Double(red), g = Double(green), b = Double(blue)
+        var rimRed: CGFloat = 0, rimGreen: CGFloat = 0, rimBlue: CGFloat = 0
+        paint.rim.getRed(&rimRed, green: &rimGreen, blue: &rimBlue, alpha: &ignored)
+        let rr = Double(rimRed), rg = Double(rimGreen), rb = Double(rimBlue)
+        let rimStrength = paint.rimStrength
         for index in 0..<pixels {
+            // How open this pixel is: nought is full fog, one is clear.
+            let open = Double(maskBytes[index]) / 255
+            let fog = 1 - open
+            // The rim lives where the fog is giving way, so it is brightest
+            // halfway and nothing at either end. No second pass and no
+            // second mask: the edge is already written in these bytes, and
+            // this reads it straight off.
+            let rim = rimStrength > 0 ? rimStrength * 4 * open * fog : 0
             // Premultiplied, which is what the bitmap below expects.
-            let alpha = 255 - Int(maskBytes[index])
-            let scale = Double(alpha) / 255
-            rgba[index * 4] = UInt8(r * scale)
-            rgba[index * 4 + 1] = UInt8(g * scale)
-            rgba[index * 4 + 2] = UInt8(b * scale)
-            rgba[index * 4 + 3] = UInt8(alpha)
+            let alpha = min(1, fog + rim)
+            let pr = min(alpha, r * fog + rr * rim)
+            let pg = min(alpha, g * fog + rg * rim)
+            let pb = min(alpha, b * fog + rb * rim)
+            rgba[index * 4] = UInt8(pr * 255)
+            rgba[index * 4 + 1] = UInt8(pg * 255)
+            rgba[index * 4 + 2] = UInt8(pb * 255)
+            rgba[index * 4 + 3] = UInt8(alpha * 255)
         }
         guard let fogContext = CGContext(
                 data: rgba, width: pixelWidth, height: pixelHeight,

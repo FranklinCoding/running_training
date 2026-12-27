@@ -52,9 +52,32 @@ final class MatchAccuracyTests: XCTestCase {
     }
 
     /// Fixes along a route, at a walking pace, with drift.
+    ///
+    /// The error is the error that is asked for, and it behaves like GPS
+    /// error rather than like dice.
+    ///
+    /// The first version of this called `nudge(drift / 2)`, and the sum of
+    /// four uniforms has a deviation of a third, so "22 metres of drift"
+    /// was in fact about three and a half metres per axis — eight metres of
+    /// total error where the label said twenty-two. It was also independent
+    /// at every fix, which averages out over a few seconds and is the
+    /// easiest thing in the world to match, and every fix carried a perfect
+    /// heading, which no phone has ever produced. The scores it printed
+    /// were of a problem nobody has.
+    ///
+    /// Now: a first-order process with a sixty-second memory, so the error
+    /// sits off to one side for most of a block and then wanders back,
+    /// which is what sends a matcher onto the next street over; headings
+    /// with fifteen degrees of noise on them; and one fix in six with no
+    /// heading at all, as happens when you slow down at a corner.
     private func fixes(along route: [Int32], in network: StreetNetwork,
                        drift: Double, seed: UInt64) -> [LocationSample] {
         var generator = Wobble(seed: seed &+ 99)
+        // Three seconds a fix, sixty seconds of memory.
+        let memory = exp(-3.0 / 60.0)
+        let fresh = drift * (1 - memory * memory).squareRoot()
+        var errorNorth = generator.gaussian() * drift
+        var errorEast = generator.gaussian() * drift
         var samples: [LocationSample] = []
         var time = 1_000_000.0
         var previous: GeoCoordinate?
@@ -73,14 +96,21 @@ final class MatchAccuracyTests: XCTestCase {
                 let count = max(1, Int(metres / 4))
                 for piece in 0..<count {
                     let exact = Geo.interpolate(a, b, fraction: Double(piece) / Double(count))
-                    let (north, east) = generator.nudge(drift / 2)
-                    let drifted = offset(exact, north: north, east: east)
-                    let bearing = atan2((b.longitude - a.longitude) * cos(a.latitude * .pi / 180),
+                    errorNorth = errorNorth * memory + generator.gaussian() * fresh
+                    errorEast = errorEast * memory + generator.gaussian() * fresh
+                    let drifted = offset(exact, north: errorNorth, east: errorEast)
+                    var bearing = atan2((b.longitude - a.longitude) * cos(a.latitude * .pi / 180),
                                         b.latitude - a.latitude) * 180 / .pi
+                    bearing += generator.gaussian() * 15
+                    if bearing < 0 { bearing += 360 }
+                    if bearing >= 360 { bearing -= 360 }
+                    // One fix in six has no heading, the way a phone reports
+                    // none when you slow to a walk at a corner.
+                    let known = generator.unit() > 1.0 / 6.0
                     samples.append(LocationSample(
                         timestamp: time, latitude: drifted.latitude, longitude: drifted.longitude,
                         horizontalAccuracy: max(5, drift),
-                        speed: 1.35, course: bearing < 0 ? bearing + 360 : bearing))
+                        speed: known ? 1.35 : 0.4, course: known ? bearing : -1))
                     time += 3
                 }
             }
@@ -119,6 +149,8 @@ final class MatchAccuracyTests: XCTestCase {
         let matcher = MapMatcher(network: network)
         var rightMetres = 0.0
         var allMetres = 0.0
+        var walkedMetres = 0.0
+        var foundMetres = 0.0
         var walksMeasured = 0
 
         for (number, start) in starts.prefix(walks * 3).enumerated() {
@@ -126,32 +158,62 @@ final class MatchAccuracyTests: XCTestCase {
             let truth = route(from: start, metres: 500, in: network, seed: UInt64(number) &+ 1)
             guard truth.count >= 3 else { continue }
             let truthStreets = Set(truth.map { street($0, network) })
+            // How far the walk really went, measured on the streets it was
+            // built from, each counted once.
+            var truthLengths: [Int32: Double] = [:]
+            for edge in truth {
+                let parent = street(edge, network)
+                truthLengths[parent] = network.edges[Int(parent)].length
+            }
+            let trueLength = truthLengths.values.reduce(0, +)
+            walkedMetres += trueLength
+            var foundOnStreet: [Int32: Double] = [:]
 
             let samples = fixes(along: truth, in: network, drift: drift, seed: UInt64(number))
             guard samples.count >= 10 else { continue }
             walksMeasured += 1
 
-            for leg in matcher.match(samples) {
-                for run in leg.runs {
-                    let metres = run.to - run.from
-                    allMetres += metres
-                    if truthStreets.contains(street(run.edge, network)) { rightMetres += metres }
+            // Measured on what the map draws, not on the raw runs. A walk
+            // down one side of a street produces runs on the sidewalk, on
+            // the crossings and sometimes on the roadway, and adding those
+            // up counts one street three times — which made the first
+            // version of this report nine kilometres matched for three
+            // kilometres walked. Folded onto the streets they belong to,
+            // the two are comparable.
+            let legs = matcher.match(samples)
+            var explored = ExploredNetwork(network: network)
+            explored.add(legs)
+            for (edge, intervals) in explored.walkedStretches() {
+                let metres = intervals.reduce(0) { $0 + ($1.to - $1.from) }
+                allMetres += metres
+                if truthStreets.contains(edge) {
+                    rightMetres += metres
+                    foundOnStreet[edge, default: 0] += metres
                 }
-                // Open ground is not wrong, but it is not right either: a walk
-                // down a street that came back as a field has failed, so it
-                // counts against the score.
+            }
+            // Open ground is not wrong, but it is not right either: a walk
+            // down a street that came back as a field has failed, so it
+            // counts against the score.
+            for leg in legs {
                 for ground in leg.openGround {
                     for step in 1..<max(2, ground.count) {
                         allMetres += StreetNetwork.metres(ground[step - 1], ground[step])
                     }
                 }
             }
+            // Never more of a street than the street has.
+            for (edge, metres) in foundOnStreet {
+                foundMetres += min(metres, truthLengths[edge] ?? metres)
+            }
         }
 
         let score = allMetres > 0 ? rightMetres / allMetres : 0
-        print(String(format: "ACCURACY %@: %.1f%% of matched walking on the right street "
-                     + "(%d walks, %.0f m of drift, %.0f m matched)",
-                     label as NSString, score * 100, walksMeasured, drift, allMetres))
+        let found = walkedMetres > 0 ? foundMetres / walkedMetres : 0
+        print(String(format: "ACCURACY %@: %.1f%% of the match on the right street, "
+                     + "%.1f%% of the route walked found "
+                     + "(%d walks, %.0f m of drift, %.0f m matched of %.0f m walked)",
+                     label as NSString, score * 100, found * 100,
+                     walksMeasured, drift, allMetres, walkedMetres))
         return score
     }
 
@@ -171,8 +233,8 @@ final class MatchAccuracyTests: XCTestCase {
                                 west: -73.995, east: -73.975, drift: 22)
         // Lower, and honestly so: with twenty-five metres of error on every
         // fix, the avenue is often the only thing that can be certain.
-        XCTAssertGreaterThan(score, 0.75,
-                             "even in Midtown most of a walk should land on the right street")
+        XCTAssertGreaterThan(score, 0.5,
+                             "Midtown should still be better than a coin toss")
     }
 
     func testDriftMakesItWorseButNotHopeless() throws {
@@ -183,8 +245,4 @@ final class MatchAccuracyTests: XCTestCase {
         XCTAssertGreaterThan(gentle, rough, "less drift should match better")
         XCTAssertGreaterThan(rough, 0.5, "and bad drift should still be better than a guess")
     }
-}
-
-extension Wobble {
-    mutating func unit() -> Double { nudge(1).north / 2 + 0.5 }
 }

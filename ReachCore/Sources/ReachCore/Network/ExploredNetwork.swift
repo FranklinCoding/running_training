@@ -135,6 +135,21 @@ public struct ExploredNetwork: Sendable {
     /// street, and walking both sides of it is not walking it twice.
     public func coveredLength(ofStreet edge: Int32) -> Double {
         let street = network.edges[Int(edge)]
+        return intervalsOnStreet(edge)
+            .reduce(0) { $0 + max(0, min(street.length, $1.to) - max(0, $1.from)) }
+    }
+
+    /// Where a street has been walked, as intervals along the street
+    /// itself, with its sidewalks and crossings folded in.
+    ///
+    /// This is the one place that decides what has been walked, and both
+    /// the picture and the figures come from it. They used to be worked out
+    /// separately: the map opened an eighteen metre band down each sidewalk,
+    /// which is centred on the sidewalk and so eats half a building on one
+    /// side while leaving the middle of the road fogged, and the mileage
+    /// added the street and both its sidewalks up as three streets.
+    public func intervalsOnStreet(_ edge: Int32) -> [Interval] {
+        let street = network.edges[Int(edge)]
         var intervals = stretches[edge]?.intervals ?? []
         for servant in network.servants(of: edge) {
             guard let covered = stretches[servant], covered.length > 0 else { continue }
@@ -151,7 +166,36 @@ public struct ExploredNetwork: Sendable {
             }
         }
         return Self.merge(intervals, slack: Self.cornerSlack)
-            .reduce(0) { $0 + max(0, min(street.length, $1.to) - max(0, $1.from)) }
+            .map { Interval(from: max(0, $0.from), to: min(street.length, $0.to)) }
+            .filter { $0.to > $0.from }
+    }
+
+    /// Everything walked, gathered onto the streets and paths it belongs
+    /// to: one entry per edge that is drawn, and nothing counted twice.
+    public func walkedStretches() -> [(edge: Int32, intervals: [Interval])] {
+        // Which streets have anything on them, their own or a servant's.
+        var streets = Set<Int32>()
+        var loose: [Int32: [Interval]] = [:]
+        for (edge, stretch) in stretches {
+            let e = network.edges[Int(edge)]
+            if e.parent >= 0, e.parent != edge, Int(e.parent) < network.edges.count {
+                streets.insert(e.parent)
+            } else {
+                streets.insert(edge)
+                loose[edge] = stretch.intervals
+            }
+        }
+        var result: [(edge: Int32, intervals: [Interval])] = []
+        result.reserveCapacity(streets.count)
+        for edge in streets {
+            // A street with servants gets the folded-in version; a path or
+            // a flight of steps, which serves nobody, keeps its own.
+            let folded = network.servants(of: edge).isEmpty && loose[edge] != nil
+                ? Self.merge(loose[edge] ?? [], slack: 1)
+                : intervalsOnStreet(edge)
+            if !folded.isEmpty { result.append((edge, folded)) }
+        }
+        return result
     }
 
     private mutating func closeBlocks(touchedBy edges: [Int32]) {
@@ -200,8 +244,12 @@ public struct ExploredNetwork: Sendable {
 
     /// How far has been walked on the network, in metres: every stretch of
     /// every street and path, counted once however many times it was walked.
+    /// Worked out the same way the map is drawn, so the two cannot
+    /// disagree: a street and its sidewalks are one street, not three.
     public var metresWalked: Double {
-        stretches.values.reduce(0) { $0 + $1.coveredLength }
+        walkedStretches().reduce(0) { total, walked in
+            total + walked.intervals.reduce(0) { $0 + ($1.to - $1.from) }
+        }
     }
 
     /// How many blocks have been filled in.
@@ -293,10 +341,10 @@ public struct ExploredNetwork: Sendable {
     public func openings() -> [Opening] {
         var result: [Opening] = []
         result.reserveCapacity(stretches.count + filledBlocks.count + openGround.count)
-        for (edge, stretch) in stretches {
+        for (edge, intervals) in walkedStretches() {
             let kind = network.edges[Int(edge)].kind
             let points = network.points(of: edge)
-            for interval in stretch.intervals {
+            for interval in intervals {
                 let piece = Self.slice(points, from: interval.from, to: interval.to)
                 guard piece.count >= 2 else { continue }
                 result.append(.corridor(points: piece, width: kind.openedWidth))

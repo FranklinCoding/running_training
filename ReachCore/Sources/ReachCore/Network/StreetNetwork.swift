@@ -118,8 +118,18 @@ public struct StreetNetwork: Sendable {
         return blockAt[Int(blockStart[index])..<Int(blockStart[index + 1])]
     }
 
-    private var geometry: [UInt8] = []
-    private var blockBytes: [UInt8] = []
+    /// The two blobs, as slices of the mapped file rather than copies of
+    /// it.
+    ///
+    /// They are forty megabytes between them. Copying them into Swift
+    /// arrays meant the whole street map was resident, dirty and
+    /// unreclaimable, which is the one thing memory-mapping it was supposed
+    /// to avoid: the system could not drop a page of it however badly it
+    /// needed the room. As slices they share the mapping, so what is in
+    /// memory is what has been looked at lately and the system can take the
+    /// rest back whenever it likes.
+    private var geometry = Data()
+    private var blockBytes = Data()
     /// 100 m cells of edge ids, dense and flat.
     private var gridAt: [Int32] = []
     private var gridStart: [Int32] = []
@@ -134,7 +144,7 @@ public struct StreetNetwork: Sendable {
 
     public init(data: Data) throws {
         try data.withUnsafeBytes { raw in
-            try self.read(raw)
+            try self.read(raw, of: data)
         }
         try index()
     }
@@ -144,7 +154,7 @@ public struct StreetNetwork: Sendable {
     /// Through a raw buffer rather than through `Data`'s subscript, because
     /// a million edges is eight million little reads and `Data` charges for
     /// each one. The difference is seconds.
-    private mutating func read(_ raw: UnsafeRawBufferPointer) throws {
+    private mutating func read(_ raw: UnsafeRawBufferPointer, of data: Data) throws {
         var reader = Reader(raw: raw)
         guard try reader.bytes(4) == Array("RCHN".utf8), try reader.u8() == 1 else {
             throw Failure.notTheRightFile
@@ -189,8 +199,8 @@ public struct StreetNetwork: Sendable {
         names.reserveCapacity(nameCount)
         for _ in 0..<nameCount { names.append(try reader.string()) }
         try reader.align(4)
-        geometry = try reader.bytes(Int(try reader.u32()))
-        blockBytes = try reader.bytes(Int(try reader.u32()))
+        geometry = reader.slice(Int(try reader.u32()), of: data)
+        blockBytes = reader.slice(Int(try reader.u32()), of: data)
     }
 
     /// Everything that is faster to work out once than to store.
@@ -394,7 +404,7 @@ public struct StreetNetwork: Sendable {
         var result = [nodes[Int(e.from)]]
         var offset = Int(e.geometryOffset)
         guard offset + 2 <= geometry.count else { return [result[0], nodes[Int(e.to)]] }
-        let count = Int(geometry[offset]) | (Int(geometry[offset + 1]) << 8)
+        let count = Self.byte(geometry, offset) | (Self.byte(geometry, offset + 1) << 8)
         offset += 2
         result.reserveCapacity(count + 2)
         for _ in 0..<count {
@@ -413,7 +423,7 @@ public struct StreetNetwork: Sendable {
     public func boundary(of block: Int) -> [Int32] {
         var offset = Int(blocks[block].offset)
         guard offset + 2 <= blockBytes.count else { return [] }
-        let count = Int(blockBytes[offset]) | (Int(blockBytes[offset + 1]) << 8)
+        let count = Self.byte(blockBytes, offset) | (Self.byte(blockBytes, offset + 1) << 8)
         offset += 2
         var result = [Int32]()
         result.reserveCapacity(count)
@@ -429,10 +439,10 @@ public struct StreetNetwork: Sendable {
     public func ring(of block: Int) -> [GeoCoordinate] {
         var offset = Int(blocks[block].offset)
         guard offset + 2 <= blockBytes.count else { return [] }
-        let boundaryCount = Int(blockBytes[offset]) | (Int(blockBytes[offset + 1]) << 8)
+        let boundaryCount = Self.byte(blockBytes, offset) | (Self.byte(blockBytes, offset + 1) << 8)
         offset += 2 + boundaryCount * 4
         guard offset + 2 <= blockBytes.count else { return [] }
-        let count = Int(blockBytes[offset]) | (Int(blockBytes[offset + 1]) << 8)
+        let count = Self.byte(blockBytes, offset) | (Self.byte(blockBytes, offset + 1) << 8)
         offset += 2
         var result = [GeoCoordinate]()
         result.reserveCapacity(count)
@@ -531,11 +541,18 @@ public struct StreetNetwork: Sendable {
         return (gap, t * squared.squareRoot())
     }
 
-    static func int32(_ bytes: [UInt8], _ offset: Int) -> Int32 {
-        Int32(bitPattern: UInt32(bytes[offset])
-              | (UInt32(bytes[offset + 1]) << 8)
-              | (UInt32(bytes[offset + 2]) << 16)
-              | (UInt32(bytes[offset + 3]) << 24))
+    static func int32(_ bytes: Data, _ offset: Int) -> Int32 {
+        let base = bytes.startIndex + offset
+        return Int32(bitPattern: UInt32(bytes[base])
+                     | (UInt32(bytes[base + 1]) << 8)
+                     | (UInt32(bytes[base + 2]) << 16)
+                     | (UInt32(bytes[base + 3]) << 24))
+    }
+
+    /// One byte of a blob, counted from the start of the blob and not from
+    /// wherever in the file it happens to live.
+    static func byte(_ bytes: Data, _ offset: Int) -> Int {
+        Int(bytes[bytes.startIndex + offset])
     }
 
     private struct Reader {
@@ -573,6 +590,17 @@ public struct StreetNetwork: Sendable {
         }
         mutating func align(_ to: Int) throws {
             while offset % to != 0 { _ = try u8() }
+        }
+
+        /// A window onto the file rather than a copy of part of it.
+        mutating func slice(_ count: Int, of data: Data) -> Data {
+            let start = min(offset, data.count)
+            let end = min(offset + max(0, count), data.count)
+            offset = end
+            // A slice, which shares the mapping. `subdata(in:)` looks like
+            // the same thing and copies the bytes, which is how the first
+            // attempt at this saved nothing at all.
+            return data[(data.startIndex + start)..<(data.startIndex + end)]
         }
     }
 }

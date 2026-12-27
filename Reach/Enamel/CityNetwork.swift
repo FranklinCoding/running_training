@@ -57,4 +57,11 @@ enum CityNetwork {
 
     /// What has been read, without reading it.
     static var current: StreetNetwork? { lock.withLock { loaded } }
+
+    /// Whether anything has tried to read it yet. Used by a test that
+    /// checks nothing touches it while the app is in the background: iOS
+    /// wakes this app to record a fix, and reading forty-three megabytes
+    /// to draw a map nobody is looking at is how a walking app becomes the
+    /// reason somebody's phone is flat.
+    static var hasBeenAskedFor: Bool { lock.withLock { tried } }
 }

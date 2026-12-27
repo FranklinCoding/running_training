@@ -43,8 +43,18 @@ struct EnamelApp: View {
     /// which are only ever read.
     @State private var clearing = Clearing(openings: [])
     @State private var snapped: SnappedWalking = .nothing
-    @State private var isSnapping = false
+    /// Which data the walking on screen was built from, or nothing if the
+    /// map has not been drawn yet. Not a flag: switching test mode on and
+    /// off has to count as "nothing on screen" too.
+    @State private var shownDataset: String?
+    /// Decides when the snapper runs and whose answers are kept.
+    @State private var queue = SnapQueue()
     @State private var snapper: SnappedStore?
+    /// Ticks while the app is on screen and recording, so the map follows
+    /// the walk by the clock and not only when a new hexagon is reached.
+    /// On streets already walked there is no new hexagon for an hour.
+    @State private var liveTick = 0
+    @Environment(\.scenePhase) private var scenePhase
     #if DEBUG
     /// Which of the three fog strengths to draw, so they can be compared
     /// rather than argued about. Debug only; the app ships with medium.
@@ -89,6 +99,24 @@ struct EnamelApp: View {
                 // in when it arrives.
                 await snapInBackground()
             }
+            // While a walk is happening and the app is being looked at, the
+            // map keeps up with it by the clock. New ground alone is not
+            // enough: walk down your own street and no new hexagon is
+            // reached all day, and the line would simply stop.
+            .task(id: "\(scenePhase == .active)-\(recorder.isRunning)") {
+                guard scenePhase == .active, recorder.isRunning else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(4))
+                    guard !Task.isCancelled else { return }
+                    liveTick += 1
+                    // Anything the recorder is still holding goes into the
+                    // store first, or the last few seconds of the walk are
+                    // not there to be snapped. This is the recorder's own
+                    // method and writes nothing new.
+                    recorder.flush()
+                    await snapInBackground()
+                }
+            }
             #if DEBUG
             .task(id: "\(fogStrength)-\(showsRawTrack)") {
                 // Launch arguments, so the three strengths and the before
@@ -114,9 +142,21 @@ struct EnamelApp: View {
     /// Changes whenever new ground is reached, or test mode is switched.
     private var reloadKey: String {
         #if DEBUG
-        return "\(coverage.revision)-\(testMode.isOn)-\(testMode.cellCount)-\(testMode.dataRevision)"
+        return "\(coverage.revision)-\(testMode.isOn)-\(testMode.cellCount)"
+            + "-\(testMode.dataRevision)-\(scenePhase == .active)"
         #else
-        return "\(coverage.revision)"
+        return "\(coverage.revision)-\(scenePhase == .active)"
+        #endif
+    }
+
+    /// Which set of data a run of the snapper belongs to. If this changes
+    /// while a run is in flight, the answer it comes back with is about a
+    /// store that is no longer on screen and is thrown away.
+    private var dataset: String {
+        #if DEBUG
+        return "\(testMode.isOn)-\(testMode.dataRevision)"
+        #else
+        return "live"
         #endif
     }
 
@@ -199,9 +239,13 @@ struct EnamelApp: View {
     /// is a minute's work for a year of walking the first time and nothing
     /// at all afterwards, happens away from the thread that draws the map.
     private func snapInBackground() async {
-        guard !isSnapping else { return }
-        isSnapping = true
-        defer { isSnapping = false }
+        // Only while the app is being looked at. iOS wakes it in the
+        // background to record a fix, and reading forty-three megabytes of
+        // street map to draw a map nobody is looking at is how a walking
+        // app becomes the reason somebody's phone is flat.
+        guard scenePhase == .active else { return }
+        let runningFor = dataset
+        guard queue.begin(dataset: runningFor) else { return }
 
         #if DEBUG
         let context = testMode.isOn ? testMode.store.context : self.context
@@ -211,6 +255,14 @@ struct EnamelApp: View {
         let name = "Snapped.bin"
         #endif
 
+        // Whether there is already something on the map for this data. If
+        // there is not — a cold launch, or test mode just changed — the
+        // result has to be built even when no new fix has arrived, because
+        // otherwise the map stays empty with a perfectly good answer
+        // sitting in the cache. `snapped` is not an optional, so asking
+        // whether it is nil is always yes, which is how a cold launch came
+        // to show no walking at all.
+        let haveResult = shownDataset == runningFor
         let result = await Task.detached(priority: .userInitiated) { () -> SnappedWalking? in
             guard let network = CityNetwork.load() else { return nil }
             let store = await SnappedStore(network: network,
@@ -220,8 +272,23 @@ struct EnamelApp: View {
             let mark = await Self.fingerprint(of: context)
             store.reconcile(with: mark, networkSize: CityNetwork.size)
             let since = store.start(networkSize: CityNetwork.size)
-            let samples = await Self.fixes(from: context, since: since)
-            store.add(samples, since: since, networkSize: CityNetwork.size, fingerprint: mark)
+            // Fetched on the main actor because that is where SwiftData
+            // lives, but only the payloads cross over — bytes, not objects
+            // — and the decoding happens here, off the main thread. A year
+            // of walking is fifty thousand fixes, and unpacking those where
+            // the map is drawn is a visible stutter every few seconds.
+            let payloads = await Self.payloads(from: context, since: since)
+            var samples: [LocationSample] = []
+            for payload in payloads {
+                samples.append(contentsOf: (try? PointCodec.decode(payload)) ?? [])
+            }
+            // If nothing has arrived since last time, the answer is the
+            // one already on screen, and building it again would be work
+            // for nothing — which, every four seconds for a whole walk, is
+            // a measurable part of somebody's battery.
+            let changed = store.add(samples, since: since, networkSize: CityNetwork.size,
+                                    fingerprint: mark)
+            guard changed || !haveResult else { return nil }
             let openings = store.explored.openings()
             return SnappedWalking(clearing: Clearing(openings: openings),
                                   squareMetres: store.explored.squareMetres,
@@ -229,21 +296,45 @@ struct EnamelApp: View {
                                   blocksFilled: store.explored.blocksFilled)
         }.value
 
-        guard let result else { return }
-        clearing = result.clearing
-        snapped = result
+        // If the data changed underneath — test mode switched on or off, a
+        // preset rebuilt — this answer is about a store nobody is looking
+        // at any more.
+        if queue.accepts(dataset: runningFor, now: dataset), let result {
+            clearing = result.clearing
+            snapped = result
+            shownDataset = runningFor
+        }
+        let owed = queue.wantsAnother
+        queue.finish()
+        if owed { await snapInBackground() }
     }
 
     /// How the recorded fixes look from outside, so a cache can tell
     /// whether they are still the ones it was built from. A read, and the
     /// cheapest one there is.
+    /// A count and one row, not the lot. The first version fetched every
+    /// batch — a year of them — on the main thread, every time a new
+    /// hexagon was reached, to find out two numbers.
     @MainActor
     private static func fingerprint(of context: ModelContext) -> SnappedStore.Fingerprint {
-        let descriptor = FetchDescriptor<PointBatch>(sortBy: [SortDescriptor(\.start)])
-        let batches = (try? context.fetch(descriptor)) ?? []
+        let count = (try? context.fetchCount(FetchDescriptor<PointBatch>())) ?? 0
+        var first = FetchDescriptor<PointBatch>(sortBy: [SortDescriptor(\.start)])
+        first.fetchLimit = 1
+        first.propertiesToFetch = [\.start]
+        let earliest = (try? context.fetch(first))?.first
         return SnappedStore.Fingerprint(
-            batches: batches.count,
-            firstFix: batches.first?.start.timeIntervalSince1970 ?? 0)
+            batches: count,
+            firstFix: earliest?.start.timeIntervalSince1970 ?? 0)
+    }
+
+    /// The stored payloads after a date, and nothing else: no decoding on
+    /// the main thread.
+    @MainActor
+    private static func payloads(from context: ModelContext, since: Date) -> [Data] {
+        let descriptor = FetchDescriptor<PointBatch>(
+            predicate: #Predicate { $0.end > since },
+            sortBy: [SortDescriptor(\.start)])
+        return ((try? context.fetch(descriptor)) ?? []).map(\.payload)
     }
 
     /// Every recorded fix after a date, decoded. A read and nothing else.

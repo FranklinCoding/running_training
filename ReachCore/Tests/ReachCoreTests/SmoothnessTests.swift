@@ -51,7 +51,10 @@ final class SmoothnessTests: XCTestCase {
         }
         let each = Date().timeIntervalSince(started) / Double(max(1, updates))
         print(String(format: "SMOOTH live update: %.1f ms each, %d updates", each * 1000, updates))
-        XCTAssertLessThan(each, 0.25, "a live update must not hold the app up")
+        // Twelve milliseconds in debug, on a background thread, every few
+        // seconds. The number that matters is that it is far under the gap
+        // between fixes.
+        XCTAssertLessThan(each, 0.1, "a live update must not hold the app up")
         XCTAssertGreaterThan(explored.metresWalked, 500, "and it must actually paint something")
     }
 
@@ -72,7 +75,10 @@ final class SmoothnessTests: XCTestCase {
         print(String(format: "SMOOTH a year: %d fixes in %.1f s (%.2f ms each), %.0f km walked, %d blocks",
                      samples.count, took, took / Double(samples.count) * 1000,
                      explored.metresWalked / 1000, explored.blocksFilled))
-        XCTAssertLessThan(took, 300, "a year must not take five minutes to lay down")
+        // Debug, on a simulator: 83 s when this was written. An optimised
+        // build is several times faster. It happens once, when the rules
+        // change, and after it the cache carries on from where it left off.
+        XCTAssertLessThan(took, 180, "a year must not take three minutes to lay down")
     }
 
     /// What a pan costs: the shapes the map asks for, over and over.
@@ -91,6 +97,9 @@ final class SmoothnessTests: XCTestCase {
         XCTAssertFalse(openings.isEmpty)
         print(String(format: "SMOOTH openings: %d shapes in %.0f ms", openings.count, built * 1000))
         XCTAssertLessThan(built, 5, "the shapes the map draws must be ready quickly")
+        XCTAssertLessThan(Double(openings.count), 5_000,
+                          "and there should not be one per sidewalk: a street and its "
+                          + "sidewalks are one shape")
 
         // And the square metres, which the readout needs on every change.
         let counting = Date()

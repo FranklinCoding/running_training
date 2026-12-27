@@ -24,34 +24,66 @@ final class SnappedStore: @unchecked Sendable {
     /// Bumped whenever the snapping would produce a different answer. The
     /// bundled network's own size is part of it, so rebuilding the map data
     /// rebuilds everybody's walks without anyone having to remember to.
-    static let rulesVersion = 3
+    static let rulesVersion = 4
+
+    /// How long after its last fix a walk counts as over.
+    ///
+    /// Until then it is provisional: re-matched from its first fix every
+    /// time and put down again in place of the last answer, never added to
+    /// it. A walk being matched as it happens is matched on half the
+    /// evidence — the matcher cannot know you were heading for the corner
+    /// until you turn it — so its first guesses are its worst ones, and if
+    /// they were kept the map would fill up with streets you never walked
+    /// and blocks that filled in by mistake.
+    ///
+    /// Three minutes, which is four times the gap at which the matcher
+    /// itself ends a leg, so nothing is ever settled that the matcher would
+    /// still have been working on.
+    static let settleAfter: TimeInterval = 180
+
+    /// The most of a walk in progress that is re-matched each time.
+    ///
+    /// Re-matching the whole walk is the right answer and it costs more the
+    /// longer the walk gets. Past this, the early part is settled so the
+    /// work per update stays flat. A walk has to go on for three quarters
+    /// of an hour without a pause before that happens.
+    static let longestProvisional: TimeInterval = 45 * 60
 
     private let log = Logger(subsystem: "com.reach.map", category: "snapped")
     private let url: URL
     private let network: StreetNetwork
 
+    /// Walks that are over. This is what is saved, and it only ever grows.
+    private(set) var settled: ExploredNetwork
+    /// Everything: the settled walks with the walk in progress laid on top.
+    /// This is what the map draws and what the figures count.
     private(set) var explored: ExploredNetwork
-    /// The timestamp of the last fix that has been snapped, so a new walk
-    /// costs only itself.
+    /// The timestamp of the last fix of the last walk that is over, so a
+    /// new walk costs only itself.
     private(set) var upTo: Double = 0
+    /// The newest fix that has been looked at. If nothing newer has
+    /// arrived there is nothing to do, and standing still should cost
+    /// nothing at all.
+    private var newestSeen: Double = 0
 
     init?(network: StreetNetwork, directory: URL, name: String = "Snapped.bin") {
         self.network = network
         self.url = directory.appendingPathComponent(name)
+        self.settled = ExploredNetwork(network: network)
         self.explored = ExploredNetwork(network: network)
     }
 
     // MARK: Keeping up
 
     /// Where to start reading fixes from, so the caller can fetch only what
-    /// is new. A few minutes before the last snapped fix, because a walk in
-    /// progress straddles that boundary: the piece already snapped and the
-    /// piece just recorded should be matched as one walk rather than as two
-    /// with a seam between them. Snapping a stretch twice is free, since the
-    /// intervals merge.
+    /// is new: the end of the last walk that is over.
+    ///
+    /// Everything after it is matched again on every update, which is the
+    /// point — the walk in progress is one walk and gets matched as one,
+    /// from its first fix, every time.
     func start(networkSize: Int) -> Date {
         if upTo == 0 { load(networkSize: networkSize) }
-        return Date(timeIntervalSince1970: upTo > 0 ? upTo - 300 : 0)
+        return Date(timeIntervalSince1970: upTo)
     }
 
     /// Snaps fixes that have been read out of the store already.
@@ -60,25 +92,74 @@ final class SnappedStore: @unchecked Sendable {
     /// from the main thread without a SwiftData object ever crossing over.
     /// Nothing is written back: the fixes are the record, and the only thing
     /// anybody does to them is read them.
+    @discardableResult
     func add(_ samples: [LocationSample], since: Date, networkSize: Int,
-             fingerprint: Fingerprint? = nil) {
+             fingerprint: Fingerprint? = nil, now: Date = Date()) -> Bool {
         if let fingerprint { self.fingerprint = fingerprint }
-        let usable = samples.filter { $0.timestamp > since.timeIntervalSince1970 }
+        // Never earlier than what is already settled, whatever the caller
+        // asks for. `start()` used to hand back a few minutes before the
+        // last snapped fix so a walk straddling the boundary was matched as
+        // one piece; now that a walk in progress is never settled in the
+        // first place that overlap has no job left, and all it did was
+        // settle the tail of a finished walk a second time — which is how
+        // one crossing of a lawn became six.
+        let floor = max(since.timeIntervalSince1970, upTo)
+        let usable = samples.filter { $0.timestamp > floor }
             .sorted { $0.timestamp < $1.timestamp }
-        guard usable.count >= 2 else { return }
+        guard usable.count >= 2 else { return false }
+        // Nothing has happened since last time: the same walk would be
+        // matched again, the same shapes built and the same squares
+        // counted, for the same answer. Standing at a crossing for two
+        // minutes should not be thirty seconds of work.
+        let newest = usable[usable.count - 1].timestamp
+        if newest == newestSeen, fingerprint == self.fingerprint { return false }
+        newestSeen = newest
         let matcher = MapMatcher(network: network)
-        explored.add(matcher.match(usable))
-        upTo = max(upTo, usable[usable.count - 1].timestamp)
-        save(networkSize: networkSize)
+        let legs = matcher.match(usable)
+        guard !legs.isEmpty else { return false }
+
+        // A leg is over if nothing has been recorded on it for a while, or
+        // if it has been going so long that re-matching all of it on every
+        // update would start to cost something.
+        let cutoff = now.timeIntervalSince1970 - Self.settleAfter
+        let tooLong = now.timeIntervalSince1970 - Self.longestProvisional
+        var finished: [MapMatcher.Leg] = []
+        var live: [MapMatcher.Leg] = []
+        for leg in legs {
+            if leg.ended < cutoff || leg.started < tooLong {
+                finished.append(leg)
+            } else {
+                live.append(leg)
+            }
+        }
+
+        if !finished.isEmpty {
+            settled.add(finished)
+            upTo = max(upTo, finished.map(\.ended).max() ?? upTo)
+            save(networkSize: networkSize)
+        }
+        // The walk in progress replaces the last answer rather than adding
+        // to it: `settled` is the base every time, so a street the matcher
+        // guessed wrong goes dark again and a block it filled by mistake
+        // reopens.
+        var combined = settled
+        combined.add(live)
+        explored = combined
+        return true
     }
+
+    /// Whether a walk is still being revised.
+    var hasWalkInProgress: Bool { explored.metresWalked > settled.metresWalked }
 
     /// Throws the snapped geometry away so every walk is done again.
     ///
     /// Not destructive in any sense that matters: the fixes are untouched,
     /// and all of this is built back out of them.
     func forget() {
+        settled = ExploredNetwork(network: network)
         explored = ExploredNetwork(network: network)
         upTo = 0
+        newestSeen = 0
         fingerprint = Fingerprint(batches: 0, firstFix: 0)
         try? FileManager.default.removeItem(at: url)
     }
@@ -155,6 +236,7 @@ final class SnappedStore: @unchecked Sendable {
         rebuilt.restore(edges: saved.edges, intervals: saved.intervals,
                         firstWalked: saved.firstWalked, blocks: saved.blocks,
                         ground: saved.ground)
+        settled = rebuilt
         explored = rebuilt
         upTo = saved.header.upTo
         fingerprint = Fingerprint(batches: saved.header.batches,
@@ -165,17 +247,17 @@ final class SnappedStore: @unchecked Sendable {
         var edges: [Int32] = []
         var intervals: [[Double]] = []
         var firstWalked: [Double] = []
-        for (edge, stretch) in explored.stretches {
+        for (edge, stretch) in settled.stretches {
             edges.append(edge)
             intervals.append(stretch.intervals.flatMap { [$0.from, $0.to] })
-            firstWalked.append(explored.firstWalked[edge] ?? 0)
+            firstWalked.append(settled.firstWalked[edge] ?? 0)
         }
         let saved = Saved(
             header: Header(rulesVersion: Self.rulesVersion, networkSize: networkSize, upTo: upTo,
                            batches: fingerprint.batches, firstFix: fingerprint.firstFix),
             edges: edges, intervals: intervals, firstWalked: firstWalked,
-            blocks: Array(explored.filledBlocks),
-            ground: explored.openGround.map { $0.flatMap { [$0.latitude, $0.longitude] } })
+            blocks: Array(settled.filledBlocks),
+            ground: settled.openGround.map { $0.flatMap { [$0.latitude, $0.longitude] } })
         do {
             try JSONEncoder().encode(saved).write(to: url, options: .atomic)
         } catch {

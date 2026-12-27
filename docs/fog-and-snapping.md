@@ -56,12 +56,24 @@ both ends.
 Measured against routes built from the network itself, so the answer is
 known before the matcher is asked:
 
-| | on the right street |
-|---|---|
-| Brooklyn, 8 m drift | 99.5% |
-| Brooklyn, 5 m drift | 99.9% |
-| Brooklyn, 30 m drift | 74.2% |
-| Midtown, 22 m drift | 79.9% |
+These were measured against error that behaves like GPS error: the stated
+number of metres per axis, wandering slowly rather than jumping about,
+with fifteen degrees of noise on the heading and one fix in six having no
+heading at all. An earlier version of these tests asked for `drift / 2`
+from a generator whose deviation is a third, so "22 metres" was in fact
+about eight, independent at every fix and with a perfect heading on each.
+It reported 99.5% and 79.9%. Those were the scores for a problem nobody
+has.
+
+Both numbers are given: how much of what was painted is on a street that
+was walked, and how much of the route that was really walked was found.
+
+| | on the right street | route found |
+|---|---|---|
+| Brooklyn, 8 m drift | 95.2% | 82.0% |
+| Brooklyn, 5 m drift | 95.3% | 82.9% |
+| Brooklyn, 30 m drift | 61.0% | 70.8% |
+| Midtown, 22 m drift | 55.2% | 61.2% |
 
 And the hard cases, each built on purpose:
 
@@ -100,11 +112,17 @@ Larger places fill in path by path.
 
 ## What is drawn
 
+A sidewalk is not opened as a sidewalk. Walking one puts the walking onto
+the street it belongs to, centred on the street, at the street's width —
+because that is what a sidewalk is: one side of a street. Opening an 18 m
+band down the sidewalk itself was centred on the wrong line, so it ate half
+a building on one side and left the middle of the road fogged on the other.
+
 | | opened |
 |---|---|
 | avenue | 30.5 m (100 ft) |
 | street | 24.4 m (80 ft) |
-| small street, sidewalk, crossing | 18.3 m (60 ft) |
+| small street | 18.3 m (60 ft) |
 | plaza | 22 m |
 | path | 8 m |
 | steps | 6 m |
@@ -113,6 +131,12 @@ Larger places fill in path by path.
 A street opens from building front to building front, which is why the
 figure is the whole right of way and not the roadway. A path opens a little
 wider than the path.
+
+In the dark, a soft light edge runs along the inside of every opening. It
+is read straight off the same mask the fog is: brightest where the mask is
+halfway, nothing at either end. Dark fog over a dark map is a small
+difference however much of it you add, and the light is what makes a walked
+street read as walked.
 
 The fog comes in three strengths, set in Settings. Everything is drawn as
 one soft-edged mask per tile, so openings that overlap are a union rather
@@ -126,6 +150,30 @@ user sees a city under haze and not a grey rectangle.
 The figures come from the shapes the map draws, not from anything else:
 snapped streets at their opened width, filled blocks whole, and soft ground.
 Overlaps are counted once, on a five metre grid.
+
+Mileage is counted the same way the map is drawn — a street and both its
+sidewalks are one street, not three. Counting the raw matched edges instead
+said 372 km for a year of test walks where the map showed 178 km of street.
+
+## While a walk is happening
+
+The walk in progress is provisional. Every few seconds it is matched again
+from its first fix and the previous answer is thrown away, rather than
+added to. A walk being matched as it happens is matched on half the
+evidence — the matcher cannot know you were heading for the corner until
+you turn it — so its first guesses are its worst ones. Kept, they would
+leave streets you never walked and blocks that filled in by mistake, and
+nothing would ever take them off the map again.
+
+A walk counts as over three minutes after its last fix, which is four times
+the gap at which the matcher itself ends a leg. Only then is it written
+down. A walk that goes on for three quarters of an hour without a pause has
+its early part settled anyway, so the work per update stays flat.
+
+The map follows the walk by the clock, every few seconds, and not only when
+new ground is reached: walk down your own street and no new hexagon is
+reached all day. If no new fix has arrived since the last update, nothing
+is done at all.
 
 ## Where it is kept
 
@@ -145,11 +193,28 @@ Debug builds, on a simulator, which is the slow case:
 
 | | |
 |---|---|
-| reading the network | 6.5 s, once, off the main thread |
-| a live update | 13 ms |
-| a year of walking, from cold | 98 s for 55,191 fixes (1.8 ms each) |
-| the shapes for a pan | 4 ms |
-| the figure on the sign | 335 ms |
+| reading the network | 3.1 s, once, off the main thread, only while on screen |
+| a live update | 12 ms |
+| a year of walking, from cold | 83 s for 55,191 fixes (1.5 ms each) |
+| the shapes for a pan | 3 ms |
+| the figure on the sign | 142 ms |
 
-The year is a one-off: it happens when the rules change, and after it the
-cache carries on from where it left off.
+These are a debug build on a simulator; an optimised one is several times
+faster again. The year is a one-off: it happens when the rules change, and
+after it the cache carries on from where it left off.
+
+The two blobs that hold the street shapes are read as windows onto the
+mapped file rather than copied out of it. Copying them made every one of
+these four or five times slower and left forty megabytes resident and
+unreclaimable — the one thing mapping the file was meant to avoid.
+
+Peak memory, measured on the simulator with a year of walking and the map
+open, is 478 MB, against 463 MB for a new user with nothing recorded at
+all: a year of walking costs about fifteen megabytes. The floor is the
+street map and a debug build, not the data, so the figure does not grow
+with use.
+
+The street network is never read while the app is in the background. iOS
+wakes this app to record a fix, and reading forty-three megabytes to draw a
+map nobody is looking at is how a walking app becomes the reason somebody's
+phone is flat.
