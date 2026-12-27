@@ -25,7 +25,13 @@ final class DesignPreviewData {
     /// True once the store has been read, so views that have to wait for
     /// the data know when to stop waiting.
     private(set) var isLoaded = false
-    private(set) var boroughs: [ExploredProgress.BoroughProgress] = []
+    /// The map's own figures, handed in by whoever has them — the app
+    /// knows what the map is showing, and this harness does not snap
+    /// anything itself. Empty until it is given some.
+    var mapProgress: MapProgress? {
+        didSet { boroughs = mapProgress?.boroughs ?? [] }
+    }
+    private(set) var boroughs: [MapProgress.Borough] = []
     /// The whole thing, including the city share and ground off the map.
     private(set) var progress: ExploredProgress?
     private(set) var totalCells = 0
@@ -71,7 +77,7 @@ final class DesignPreviewData {
     /// the stored cells, never estimated.
     private(set) var daysWithNewGround = 0
     private(set) var bestDay: (date: Date, hexagons: Int)?
-    var boroughsTouched: Int { boroughs.filter { $0.hexagons > 0 }.count }
+    var boroughsTouched: Int { boroughs.filter { $0.openedSquareMetres > 0 }.count }
 
     /// The same figures the shipping screens take, so the preview draws
     /// the app's own screens rather than copies of them.
@@ -90,9 +96,9 @@ final class DesignPreviewData {
     }
 
     /// The whole city, for the map screen.
-    var cityFraction: Double { progress?.cityFraction ?? 0 }
+    var cityFraction: Double { mapProgress?.fraction ?? 0 }
 
-    func borough(_ id: String) -> ExploredProgress.BoroughProgress? {
+    func borough(_ id: String) -> MapProgress.Borough? {
         boroughs.first { $0.id == id }
     }
 
@@ -100,8 +106,9 @@ final class DesignPreviewData {
     /// that has something in it. Nothing walked anywhere means no answer,
     /// not the first name on the list: the page then opens the chooser
     /// rather than putting someone in Manhattan who has never been.
-    var busiestBorough: ExploredProgress.BoroughProgress? {
-        boroughs.filter { $0.hexagons > 0 }.max { $0.hexagons < $1.hexagons }
+    var busiestBorough: MapProgress.Borough? {
+        boroughs.filter { $0.openedSquareMetres > 0 }
+            .max { $0.openedSquareMetres < $1.openedSquareMetres }
     }
 
     /// A brand new install, without having to empty the test database:
@@ -109,7 +116,6 @@ final class DesignPreviewData {
     func clear() {
         totalCells = 0
         progress = CityGeography.shared.map { ExploredProgress(cells: [], geography: $0) }
-        boroughs = progress?.boroughs ?? []
         firstDay = nil
         latest = nil
         centresByBorough = [:]
@@ -136,7 +142,6 @@ final class DesignPreviewData {
                 ExploredProgress.VisitedCell(cell: $0.cell, firstVisited: $0.firstVisited)
             }, geography: geography, asOf: now)
         }
-        boroughs = progress?.boroughs ?? []
         firstDay = rows.map(\.firstVisited).min()
 
         var centres: [String: [GeoCoordinate]] = [:]

@@ -74,6 +74,10 @@ public struct StreetNetwork: Sendable {
         public var parentTo: Double
         /// Where the points between its two ends live in the geometry blob.
         var geometryOffset: UInt32
+
+        static let nothing = Edge(from: 0, to: 0, kind: .path, isBridge: false, length: 0,
+                                  nameID: -1, parent: -1, parentFrom: 0, parentTo: 0,
+                                  geometryOffset: 0)
     }
 
     public struct Block: Sendable {
@@ -82,21 +86,66 @@ public struct StreetNetwork: Sendable {
         var offset: UInt32
     }
 
-    public private(set) var nodes: [GeoCoordinate] = []
-    public private(set) var edges: [Edge] = []
-    public private(set) var blocks: [Block] = []
+    /// The three big tables, read out of the mapped file a record at a
+    /// time rather than built into arrays.
+    ///
+    /// A million edges came to forty-eight megabytes as Swift values and
+    /// twenty-eight on disk, and a walk looks at a few hundred of them.
+    /// These read the same way an array does and allocate nothing.
+    public private(set) var nodes = MappedTable<GeoCoordinate>.empty { _, _ in
+        GeoCoordinate(latitude: 0, longitude: 0)
+    }
+    public private(set) var edges = MappedTable<Edge>.empty { _, _ in Edge.nothing }
+    public private(set) var blocks = MappedTable<Block>.empty { _, _ in
+        Block(area: 0, offset: 0)
+    }
+    /// Street names, which are few and small, and the only table still
+    /// held as values.
     public private(set) var names: [String] = []
+    /// The file everything above is a window onto. Dropping this is what
+    /// gives the memory back.
+    private var file: MappedFile?
+    /// The index, when it lives in a file of its own.
+    private var indexFile: MappedFile?
+    /// Whether the file already holds the index, so none of it has to be
+    /// worked out — and, far more to the point, none of it has to be held
+    /// in memory.
+    private var indexed = false
 
     /// Edges touching each node, flat, with `edgeStart` saying where each
     /// node's run begins. `outgoing` reads from it.
     private var edgeAt: [Int32] = []
     private var edgeStart: [Int32] = []
+    /// The same six, read from the file when the file already has them.
+    /// Twenty-six megabytes of counting that used to happen at every
+    /// launch and sit in memory afterwards.
+    private var mappedEdgeAt: MappedInt32s?
+    private var mappedEdgeStart: MappedInt32s?
+    private var mappedServantAt: MappedInt32s?
+    private var mappedServantStart: MappedInt32s?
+    private var mappedBlockAt: MappedInt32s?
+    private var mappedBlockStart: MappedInt32s?
+    private var mappedGridAt: MappedInt32s?
+    private var mappedGridStart: MappedInt32s?
 
     /// The edges touching a node.
-    public func outgoing(_ node: Int32) -> ArraySlice<Int32> {
-        let index = Int(node)
-        guard index + 1 < edgeStart.count else { return [] }
-        return edgeAt[Int(edgeStart[index])..<Int(edgeStart[index + 1])]
+    public func outgoing(_ node: Int32) -> [Int32] {
+        run(at: Int(node), start: mappedEdgeStart, flat: mappedEdgeAt,
+            startArray: edgeStart, flatArray: edgeAt)
+    }
+
+    /// One node's or one edge's run out of a flat index, from the file if
+    /// the file has one and from memory if it does not. Both say the same
+    /// thing; only one of them costs anything to keep.
+    private func run(at index: Int, start: MappedInt32s?, flat: MappedInt32s?,
+                     startArray: [Int32], flatArray: [Int32]) -> [Int32] {
+        guard index >= 0 else { return [] }
+        if let start, let flat {
+            guard index + 1 < start.count else { return [] }
+            return flat.slice(Int(start[index])..<Int(start[index + 1]))
+        }
+        guard index + 1 < startArray.count else { return [] }
+        return Array(flatArray[Int(startArray[index])..<Int(startArray[index + 1])])
     }
     private var servantAt: [Int32] = []
     private var servantStart: [Int32] = []
@@ -105,17 +154,15 @@ public struct StreetNetwork: Sendable {
 
     /// The sidewalks and crossings that serve a stretch of street. A stretch
     /// is walked when the roadway or any of these is.
-    public func servants(of street: Int32) -> ArraySlice<Int32> {
-        let index = Int(street)
-        guard index >= 0, index + 1 < servantStart.count else { return [] }
-        return servantAt[Int(servantStart[index])..<Int(servantStart[index + 1])]
+    public func servants(of street: Int32) -> [Int32] {
+        run(at: Int(street), start: mappedServantStart, flat: mappedServantAt,
+            startArray: servantStart, flatArray: servantAt)
     }
 
     /// Which blocks a stretch of street bounds.
-    public func blocksAlong(_ street: Int32) -> ArraySlice<Int32> {
-        let index = Int(street)
-        guard index >= 0, index + 1 < blockStart.count else { return [] }
-        return blockAt[Int(blockStart[index])..<Int(blockStart[index + 1])]
+    public func blocksAlong(_ street: Int32) -> [Int32] {
+        run(at: Int(street), start: mappedBlockStart, flat: mappedBlockAt,
+            startArray: blockStart, flatArray: blockAt)
     }
 
     /// The two blobs, as slices of the mapped file rather than copies of
@@ -128,8 +175,11 @@ public struct StreetNetwork: Sendable {
     /// needed the room. As slices they share the mapping, so what is in
     /// memory is what has been looked at lately and the system can take the
     /// rest back whenever it likes.
-    private var geometry = Data()
-    private var blockBytes = Data()
+    /// Where the two blobs of shape bytes live in the file. Offsets, not
+    /// copies: forty megabytes of street shapes that a walk reads a few
+    /// hundred bytes of.
+    private var geometry = (offset: 0, count: 0)
+    private var blockBytes = (offset: 0, count: 0)
     /// 100 m cells of edge ids, dense and flat.
     private var gridAt: [Int32] = []
     private var gridStart: [Int32] = []
@@ -140,13 +190,45 @@ public struct StreetNetwork: Sendable {
 
     public enum Failure: Error { case notTheRightFile, truncated }
 
+    /// Bumped when the index's layout or meaning changes, so a phone
+    /// holding an old one works out a new one instead of reading nonsense.
+    public static let indexVersion = 1
+
+    /// The sizes of the packed records on disk.
+    static let nodeStride = 8
+    static let edgeStride = 28
+    static let blockStride = 8
+
     // MARK: Reading
 
     public init(data: Data) throws {
-        try data.withUnsafeBytes { raw in
-            try self.read(raw, of: data)
-        }
-        try index()
+        try self.init(file: MappedFile(copying: data))
+    }
+
+    /// Reads a network from a file on disk without reading the file.
+    ///
+    /// This is the one the app uses. Nothing is loaded here: the tables
+    /// are pointed at the mapping, and a page of the city arrives when
+    /// something asks about that part of the city.
+    public init?(contentsOf url: URL) throws {
+        guard let mapped = MappedFile(url: url) else { return nil }
+        try self.init(file: mapped)
+    }
+
+    private init(file: MappedFile) throws {
+        self.file = file
+        let raw = UnsafeRawBufferPointer(start: file.base, count: file.count)
+        try read(raw, file: file)
+        // The index is not worked out here. Either it is in the file
+        // already, or a caller points this at one, or a caller asks for it
+        // to be counted — which is seconds of work and is not something to
+        // do on the way to drawing a map.
+    }
+
+    /// Counts the index, if it is not already to hand.
+    public mutating func buildIndexIfNeeded() {
+        guard !indexed, edgeStart.isEmpty else { return }
+        try? index()
     }
 
     /// Reads the tables straight out of the mapped bytes.
@@ -154,53 +236,134 @@ public struct StreetNetwork: Sendable {
     /// Through a raw buffer rather than through `Data`'s subscript, because
     /// a million edges is eight million little reads and `Data` charges for
     /// each one. The difference is seconds.
-    private mutating func read(_ raw: UnsafeRawBufferPointer, of data: Data) throws {
+    private mutating func read(_ raw: UnsafeRawBufferPointer, file: MappedFile) throws {
         var reader = Reader(raw: raw)
-        guard try reader.bytes(4) == Array("RCHN".utf8), try reader.u8() == 1 else {
-            throw Failure.notTheRightFile
-        }
+        guard try reader.bytes(4) == Array("RCHN".utf8) else { throw Failure.notTheRightFile }
+        let version = try reader.u8()
+        guard version == 1 || version == 2 else { throw Failure.notTheRightFile }
+        indexed = version == 2
         try reader.align(4)
         let nodeCount = Int(try reader.u32())
         let edgeCount = Int(try reader.u32())
         let blockCount = Int(try reader.u32())
         let nameCount = Int(try reader.u32())
 
-        nodes.reserveCapacity(nodeCount)
-        for _ in 0..<nodeCount {
-            let latitude = Double(try reader.i32()) / 1e6
-            let longitude = Double(try reader.i32()) / 1e6
-            nodes.append(GeoCoordinate(latitude: latitude, longitude: longitude))
+        // Each table is a window onto the file from here, and the reader
+        // steps over it. Decoding a million edges took a second and forty
+        // eight megabytes; this takes neither.
+        nodes = MappedTable(file: file, offset: reader.offset, count: nodeCount,
+                            stride: Self.nodeStride) { file, at in
+            GeoCoordinate(latitude: Double(file.value(Int32.self, at: at)) / 1e6,
+                          longitude: Double(file.value(Int32.self, at: at + 4)) / 1e6)
         }
+        try reader.skip(nodeCount * Self.nodeStride)
 
-        edges.reserveCapacity(edgeCount)
-        for _ in 0..<edgeCount {
-            let from = try reader.i32()
-            let to = try reader.i32()
-            guard let kind = Kind(rawValue: try reader.u8()) else { throw Failure.notTheRightFile }
-            let bridge = try reader.u8() == 1
-            let centimetres = try reader.u16()
-            let nameID = try reader.i32()
-            let parent = try reader.i32()
-            let parentFrom = Double(try reader.u16()) / 65_535
-            let parentTo = Double(try reader.u16()) / 65_535
-            let offset = try reader.u32()
-            edges.append(Edge(from: from, to: to, kind: kind, isBridge: bridge,
-                              length: Double(centimetres) / 100, nameID: nameID,
-                              parent: parent, parentFrom: parentFrom, parentTo: parentTo,
-                              geometryOffset: offset))
+        edges = MappedTable(file: file, offset: reader.offset, count: edgeCount,
+                            stride: Self.edgeStride) { file, at in
+            Edge(from: file.value(Int32.self, at: at),
+                 to: file.value(Int32.self, at: at + 4),
+                 kind: Kind(rawValue: file.value(UInt8.self, at: at + 8)) ?? .path,
+                 isBridge: file.value(UInt8.self, at: at + 9) == 1,
+                 length: Double(file.value(UInt16.self, at: at + 10)) / 100,
+                 nameID: file.value(Int32.self, at: at + 12),
+                 parent: file.value(Int32.self, at: at + 16),
+                 parentFrom: Double(file.value(UInt16.self, at: at + 20)) / 65_535,
+                 parentTo: Double(file.value(UInt16.self, at: at + 22)) / 65_535,
+                 geometryOffset: file.value(UInt32.self, at: at + 24))
         }
+        try reader.skip(edgeCount * Self.edgeStride)
 
-        blocks.reserveCapacity(blockCount)
-        for _ in 0..<blockCount {
-            let area = Double(try reader.u32())
-            blocks.append(Block(area: area, offset: try reader.u32()))
+        blocks = MappedTable(file: file, offset: reader.offset, count: blockCount,
+                             stride: Self.blockStride) { file, at in
+            Block(area: Double(file.value(UInt32.self, at: at)),
+                  offset: file.value(UInt32.self, at: at + 4))
         }
+        try reader.skip(blockCount * Self.blockStride)
 
         names.reserveCapacity(nameCount)
         for _ in 0..<nameCount { names.append(try reader.string()) }
         try reader.align(4)
-        geometry = reader.slice(Int(try reader.u32()), of: data)
-        blockBytes = reader.slice(Int(try reader.u32()), of: data)
+        let geometryCount = Int(try reader.u32())
+        geometry = (reader.offset, geometryCount)
+        try reader.skip(geometryCount)
+        let blockCountBytes = Int(try reader.u32())
+        blockBytes = (reader.offset, blockCountBytes)
+        try reader.skip(blockCountBytes)
+
+        if indexed { try readIndex(from: &reader, file: file) }
+    }
+
+    /// Points the eight index tables at bytes, wherever they are: the end
+    /// of the network file, or a file of their own.
+    private mutating func readIndex(from reader: inout Reader, file: MappedFile) throws {
+        try reader.align(4)
+        gridRows = Int(try reader.u32())
+        gridColumns = Int(try reader.u32())
+        gridSouth = Double(try reader.i32()) / 1e6
+        gridWest = Double(try reader.i32()) / 1e6
+        func table() throws -> MappedInt32s {
+            let count = Int(try reader.u32())
+            let at = reader.offset
+            try reader.skip(count * 4)
+            return MappedInt32s(file: file, offset: at, count: count)
+        }
+        mappedEdgeStart = try table()
+        mappedEdgeAt = try table()
+        mappedServantStart = try table()
+        mappedServantAt = try table()
+        mappedBlockStart = try table()
+        mappedBlockAt = try table()
+        mappedGridStart = try table()
+        mappedGridAt = try table()
+        // The arrays the counting produced, if it ran. Thirty megabytes
+        // that the file now holds instead.
+        edgeStart = []; edgeAt = []
+        servantStart = []; servantAt = []
+        blockStart = []; blockAt = []
+        gridStart = []; gridAt = []
+        indexed = true
+    }
+
+    /// Reads the index from a file of its own, written on first launch.
+    ///
+    /// Thirty megabytes of counting over a million edges. Shipped in the
+    /// app it would be thirty megabytes of download for every user for
+    /// ever; worked out at every launch it is seconds of waiting and
+    /// thirty megabytes of memory for the session. Worked out once on the
+    /// phone and mapped thereafter, it is neither.
+    public mutating func useIndex(at url: URL) -> Bool {
+        guard let mapped = MappedFile(url: url) else { return false }
+        var reader = Reader(raw: UnsafeRawBufferPointer(start: mapped.base, count: mapped.count))
+        do {
+            try readIndex(from: &reader, file: mapped)
+            indexFile = mapped
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Writes the index into a file that does not have one, so the app
+    /// never has to work it out.
+    ///
+    /// Run by the tool that builds the map, on a network read from a
+    /// version 1 file, which is the only thing that still does the
+    /// counting. The answer is the same either way — this is the same
+    /// code's own output, written down.
+    public func indexBytes() -> Data {
+        var out = Data()
+        func u32(_ value: UInt32) { withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) } }
+        func i32(_ value: Int32) { withUnsafeBytes(of: value.littleEndian) { out.append(contentsOf: $0) } }
+        u32(UInt32(gridRows))
+        u32(UInt32(gridColumns))
+        i32(Int32((gridSouth * 1e6).rounded()))
+        i32(Int32((gridWest * 1e6).rounded()))
+        for list in [edgeStart, edgeAt, servantStart, servantAt,
+                     blockStart, blockAt, gridStart, gridAt] {
+            u32(UInt32(list.count))
+            list.withUnsafeBufferPointer { out.append(contentsOf: UnsafeRawBufferPointer($0)) }
+        }
+        return out
     }
 
     /// Everything that is faster to work out once than to store.
@@ -404,13 +567,13 @@ public struct StreetNetwork: Sendable {
         var result = [nodes[Int(e.from)]]
         var offset = Int(e.geometryOffset)
         guard offset + 2 <= geometry.count else { return [result[0], nodes[Int(e.to)]] }
-        let count = Self.byte(geometry, offset) | (Self.byte(geometry, offset + 1) << 8)
+        let count = byte(geometry, offset) | (byte(geometry, offset + 1) << 8)
         offset += 2
         result.reserveCapacity(count + 2)
         for _ in 0..<count {
             guard offset + 8 <= geometry.count else { break }
-            let latitude = Self.int32(geometry, offset)
-            let longitude = Self.int32(geometry, offset + 4)
+            let latitude = int32(geometry, offset)
+            let longitude = int32(geometry, offset + 4)
             offset += 8
             result.append(GeoCoordinate(latitude: Double(latitude) / 1e6,
                                         longitude: Double(longitude) / 1e6))
@@ -423,13 +586,13 @@ public struct StreetNetwork: Sendable {
     public func boundary(of block: Int) -> [Int32] {
         var offset = Int(blocks[block].offset)
         guard offset + 2 <= blockBytes.count else { return [] }
-        let count = Self.byte(blockBytes, offset) | (Self.byte(blockBytes, offset + 1) << 8)
+        let count = byte(blockBytes, offset) | (byte(blockBytes, offset + 1) << 8)
         offset += 2
         var result = [Int32]()
         result.reserveCapacity(count)
         for _ in 0..<count {
             guard offset + 4 <= blockBytes.count else { break }
-            result.append(Self.int32(blockBytes, offset))
+            result.append(int32(blockBytes, offset))
             offset += 4
         }
         return result
@@ -439,17 +602,17 @@ public struct StreetNetwork: Sendable {
     public func ring(of block: Int) -> [GeoCoordinate] {
         var offset = Int(blocks[block].offset)
         guard offset + 2 <= blockBytes.count else { return [] }
-        let boundaryCount = Self.byte(blockBytes, offset) | (Self.byte(blockBytes, offset + 1) << 8)
+        let boundaryCount = byte(blockBytes, offset) | (byte(blockBytes, offset + 1) << 8)
         offset += 2 + boundaryCount * 4
         guard offset + 2 <= blockBytes.count else { return [] }
-        let count = Self.byte(blockBytes, offset) | (Self.byte(blockBytes, offset + 1) << 8)
+        let count = byte(blockBytes, offset) | (byte(blockBytes, offset + 1) << 8)
         offset += 2
         var result = [GeoCoordinate]()
         result.reserveCapacity(count)
         for _ in 0..<count {
             guard offset + 8 <= blockBytes.count else { break }
-            result.append(GeoCoordinate(latitude: Double(Self.int32(blockBytes, offset)) / 1e6,
-                                        longitude: Double(Self.int32(blockBytes, offset + 4)) / 1e6))
+            result.append(GeoCoordinate(latitude: Double(int32(blockBytes, offset)) / 1e6,
+                                        longitude: Double(int32(blockBytes, offset + 4)) / 1e6))
             offset += 8
         }
         return result
@@ -483,7 +646,8 @@ public struct StreetNetwork: Sendable {
                 let c = column + dx
                 guard c >= 0, c < gridColumns else { continue }
                 let cell = r * gridColumns + c
-                found.formUnion(gridAt[Int(gridStart[cell])..<Int(gridStart[cell + 1])])
+                found.formUnion(run(at: cell, start: mappedGridStart, flat: mappedGridAt,
+                                    startArray: gridStart, flatArray: gridAt))
             }
         }
         return Array(found)
@@ -512,10 +676,10 @@ public struct StreetNetwork: Sendable {
     /// New York sits at about 40.7°, so a degree of longitude is this much
     /// shorter than a degree of latitude. Over a city, treating the plane as
     /// flat and scaled by this is accurate to centimetres and costs nothing.
-    static let longitudeScale = cos(40.7 * .pi / 180)
-    static let metresPerDegree = 111_320.0
+    public static let longitudeScale = cos(40.7 * .pi / 180)
+    public static let metresPerDegree = 111_320.0
 
-    static func metres(_ a: GeoCoordinate, _ b: GeoCoordinate) -> Double {
+    public static func metres(_ a: GeoCoordinate, _ b: GeoCoordinate) -> Double {
         let dy = (a.latitude - b.latitude) * metresPerDegree
         let dx = (a.longitude - b.longitude) * metresPerDegree * longitudeScale
         return (dx * dx + dy * dy).squareRoot()
@@ -541,18 +705,16 @@ public struct StreetNetwork: Sendable {
         return (gap, t * squared.squareRoot())
     }
 
-    static func int32(_ bytes: Data, _ offset: Int) -> Int32 {
-        let base = bytes.startIndex + offset
-        return Int32(bitPattern: UInt32(bytes[base])
-                     | (UInt32(bytes[base + 1]) << 8)
-                     | (UInt32(bytes[base + 2]) << 16)
-                     | (UInt32(bytes[base + 3]) << 24))
+    /// A number out of one of the shape blobs, counted from the start of
+    /// the blob and not from wherever in the file the blob happens to lie.
+    private func int32(_ blob: (offset: Int, count: Int), _ at: Int) -> Int32 {
+        guard let file else { return 0 }
+        return file.value(Int32.self, at: blob.offset + at)
     }
 
-    /// One byte of a blob, counted from the start of the blob and not from
-    /// wherever in the file it happens to live.
-    static func byte(_ bytes: Data, _ offset: Int) -> Int {
-        Int(bytes[bytes.startIndex + offset])
+    private func byte(_ blob: (offset: Int, count: Int), _ at: Int) -> Int {
+        guard let file else { return 0 }
+        return Int(file.value(UInt8.self, at: blob.offset + at))
     }
 
     private struct Reader {
@@ -563,6 +725,11 @@ public struct StreetNetwork: Sendable {
             guard count >= 0, offset + count <= raw.count else { throw Failure.truncated }
             defer { offset += count }
             return [UInt8](UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + count)]))
+        }
+        /// Steps over a table that is being read where it lies.
+        mutating func skip(_ count: Int) throws {
+            guard count >= 0, offset + count <= raw.count else { throw Failure.truncated }
+            offset += count
         }
         mutating func u8() throws -> UInt8 {
             guard offset < raw.count else { throw Failure.truncated }

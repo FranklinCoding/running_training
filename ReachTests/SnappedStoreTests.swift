@@ -203,7 +203,7 @@ final class NetworkLoadingTests: XCTestCase {
             guard text.contains("CityNetwork.load()") else { continue }
             callers.append(url.lastPathComponent)
         }
-        XCTAssertEqual(Set(callers), ["EnamelApp.swift", "TestModeController.swift"],
+        XCTAssertEqual(Set(callers), ["SnapEngine.swift", "TestModeController.swift"],
                        "the street network should only be read to draw the map or to build "
                        + "test data, never on a path iOS can wake in the background")
     }
@@ -218,8 +218,11 @@ final class NetworkLoadingTests: XCTestCase {
         let body = text[snapping.upperBound...].prefix(1_600)
         XCTAssertTrue(body.contains("scenePhase == .active"),
                       "snapping must not start when the app is not on screen")
-        XCTAssertTrue(body.contains("CityNetwork.load()"),
-                      "and the network is read inside it, after that check")
+        XCTAssertTrue(body.contains("engine.walking("),
+                      "and the network is only reached through the engine, after that check")
+        // And going off screen gives it all back.
+        XCTAssertTrue(text.contains("await engine.release()"),
+                      "everything the map needed must be freed when the app leaves the screen")
     }
 }
 
@@ -259,5 +262,118 @@ extension SnappedStoreTests {
         XCTAssertFalse(nothingNew, "no new fixes means no new work")
         XCTAssertGreaterThan(second.explored.metresWalked, 100,
                              "but the walking is still on the map")
+    }
+}
+
+/// Standing still should cost nothing, and a walk that ends should still be
+/// written down.
+final class QuietUpdateTests: XCTestCase {
+    private static let seed: UInt64 = 0xB0DE_6A00
+    private var network: StreetNetwork!
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        guard let loaded = CityNetwork.load() else {
+            throw XCTSkip("the street network is not in this build")
+        }
+        network = loaded
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let directory { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    private func walk() throws -> [LocationSample] {
+        let scenario = try XCTUnwrap(Scenarios.roundTheBlock(network: network, seed: Self.seed))
+        return scenario.samples(from: Date(timeIntervalSince1970: 1_700_000_000))
+    }
+
+    /// The same fixes, offered again and again, are matched once.
+    ///
+    /// This is the one the old arrangement could not pass: a store built
+    /// afresh on every update has never seen anything before, so every
+    /// tick was a full re-match and a full redraw to reach the picture
+    /// already on screen.
+    func testStandingStillDoesNoWork() throws {
+        let store = try XCTUnwrap(SnappedStore(network: network, directory: directory,
+                                               name: "Q.bin"))
+        let fixes = try walk()
+        // A moment while the walk is still going, so it stays provisional.
+        let duringTheWalk = Date(timeIntervalSince1970: (fixes.last?.timestamp ?? 0) + 30)
+
+        let first = store.add(fixes, since: .distantPast, networkSize: 1, now: duringTheWalk)
+        XCTAssertTrue(first, "the first look at a walk is work")
+        let metres = store.explored.metresWalked
+        XCTAssertGreaterThan(metres, 100)
+
+        for _ in 0..<5 {
+            let again = store.add(fixes, since: .distantPast, networkSize: 1, now: duringTheWalk)
+            XCTAssertFalse(again, "nothing has arrived, so there is nothing to do")
+        }
+        XCTAssertEqual(store.explored.metresWalked, metres, accuracy: 0.001,
+                       "and the map is unchanged")
+    }
+
+    /// Three minutes after its last fix, with nothing else happening, the
+    /// walk is over and gets written down.
+    ///
+    /// A walk ends by nothing happening. If settling only happened on the
+    /// way through a re-match, the one case that can never settle is the
+    /// one that matters.
+    func testAWalkThatEndsIsSavedEvenThoughNothingHappens() throws {
+        let store = try XCTUnwrap(SnappedStore(network: network, directory: directory,
+                                               name: "Q.bin"))
+        let fixes = try walk()
+        let last = fixes.last?.timestamp ?? 0
+
+        _ = store.add(fixes, since: .distantPast, networkSize: 1,
+                      now: Date(timeIntervalSince1970: last + 30))
+        XCTAssertTrue(store.hasWalkInProgress, "still walking")
+
+        // Two minutes later: still provisional, and still nothing to do.
+        let soon = store.add(fixes, since: .distantPast, networkSize: 1,
+                             now: Date(timeIntervalSince1970: last + 120))
+        XCTAssertFalse(soon, "two minutes is not long enough to call it over")
+        XCTAssertTrue(store.hasWalkInProgress)
+
+        // Three minutes: over.
+        let settled = store.add(fixes, since: .distantPast, networkSize: 1,
+                                now: Date(timeIntervalSince1970: last + 200))
+        XCTAssertTrue(settled, "the walk ending is a change")
+        XCTAssertFalse(store.hasWalkInProgress, "and it is no longer provisional")
+
+        // Written down: a new store over the same file finds it.
+        let reopened = try XCTUnwrap(SnappedStore(network: network, directory: directory,
+                                                  name: "Q.bin"))
+        _ = reopened.start(networkSize: 1)
+        XCTAssertGreaterThan(reopened.explored.metresWalked, 100,
+                             "a finished walk must be on disk")
+    }
+}
+
+/// Having the map open must not change what is recorded.
+final class RecordingUntouchedTests: XCTestCase {
+    /// Nothing in the map's update path writes fixes.
+    ///
+    /// The four-second loop used to call `recorder.flush()`, which saves a
+    /// `PointBatch` of whatever is in hand. With the map open that is a
+    /// batch every four seconds; with it closed, a batch when it fills up.
+    /// Same walk, different record.
+    func testTheMapDoesNotWriteFixes() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let app = try String(contentsOf: root.appendingPathComponent("Reach/Enamel/EnamelApp.swift"),
+                             encoding: .utf8)
+        XCTAssertFalse(app.contains("recorder.flush()"),
+                       "the map must read the unsaved fixes, not write them out")
+        let engine = try String(contentsOf: root.appendingPathComponent("Reach/Enamel/SnapEngine.swift"),
+                                encoding: .utf8)
+        for writer in ["flush()", "context.insert", "try? context.save", ".save()"] {
+            XCTAssertFalse(engine.contains(writer),
+                           "the snapping must not write anything: found \(writer)")
+        }
     }
 }

@@ -105,13 +105,14 @@ extension EnvironmentValues {
 /// Where the direction's navigation lives. Three plates bolted together
 /// like a sign post; no system tab bar anywhere.
 enum EnamelSection: String, CaseIterable, Identifiable {
-    case map, you
+    case map, boroughs, you
 
     var id: String { rawValue }
 
     var name: String {
         switch self {
         case .map: return "Map"
+        case .boroughs: return "Boroughs"
         case .you: return "You"
         }
     }
@@ -119,6 +120,7 @@ enum EnamelSection: String, CaseIterable, Identifiable {
     var shortName: String {
         switch self {
         case .map: return "MAP"
+        case .boroughs: return "BORO"
         case .you: return "YOU"
         }
     }

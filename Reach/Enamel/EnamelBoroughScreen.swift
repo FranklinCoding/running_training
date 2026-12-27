@@ -1,12 +1,10 @@
 // The borough page and the chooser.
 //
-// Every number on them now comes from the city's own 2020 Neighborhood
-// Tabulation Areas, clipped to the shoreline — real boundaries, not the
-// circles `PreviewGeography` drew. They still wait behind `#if DEBUG`, and
-// for a different reason than before: what they count is hexagons, and
-// hexagons are about to stop being what the map draws. They ship when the
-// percentages are counted the same way the map is drawn.
-#if DEBUG
+// Every boundary on them comes from the city's own 2020 Neighborhood
+// Tabulation Areas, clipped to the shoreline, and every number from the
+// ground the map actually opens, divided by the ground there is to open
+// in that place. So the page and the map are the same measurement twice,
+// and walking every street in a neighbourhood finishes it.
 import ReachCore
 import SwiftUI
 
@@ -148,7 +146,7 @@ struct ExploredShape: View {
 }
 
 struct EnamelBoroughScreen: View {
-    let progress: ExploredProgress.BoroughProgress
+    let progress: MapProgress.Borough
     let cells: [H3Cell]
     var lines: [RouteLine] = []
     /// The borough's own shape, area by area.
@@ -159,7 +157,16 @@ struct EnamelBoroughScreen: View {
     @ScaledMetric(relativeTo: .body) private var hexColumn: CGFloat = 64
     @ScaledMetric(relativeTo: .body) private var percentColumn: CGFloat = 62
 
-    private var hasWalked: Bool { progress.hexagons > 0 }
+    private var hasWalked: Bool { progress.openedSquareMetres > 0 }
+
+    /// "1.2 of 14.6 mi²" — what is open here against what there is to
+    /// open. Both sides are the ground the map draws, so the sentence and
+    /// the picture above it are the same fact twice.
+    private var openedOfOpenable: String {
+        let opened = Figures.area(squareMetres: progress.openedSquareMetres)
+        let openable = Figures.area(squareMetres: progress.openableSquareMetres)
+        return "\(opened.value) of \(openable.value) \(openable.symbol)"
+    }
 
     var body: some View {
         ScrollView {
@@ -189,7 +196,7 @@ struct EnamelBoroughScreen: View {
                     Text("Nothing painted here yet.")
                         .font(ReachFont.display(direction, size: 24, relativeTo: .title2))
                         .foregroundStyle(palette.ink)
-                    Text("One walk is about 28 hexagons. That is enough to see from here.")
+                    Text("One walk opens a few streets. That is enough to see from here.")
                         .font(ReachFont.body(15))
                         .foregroundStyle(palette.inkDim)
                         .fixedSize(horizontal: false, vertical: true)
@@ -265,7 +272,7 @@ struct EnamelBoroughScreen: View {
                         thisWeek
                     }
                 }
-                Text("of \(progress.name) walked · \(Figures.count(progress.hexagons)) of \(Figures.count(progress.borough.hexagonTotal)) hexagons")
+                Text("of \(progress.name) walked · \(openedOfOpenable) of streets opened")
                     .font(ReachFont.body(14))
                     .foregroundStyle(palette.inkDim)
                     .padding(.top, 2)
@@ -281,19 +288,18 @@ struct EnamelBoroughScreen: View {
         .padding(.top, hasWalked ? 34 : 30)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(hasWalked
-                            ? "\(Figures.percent(progress.fraction)) percent of \(progress.name) walked, \(Figures.count(progress.hexagons)) of \(Figures.count(progress.borough.hexagonTotal)) hexagons"
-                            : "No hexagons in \(progress.name) yet")
+                            ? "\(Figures.percent(progress.fraction)) percent of \(progress.name) walked, \(openedOfOpenable) of its streets opened"
+                            : "Nothing walked in \(progress.name) yet")
     }
 
-    /// What the last walk added. A kilometre is about 28 hexagons and a
-    /// few hundredths of a percent, which is invisible in the big number —
-    /// so the page says it outright, in hexagons, where it is a number
-    /// worth having.
+    /// What the last walk added. A kilometre of street is a few hundredths
+    /// of a percent, which is invisible in the big number — so the page
+    /// says it outright, in ground opened, where it is a number worth
+    /// having.
     @ViewBuilder
     private var lastWalk: some View {
-        if progress.hexagonsOnLastWalk > 0 {
-            Text("Your last walk here added \(Figures.count(progress.hexagonsOnLastWalk)) "
-                 + (progress.hexagonsOnLastWalk == 1 ? "hexagon." : "hexagons."))
+        if progress.openedOnLastWalk > 0 {
+            Text("Your last walk here opened \(Figures.ground(squareMetres: progress.openedOnLastWalk)).")
                 .font(ReachFont.body(14))
                 .foregroundStyle(palette.ink)
                 .padding(.top, 6)
@@ -305,8 +311,8 @@ struct EnamelBoroughScreen: View {
     /// than yellow lettering.
     @ViewBuilder
     private var thisWeek: some View {
-        if progress.hexagonsThisWeek > 0 {
-            Text("+\(Figures.count(progress.hexagonsThisWeek)) THIS WEEK")
+        if progress.openedThisWeek > 0 {
+            Text("+\(Figures.ground(squareMetres: progress.openedThisWeek, uppercased: true)) THIS WEEK")
                 .font(ReachFont.label(direction, size: 11))
                 .tracking(1.2)
                 .foregroundStyle(Color(hex: 0x14201C))
@@ -328,7 +334,7 @@ struct EnamelBoroughScreen: View {
                     .minimumScaleFactor(0.6)
                 Spacer(minLength: 8)
                 if !typeSize.isAccessibilitySize {
-                    Text("HEX").frame(width: hexColumn, alignment: .trailing)
+                    Text(Figures.areaSymbol).frame(width: hexColumn, alignment: .trailing)
                 }
                 Text("%").frame(width: percentColumn, alignment: .trailing)
             }
@@ -357,7 +363,7 @@ struct EnamelBoroughScreen: View {
                         .minimumScaleFactor(0.6)
                     Spacer(minLength: 8)
                     if !typeSize.isAccessibilitySize {
-                        Text("HEX").frame(width: hexColumn, alignment: .trailing)
+                        Text(Figures.areaSymbol).frame(width: hexColumn, alignment: .trailing)
                     }
                     Text("%").frame(width: percentColumn, alignment: .trailing)
                 }
@@ -382,8 +388,8 @@ struct EnamelBoroughScreen: View {
 
     /// Numbers right-aligned on a column rule, in tabular figures, so nothing
     /// shifts as they change.
-    private func row(_ area: ExploredProgress.AreaProgress) -> some View {
-        let walked = area.hexagons > 0
+    private func row(_ area: MapProgress.Place) -> some View {
+        let walked = area.openedSquareMetres > 0
         return HStack(spacing: 8) {
             Text(area.name)
                 .font(ReachFont.body(16))
@@ -392,7 +398,7 @@ struct EnamelBoroughScreen: View {
                 .minimumScaleFactor(0.65)
             Spacer(minLength: 8)
             if !typeSize.isAccessibilitySize {
-                Text(walked ? Figures.count(area.hexagons) : "—")
+                Text(walked ? Figures.area(squareMetres: area.openedSquareMetres).value : "—")
                     .font(ReachFont.display(direction, size: 16, bold: false, relativeTo: .body))
                     .foregroundStyle(walked ? palette.ink : palette.inkDim)
                     .frame(width: hexColumn, alignment: .trailing)
@@ -408,7 +414,9 @@ struct EnamelBoroughScreen: View {
         .frame(minHeight: 44)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(walked
-                            ? "\(area.name), \(Figures.percent(area.fraction)) percent, \(Figures.count(area.hexagons)) hexagons"
+                            ? "\(area.name), \(Figures.percent(area.fraction)) percent, "
+                              + "\(Figures.area(squareMetres: area.openedSquareMetres).value) "
+                              + "\(Figures.area(squareMetres: area.openedSquareMetres).symbol)"
                             : "\(area.name), not walked yet")
     }
 
@@ -461,7 +469,7 @@ struct EnamelBoroughScreen: View {
 /// All five, when the phone cannot say which one you are in. No default,
 /// and never Manhattan just because it comes first.
 struct EnamelBoroughChooser: View {
-    let boroughs: [ExploredProgress.BoroughProgress]
+    let boroughs: [MapProgress.Borough]
     let reason: Reason
     let choose: (String) -> Void
 
@@ -503,7 +511,8 @@ struct EnamelBoroughChooser: View {
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.6)
                                 Spacer(minLength: 8)
-                                Text(borough.hexagons > 0 ? "\(Figures.percent(borough.fraction))%" : "—")
+                                Text(borough.openedSquareMetres > 0
+                                     ? "\(Figures.percent(borough.fraction))%" : "—")
                                     .font(ReachFont.display(direction, size: 18, relativeTo: .body))
                                     .foregroundStyle(palette.inkOnSurfaceDim)
                             }
@@ -515,7 +524,7 @@ struct EnamelBoroughChooser: View {
                     .buttonStyle(SignPress())
                     .padding(.horizontal, 16)
                     .padding(.bottom, 12)
-                    .accessibilityLabel(borough.hexagons > 0
+                    .accessibilityLabel(borough.openedSquareMetres > 0
                                         ? "\(borough.name), \(Figures.percent(borough.fraction)) percent walked"
                                         : "\(borough.name), not walked yet")
                 }
@@ -528,10 +537,9 @@ struct EnamelBoroughChooser: View {
 }
 
 /// "1.9 MI NORTH-WEST", in the region's own units.
-func distanceLine(_ progress: ExploredProgress.BoroughProgress, uppercased: Bool = true) -> String {
+func distanceLine(_ progress: MapProgress.Borough, uppercased: Bool = true) -> String {
     guard let metres = progress.nearestUnvisitedDistance,
           let bearing = progress.nearestUnvisitedBearing else { return "" }
     let line = "\(Figures.distance(metres: metres)) \(ExploredProgress.compassPoint(bearing))"
     return uppercased ? line.uppercased() : line.lowercased()
 }
-#endif

@@ -36,6 +36,14 @@ final class RecordingStore {
         save()
     }
 
+    /// The fixes that are in hand but not yet written, and nothing else.
+    ///
+    /// A read. The alternative — asking the recorder to write them so they
+    /// could be fetched back — meant a batch of a few points saved every
+    /// few seconds for as long as the map was open, so the stored record
+    /// of a walk depended on whether anybody was looking at it.
+    var unsaved: [LocationSample] { pending }
+
     func samples(since date: Date) -> [LocationSample] {
         let descriptor = FetchDescriptor<PointBatch>(predicate: #Predicate { $0.end >= date },
                                                      sortBy: [SortDescriptor(\.start)])

@@ -192,7 +192,7 @@ final class ExploredNetworkTests: XCTestCase {
             case .block(let ring):
                 blocks += 1
                 XCTAssertGreaterThanOrEqual(ring.count, 4)
-            case .ground(let points, let width):
+            case .ground(let points, let width), .unsure(let points, let width):
                 XCTAssertGreaterThanOrEqual(points.count, 2)
                 XCTAssertGreaterThan(width, 0)
             }

@@ -65,6 +65,12 @@ final class SnappedStore: @unchecked Sendable {
     /// arrived there is nothing to do, and standing still should cost
     /// nothing at all.
     private var newestSeen: Double = 0
+    /// The legs of the walk in progress, held so they can be settled when
+    /// it ends. A walk ends by nothing happening, so the moment it is over
+    /// is a moment with no new fix in it: if settling only happened on the
+    /// way through a re-match, a walk that finished would sit provisional
+    /// for ever and never be written down.
+    private var liveLegs: [MapMatcher.Leg] = []
 
     init?(network: StreetNetwork, directory: URL, name: String = "Snapped.bin") {
         self.network = network
@@ -95,6 +101,12 @@ final class SnappedStore: @unchecked Sendable {
     @discardableResult
     func add(_ samples: [LocationSample], since: Date, networkSize: Int,
              fingerprint: Fingerprint? = nil, now: Date = Date()) -> Bool {
+        // Whether the record underneath is a different one, worked out
+        // before the new mark is taken down. Comparing an optional
+        // argument with the stored one after assigning it is always a
+        // difference, which quietly turned the whole "nothing new" check
+        // off for every caller that did not pass a mark.
+        let recordChanged = fingerprint != nil && fingerprint != self.fingerprint
         if let fingerprint { self.fingerprint = fingerprint }
         // Never earlier than what is already settled, whatever the caller
         // asks for. `start()` used to hand back a few minutes before the
@@ -112,7 +124,11 @@ final class SnappedStore: @unchecked Sendable {
         // counted, for the same answer. Standing at a crossing for two
         // minutes should not be thirty seconds of work.
         let newest = usable[usable.count - 1].timestamp
-        if newest == newestSeen, fingerprint == self.fingerprint { return false }
+        if newest == newestSeen, !recordChanged {
+            // Nothing new, but the walk that was in progress may have ended
+            // while nothing was happening — which is how walks end.
+            return settle(networkSize: networkSize, now: now)
+        }
         newestSeen = newest
         let matcher = MapMatcher(network: network)
         let legs = matcher.match(usable)
@@ -138,14 +154,46 @@ final class SnappedStore: @unchecked Sendable {
             upTo = max(upTo, finished.map(\.ended).max() ?? upTo)
             save(networkSize: networkSize)
         }
-        // The walk in progress replaces the last answer rather than adding
-        // to it: `settled` is the base every time, so a street the matcher
-        // guessed wrong goes dark again and a block it filled by mistake
-        // reopens.
-        var combined = settled
-        combined.add(live)
-        explored = combined
+        liveLegs = live
+        rebuild()
         return true
+    }
+
+    /// Writes down any part of the walk in progress that is now over.
+    ///
+    /// Returns whether anything moved, so a caller that is only here
+    /// because the clock ticked can do nothing at all when nothing has.
+    @discardableResult
+    private func settle(networkSize: Int, now: Date) -> Bool {
+        guard !liveLegs.isEmpty else { return false }
+        let cutoff = now.timeIntervalSince1970 - Self.settleAfter
+        let tooLong = now.timeIntervalSince1970 - Self.longestProvisional
+        var finished: [MapMatcher.Leg] = []
+        var still: [MapMatcher.Leg] = []
+        for leg in liveLegs {
+            if leg.ended < cutoff || leg.started < tooLong {
+                finished.append(leg)
+            } else {
+                still.append(leg)
+            }
+        }
+        guard !finished.isEmpty else { return false }
+        settled.add(finished)
+        upTo = max(upTo, finished.map(\.ended).max() ?? upTo)
+        save(networkSize: networkSize)
+        liveLegs = still
+        rebuild()
+        return true
+    }
+
+    /// The walk in progress replaces the last answer rather than adding to
+    /// it: `settled` is the base every time, so a street the matcher
+    /// guessed wrong goes dark again and a block it filled by mistake
+    /// reopens.
+    private func rebuild() {
+        var combined = settled
+        combined.add(liveLegs)
+        explored = combined
     }
 
     /// Whether a walk is still being revised.
@@ -160,6 +208,7 @@ final class SnappedStore: @unchecked Sendable {
         explored = ExploredNetwork(network: network)
         upTo = 0
         newestSeen = 0
+        liveLegs = []
         fingerprint = Fingerprint(batches: 0, firstFix: 0)
         try? FileManager.default.removeItem(at: url)
     }

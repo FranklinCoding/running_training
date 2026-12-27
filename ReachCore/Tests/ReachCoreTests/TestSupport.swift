@@ -33,7 +33,12 @@ enum BundledNetwork {
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Reach/Resources/Network.bin")
         do {
-            return .success(try StreetNetwork(data: Data(contentsOf: url, options: .mappedIfSafe)))
+            // Counted here rather than read from a cache: a test run is a
+            // fresh machine every time, and the counting is what the app
+            // does once on a phone.
+            var network = try StreetNetwork(data: Data(contentsOf: url, options: .mappedIfSafe))
+            network.buildIndexIfNeeded()
+            return .success(network)
         } catch {
             return .failure(error)
         }
@@ -42,6 +47,16 @@ enum BundledNetwork {
     /// Skips rather than fails when the file has not been built: a fresh
     /// clone has not run `tools/build-network` yet, and that is not a bug in
     /// the code these tests cover.
+    /// The same file with no index at all, for tests that want to attach
+    /// one themselves.
+    static func bare() throws -> StreetNetwork {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Reach/Resources/Network.bin")
+        return try StreetNetwork(data: Data(contentsOf: url, options: .mappedIfSafe))
+    }
+
     static func required() throws -> StreetNetwork {
         switch loaded {
         case .success(let network): return network

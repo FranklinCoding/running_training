@@ -24,9 +24,25 @@ enum CityNetwork {
     /// a new network means every walk is laid onto it again.
     static var size: Int { lock.withLock { bytes } }
 
-    /// Reads it if it has not been read. Safe from any thread; the first
-    /// caller does the work and the rest wait for it.
-    @discardableResult
+    /// Lets go of the street map.
+    ///
+    /// Forty-three megabytes and the index over it, which is most of what
+    /// this app holds. While the app is in the background it is only awake
+    /// to write down a fix, and an app holding a street map it is not
+    /// drawing is an app iOS closes first — which, for a walking app, means
+    /// losing the rest of the walk.
+    ///
+    /// The size is kept, because the saved snapping is keyed to it and that
+    /// is true whether the map is in memory or not.
+    static func unload() {
+        lock.withLock {
+            guard loaded != nil else { return }
+            loaded = nil
+            tried = false
+            log.notice("street network released")
+        }
+    }
+
     static func load() -> StreetNetwork? {
         lock.lock()
         defer { lock.unlock() }
@@ -37,14 +53,42 @@ enum CityNetwork {
             return nil
         }
         do {
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
             let started = Date()
-            let network = try StreetNetwork(data: data)
+            // Mapped, not read. The file is the memory: a page of the city
+            // arrives when something asks about that part of the city, and
+            // the system may take any page back whenever it needs the room,
+            // because it can always get it again from the bundle.
+            guard var network = try StreetNetwork(contentsOf: url) else {
+                log.error("could not map the street network")
+                return nil
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int)
+                ?? 0
+            bytes = size ?? 0
+
+            // The index over it: thirty megabytes of counting that would
+            // otherwise happen at every launch and stay in memory for the
+            // session. Worked out once on the phone and mapped ever after.
+            let cache = URL.applicationSupportDirectory
+                .appendingPathComponent("NetworkIndex-\(StreetNetwork.indexVersion)-\(bytes).bin")
+            if !network.useIndex(at: cache) {
+                let counting = Date()
+                network.buildIndexIfNeeded()
+                try? FileManager.default.createDirectory(
+                    at: URL.applicationSupportDirectory, withIntermediateDirectories: true)
+                try? network.indexBytes().write(to: cache, options: .atomic)
+                Self.sweepOldIndexes(keeping: cache)
+                log.notice("""
+                    street index worked out in \
+                    \(Date().timeIntervalSince(counting), format: .fixed(precision: 2)) s \
+                    and written down
+                    """)
+                _ = network.useIndex(at: cache)
+            }
             loaded = network
-            bytes = data.count
             log.notice("""
                 street network: \(network.edges.count) edges, \(network.blocks.count) blocks, \
-                \(data.count / 1_048_576) MB, read in \
+                \(bytes / 1_048_576) MB mapped, ready in \
                 \(Date().timeIntervalSince(started), format: .fixed(precision: 2)) s
                 """)
         } catch {
@@ -53,6 +97,20 @@ enum CityNetwork {
             log.error("could not read the street network: \(error.localizedDescription)")
         }
         return loaded
+    }
+
+    /// Throws away index files for a street map that is no longer the one
+    /// in the bundle. They are rebuilt on demand, so losing one costs a
+    /// few seconds, once.
+    private static func sweepOldIndexes(keeping: URL) {
+        let directory = URL.applicationSupportDirectory
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory,
+                                                                  includingPropertiesForKeys: nil))
+            ?? []
+        for file in files where file.lastPathComponent.hasPrefix("NetworkIndex-")
+            && file != keeping {
+            try? FileManager.default.removeItem(at: file)
+        }
     }
 
     /// What has been read, without reading it.

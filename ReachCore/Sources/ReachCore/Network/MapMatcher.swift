@@ -94,8 +94,18 @@ public struct MapMatcher: Sendable {
         public var ended: Double = 0
         /// How much of the leg found a street, from 0 to 1. A low number on
         /// a leg that is not open ground means the match is guessing.
-        public var confidence: Double = 0
+        /// Defaults to sure. The matcher always works this out and sets
+        /// it; anything else building a leg by hand — a test, a preset, a
+        /// route someone has stated outright — is stating the walk, not
+        /// guessing at it, and a default of nought would have had the map
+        /// quietly treat every one of those as a guess.
+        public var confidence: Double = 1
     }
+
+    /// Counters for the tests that ask where the route went. Not used by
+    /// the app.
+    nonisolated(unsafe) public static var cuts = 0
+    nonisolated(unsafe) public static var bridged = 0
 
     public var configuration: Configuration
     private let network: StreetNetwork
@@ -248,6 +258,54 @@ public struct MapMatcher: Sendable {
 
     // MARK: The model
 
+    /// Joins up the cuts the matcher left inside one walk.
+    ///
+    /// When a step cannot be explained the route is cut and picked up again
+    /// on the far side, which is right: one bad fix should cost one fix,
+    /// not the walk. But the stretch between the two sides is street that
+    /// was walked, and leaving it out is most of what "we found 82% of the
+    /// route" meant — the walking was found, the holes between the pieces
+    /// were not.
+    ///
+    /// A cut is only joined when the two sides are plainly the same walk:
+    /// there is a way along the streets from one to the other, it is short,
+    /// and it is no longer than someone could have walked in the time. A
+    /// subway ride never gets here — the walk was already split into legs
+    /// at every gap in time and every jump too far to have been walked, so
+    /// by the time this runs the far side of a train journey is a
+    /// different leg entirely and these two never meet.
+    private func bridges(between segments: [(first: Candidate, last: Candidate,
+                                             from: Int, to: Int)],
+                         in samples: [LocationSample]) -> [Run] {
+        Self.cuts += max(0, segments.count - 1)
+        guard segments.count >= 2 else { return [] }
+        // Built back to front by `close`, so put them in walking order.
+        let ordered = segments.sorted { $0.from < $1.from }
+        var filled: [Run] = []
+        for (before, after) in zip(ordered, ordered.dropFirst()) {
+            guard before.to < samples.count, after.from < samples.count else { continue }
+            let seconds = samples[after.from].timestamp - samples[before.to].timestamp
+            guard seconds >= 0, seconds <= configuration.gapSeconds else { continue }
+            let crow = Geo.distance(before.last.position, after.first.position)
+            guard crow <= configuration.gapMetres else { continue }
+            // How far someone could have walked in that time, generously,
+            // plus what the two fixes were unsure of.
+            let slack = max(0, samples[before.to].horizontalAccuracy)
+                + max(0, samples[after.from].horizontalAccuracy)
+            let could = configuration.walkingSpeed * 2.5 * max(seconds, 1) + slack + 30
+            let found = paths(from: before.last, to: [after.first], within: min(could, 400))
+            guard let first = found.first, let (metres, path) = first.1 else { continue }
+            guard metres <= could else { continue }
+            // A way round three times longer than the gap is not the way
+            // that was taken; it is two places that happen to be near each
+            // other, and joining them would paint a street nobody walked.
+            guard metres <= max(60, crow * 3) else { continue }
+            Self.bridged += 1
+            filled.append(contentsOf: stretches(from: before.last, to: after.first, via: path))
+        }
+        return filled
+    }
+
     private struct Candidate {
         var edge: Int32
         var along: Double
@@ -268,6 +326,9 @@ public struct MapMatcher: Sendable {
         var matched = 0
 
         var segmentStart = 0
+        /// Where each stretch of successfully matched walking began and
+        /// ended, so the cuts between them can be looked at afterwards.
+        var segments: [(first: Candidate, last: Candidate, from: Int, to: Int)] = []
         var layers: [[Candidate]] = []
         var cost: [Double] = []
         var back: [[Int]] = []
@@ -278,6 +339,7 @@ public struct MapMatcher: Sendable {
             guard layers.count >= 2,
                   let endIndex = cost.indices.max(by: { cost[$0] < cost[$1] }),
                   cost[endIndex] > -.greatestFiniteMagnitude else { return }
+            let endCandidate = layers[layers.count - 1][endIndex]
             var at = endIndex
             var step = layers.count - 1
             var found = 0
@@ -291,7 +353,12 @@ public struct MapMatcher: Sendable {
                 step -= 1
                 found += 1
             }
-            if found > 0 { matched += found + 1 }
+            if found > 0 {
+                matched += found + 1
+                segments.append((first: layers[step][at], last: endCandidate,
+                                 from: segmentStart + step,
+                                 to: segmentStart + layers.count - 1))
+            }
         }
 
         func restart(at index: Int) {
@@ -371,7 +438,7 @@ public struct MapMatcher: Sendable {
             index += 1
         }
         close()
-        _ = segmentStart
+        runs.append(contentsOf: bridges(between: segments, in: samples))
         return (runs, min(matched, samples.count))
     }
 

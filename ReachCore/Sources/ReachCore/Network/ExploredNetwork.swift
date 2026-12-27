@@ -14,6 +14,15 @@ public struct ExploredNetwork: Sendable {
     /// How big a gap in a street's coverage counts as no gap at all. See
     /// `merge(_:slack:)`.
     public static let cornerSlack = 10.0
+
+    /// A hole in the middle of a street that was walked on both sides of
+    /// it is a hole in the matching, not a piece of pavement somebody
+    /// stepped over. Anything shorter than this is closed.
+    ///
+    /// Eighteen metres, about a bus length. Longer than that and it could
+    /// be something real — turning off and coming back — so it is left as
+    /// two pieces, which is the truth.
+    public static let holeInAStreet = 18.0
     /// And the largest block that fills. Ten acres: a city block is one or
     /// two, and Prospect Park is five hundred, so walking the path round the
     /// park opens the path and not the park. Bigger places fill in path by
@@ -38,8 +47,18 @@ public struct ExploredNetwork: Sendable {
     public private(set) var stretches: [Int32: Stretch] = [:]
     /// Blocks filled in, by index into the network's blocks.
     public private(set) var filledBlocks: Set<Int32> = []
+    /// When each block filled in, so "what this walk added" can say so.
+    private var blockFilled: [Int32: Double] = [:]
     /// Open ground, as recorded, with the radius to open around it.
     public private(set) var openGround: [[GeoCoordinate]] = []
+    /// When each of those was walked, in step with `openGround`, so the
+    /// soft areas are dated like everything else and the day a walk
+    /// happened is the day its ground opened.
+    private var openGroundWhen: [Double] = []
+    /// Routes the matcher offered but was not sure of. Drawn as soft areas
+    /// and counted as area, never as streets walked.
+    public private(set) var unsure: [[GeoCoordinate]] = []
+    private var unsureWhen: [Double] = []
     /// When each edge was first walked, so "what the last walk added" can be
     /// answered without keeping the walks themselves.
     public private(set) var firstWalked: [Int32: Double] = [:]
@@ -57,6 +76,27 @@ public struct ExploredNetwork: Sendable {
     }
 
     public mutating func add(_ leg: MapMatcher.Leg) {
+        // A leg the matcher is not sure of is not put on the streets at
+        // all. It goes down as a soft area over the route it guessed, it
+        // does not close any blocks, and it is not counted as a street
+        // walked — because it may not be.
+        guard leg.confidence >= Self.sureEnough || leg.runs.isEmpty else {
+            var shape: [GeoCoordinate] = []
+            for run in leg.runs {
+                let points = network.points(of: run.edge)
+                let piece = Self.slice(points, from: min(run.from, run.to),
+                                       to: max(run.from, run.to))
+                if piece.count >= 2 { shape.append(contentsOf: piece) }
+            }
+            if shape.count >= 2 {
+                unsure.append(shape)
+                unsureWhen.append(leg.started)
+            }
+            openGround.append(contentsOf: leg.openGround)
+            openGroundWhen.append(contentsOf:
+                Array(repeating: leg.started, count: leg.openGround.count))
+            return
+        }
         for run in leg.runs {
             let edge = network.edges[Int(run.edge)]
             var stretch = stretches[run.edge] ?? Stretch(intervals: [], length: edge.length)
@@ -75,7 +115,9 @@ public struct ExploredNetwork: Sendable {
             if firstWalked[run.edge] == nil { firstWalked[run.edge] = leg.started }
         }
         openGround.append(contentsOf: leg.openGround)
-        closeBlocks(touchedBy: leg.runs.map(\.edge))
+        openGroundWhen.append(contentsOf:
+            Array(repeating: leg.started, count: leg.openGround.count))
+        closeBlocks(touchedBy: leg.runs.map(\.edge), closedAt: leg.ended)
     }
 
     /// Merges overlapping intervals, so walking a street twice is one stretch.
@@ -165,7 +207,7 @@ public struct ExploredNetwork: Sendable {
                 intervals.append(Interval(from: min(from, to), to: max(from, to)))
             }
         }
-        return Self.merge(intervals, slack: Self.cornerSlack)
+        return Self.merge(intervals, slack: Self.holeInAStreet)
             .map { Interval(from: max(0, $0.from), to: min(street.length, $0.to)) }
             .filter { $0.to > $0.from }
     }
@@ -198,7 +240,7 @@ public struct ExploredNetwork: Sendable {
         return result
     }
 
-    private mutating func closeBlocks(touchedBy edges: [Int32]) {
+    private mutating func closeBlocks(touchedBy edges: [Int32], closedAt: Double = 0) {
         var candidates = Set<Int32>()
         for edge in edges {
             let stretch = network.edges[Int(edge)].parent
@@ -207,7 +249,10 @@ public struct ExploredNetwork: Sendable {
         }
         for block in candidates where !filledBlocks.contains(block) {
             guard network.blocks[Int(block)].area <= Self.largestFilledBlock else { continue }
-            if perimeterWalked(of: block) >= Self.blockThreshold { filledBlocks.insert(block) }
+            if perimeterWalked(of: block) >= Self.blockThreshold {
+                filledBlocks.insert(block)
+                blockFilled[block] = closedAt
+            }
         }
     }
 
@@ -221,11 +266,31 @@ public struct ExploredNetwork: Sendable {
         case block(ring: [GeoCoordinate])
         /// Open ground, as walked, with the radius to open around it.
         case ground(points: [GeoCoordinate], width: Double)
+        /// Where the walk probably went, when the matcher is not sure
+        /// enough to name a street. Drawn soft and wide.
+        case unsure(points: [GeoCoordinate], width: Double)
     }
 
     /// Open ground opens wider than a path, because that is what being on a
     /// lawn is like: you are not on a line, you are in a place.
     public static let openGroundWidth = 26.0
+
+    /// Below this, the matcher is guessing.
+    ///
+    /// Confidence is the share of a leg's fixes that found a street at all.
+    /// In Midtown, where the buildings throw the signal about and two
+    /// avenues are forty metres apart, a leg can come back with a route
+    /// that is plausible, continuous and on the wrong street. Lighting that
+    /// up as brightly as a walk round a Brooklyn block says the map knows
+    /// something it does not.
+    public static let sureEnough = 0.72
+
+    /// What an unsure stretch opens instead: a soft area around where the
+    /// walk probably went, wider than the street and with no crisp edge,
+    /// which reads as "somewhere about here" rather than "this street".
+    /// When more walking settles it, the stretch is matched again and
+    /// comes up properly.
+    public static let unsureWidth = 34.0
 
     /// How much ground has been opened, in square metres.
     ///
@@ -252,14 +317,139 @@ public struct ExploredNetwork: Sendable {
         }
     }
 
+    /// Open ground, minus the bits that are already inside a street that
+    /// was walked.
+    ///
+    /// A few stray fixes beside a road the walk was on come back as open
+    /// ground, and a soft blob twenty-six metres across hung off the side
+    /// of an avenue is a bump: the street is already open there, so the
+    /// blob adds nothing but a lump in the edge. Down Flatbush Avenue
+    /// there were a dozen of them.
+    ///
+    /// Ground that is genuinely off the network — a lawn, a beach, the
+    /// middle of a plaza — is nowhere near a walked street and is kept.
+    func groundWorthShowing() -> [[GeoCoordinate]] {
+        let walked = Set(walkedStretches().map(\.edge))
+        return openGround.filter { $0.count >= 2 && isWorthShowing($0, walked: walked) }
+    }
+
+    /// True when a soft blob covers ground a walked street has not already
+    /// opened. A blob that is half in and half out is still somewhere new;
+    /// one that sits almost entirely along a street already walked is the
+    /// bump beside Flatbush Avenue, and is left off.
+    func isWorthShowing(_ ground: [GeoCoordinate],
+                        walked: Set<Int32>? = nil) -> Bool {
+        let streets = walked ?? Set(walkedStretches().map(\.edge))
+        var outside = 0
+        for point in ground where !isInsideAWalkedStreet(point, walked: streets) {
+            outside += 1
+        }
+        return Double(outside) >= Double(ground.count) * 0.35
+    }
+
+    private func isInsideAWalkedStreet(_ point: GeoCoordinate, walked: Set<Int32>) -> Bool {
+        for edge in network.edges(near: point, radius: 30) {
+            guard walked.contains(edge) else { continue }
+            let (distance, along) = network.closest(on: edge, to: point)
+            let width = network.edges[Int(edge)].kind.openedWidth
+            guard distance <= width / 2 else { continue }
+            // And on a part of it that was actually walked, not merely on
+            // a street that was walked at the other end.
+            if let stretch = stretches[edge]?.intervals ?? stretchOnParent(edge) {
+                for interval in stretch where along >= interval.from - Self.cornerSlack
+                    && along <= interval.to + Self.cornerSlack {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func stretchOnParent(_ edge: Int32) -> [Interval]? {
+        let parent = network.edges[Int(edge)].parent
+        guard parent >= 0, parent != edge else { return nil }
+        return stretches[parent]?.intervals
+    }
+
     /// How many blocks have been filled in.
     public var blocksFilled: Int { filledBlocks.count }
+
+    /// The ground the map shows as open, as cells, with the day each was
+    /// first opened.
+    ///
+    /// The same squares the area figure is counted on, so the percentages
+    /// and the square mileage can never disagree: one is the other, shared
+    /// out between the places the squares fall in.
+    public func openedCells() -> [MapProgress.OpenedSquare] {
+        var first: [Int64: Double] = [:]
+        for (opening, when) in openingsWithDates() {
+            var squares = Set<Int64>()
+            switch opening {
+            case .corridor(let points, let width), .ground(let points, let width),
+                 .unsure(let points, let width):
+                Self.stamp(corridor: points, width: width, into: &squares)
+            case .block(let ring):
+                Self.stamp(ring: ring, into: &squares)
+            }
+            for square in squares {
+                if let already = first[square] { first[square] = min(already, when) }
+                else { first[square] = when }
+            }
+        }
+        // Anything whose day was never recorded takes the earliest day
+        // there is, rather than becoming a walk in 1970 that drags the
+        // "since" line and the first-walk date back with it.
+        let earliest = first.values.filter { $0 > 0 }.min() ?? 0
+        for (square, when) in first where when <= 0 { first[square] = earliest }
+        var result: [MapProgress.OpenedSquare] = []
+        result.reserveCapacity(first.count)
+        for (square, when) in first {
+            guard let cell = H3.cell(at: Self.place(of: square)) else { continue }
+            result.append(MapProgress.OpenedSquare(cell: cell,
+                                                   firstOpened: Date(timeIntervalSince1970: when)))
+        }
+        return result
+    }
+
+    /// Every opening with the day its ground was first walked, so "what
+    /// this walk added" is a real answer rather than a guess.
+    private func openingsWithDates() -> [(Opening, Double)] {
+        var result: [(Opening, Double)] = []
+        for (edge, intervals) in walkedStretches() {
+            let kind = network.edges[Int(edge)].kind
+            let points = network.points(of: edge)
+            let when = firstWalked[edge] ?? 0
+            for interval in intervals {
+                let piece = Self.slice(points, from: interval.from, to: interval.to)
+                guard piece.count >= 2 else { continue }
+                result.append((.corridor(points: piece, width: kind.openedWidth), when))
+            }
+        }
+        for block in filledBlocks {
+            let ring = network.ring(of: Int(block))
+            if ring.count >= 3 { result.append((.block(ring: ring), blockFilled[block] ?? 0)) }
+        }
+        let walkedEdges = Set(walkedStretches().map(\.edge))
+        for (index, ground) in openGround.enumerated() where ground.count >= 2 {
+            guard isWorthShowing(ground, walked: walkedEdges) else { continue }
+            let when = index < openGroundWhen.count ? openGroundWhen[index] : 0
+            result.append((.ground(points: ground, width: Self.openGroundWidth), when))
+        }
+        for (index, guess) in unsure.enumerated() where guess.count >= 2 {
+            let when = index < unsureWhen.count ? unsureWhen[index] : 0
+            result.append((.unsure(points: guess, width: Self.unsureWidth), when))
+        }
+        return result
+    }
 
     public var squareMetres: Double {
         var squares = Set<Int64>()
         for opening in openings() {
             switch opening {
-            case .corridor(let points, let width), .ground(let points, let width):
+            case .corridor(let points, let width), .ground(let points, let width),
+                 .unsure(let points, let width):
+                // An unsure area is still ground you were on, so it counts.
+                // What it is not is a named street, so it adds no mileage.
                 Self.stamp(corridor: points, width: width, into: &squares)
             case .block(let ring):
                 Self.stamp(ring: ring, into: &squares)
@@ -330,11 +520,27 @@ public struct ExploredNetwork: Sendable {
         _ = (west, east)
     }
 
+    /// A square's number on the counting grid.
+    ///
+    /// The two halves are packed rather than mixed, so the number can be
+    /// turned back into a place. The percentages need that: every square
+    /// the map opens has to find the neighbourhood it is in, and it can
+    /// only do that if it still knows where it is.
     static func key(latitude: Double, longitude: Double) -> Int64 {
         let y = Int64((latitude * StreetNetwork.metresPerDegree / countingGrid).rounded(.down))
         let x = Int64((longitude * StreetNetwork.metresPerDegree
                        * StreetNetwork.longitudeScale / countingGrid).rounded(.down))
-        return x &* 10_000_019 &+ y
+        return (x &<< 32) | Int64(UInt32(bitPattern: Int32(truncatingIfNeeded: y)))
+    }
+
+    /// The middle of the square a number stands for.
+    static func place(of key: Int64) -> GeoCoordinate {
+        let x = key >> 32
+        let y = Int64(Int32(bitPattern: UInt32(truncatingIfNeeded: key)))
+        let latitude = (Double(y) + 0.5) * countingGrid / StreetNetwork.metresPerDegree
+        let longitude = (Double(x) + 0.5) * countingGrid
+            / (StreetNetwork.metresPerDegree * StreetNetwork.longitudeScale)
+        return GeoCoordinate(latitude: latitude, longitude: longitude)
     }
 
     /// Everything the map opens, which is everything the numbers count.
@@ -354,8 +560,11 @@ public struct ExploredNetwork: Sendable {
             let ring = network.ring(of: Int(block))
             if ring.count >= 3 { result.append(.block(ring: ring)) }
         }
-        for ground in openGround where ground.count >= 2 {
+        for ground in groundWorthShowing() {
             result.append(.ground(points: ground, width: Self.openGroundWidth))
+        }
+        for guess in unsure where guess.count >= 2 {
+            result.append(.unsure(points: guess, width: Self.unsureWidth))
         }
         return result
     }

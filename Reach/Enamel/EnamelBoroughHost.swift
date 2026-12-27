@@ -1,4 +1,3 @@
-#if DEBUG
 import ReachCore
 import SwiftUI
 
@@ -12,7 +11,7 @@ private let palette = Palette.enamel
 /// falls back to Manhattan just because Manhattan is first in the list.
 struct EnamelBoroughHost: View {
     @Binding var section: EnamelSection
-    let progress: ExploredProgress?
+    let progress: MapProgress?
     /// Set once you pick one yourself, which overrides where you are
     /// standing until you ask for the five again.
     @Binding var chosen: String?
@@ -88,7 +87,7 @@ struct EnamelBoroughHost: View {
 
     // MARK: - What to draw the borough with
 
-    private func cellsIn(_ borough: ExploredProgress.BoroughProgress) -> [H3Cell] {
+    private func cellsIn(_ borough: MapProgress.Borough) -> [H3Cell] {
         guard let geography = CityGeography.shared else { return [] }
         return cells.filter { geography.area(of: $0)?.boroughCode == borough.borough.code }
     }
@@ -96,7 +95,7 @@ struct EnamelBoroughHost: View {
     /// The walking inside this borough. Lines are kept whole: a walk that
     /// crosses a borough line is one walk, and cutting it at the line would
     /// draw a route that stops in the middle of a bridge.
-    private func linesIn(_ borough: ExploredProgress.BoroughProgress) -> [RouteLine] {
+    private func linesIn(_ borough: MapProgress.Borough) -> [RouteLine] {
         guard let overlay = routes.overlay, let geography = CityGeography.shared else { return [] }
         return overlay.allLines.filter { line in
             guard let first = line.points.first else { return false }
@@ -110,11 +109,10 @@ struct EnamelBoroughHost: View {
         }
     }
 
-    private func outlines(for borough: ExploredProgress.BoroughProgress) -> [[GeoCoordinate]] {
+    private func outlines(for borough: MapProgress.Borough) -> [[GeoCoordinate]] {
         guard let geography = CityGeography.shared else { return [] }
         return geography.areas
             .filter { $0.boroughCode == borough.borough.code }
             .flatMap(\.rings)
     }
 }
-#endif

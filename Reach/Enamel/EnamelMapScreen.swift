@@ -21,7 +21,7 @@ struct EnamelMapScreen: View {
     /// Where you have been, against the city's own boundaries. The map
     /// shows no share of the city while what it draws and what it counts
     /// are about to part company; see `EnamelApp`.
-    var progress: ExploredProgress?
+    var progress: MapProgress?
     /// The fog's openings: the streets walked, the blocks closed and the
     /// ground opened away from any path.
     var clearing: Clearing = Clearing(openings: [])
@@ -346,8 +346,10 @@ struct EnamelMapScreen: View {
     }
 
     private var cityShare: String? {
-        guard let progress, progress.cityHexagonTotal > 0, progress.cityFraction > 0 else { return nil }
-        return Figures.percent(progress.cityFraction)
+        guard let progress, progress.openableSquareMetres > 0, progress.fraction > 0 else {
+            return nil
+        }
+        return Figures.percent(progress.fraction)
     }
 
     /// The neighbourhood the most recent new ground is in. Taken from the
@@ -357,8 +359,10 @@ struct EnamelMapScreen: View {
         guard let progress else { return nil }
         let places = progress.boroughs
             .flatMap(\.everywhere)
-            .filter { $0.hexagonsOnLastWalk > 0 }
-        guard let best = places.max(by: { $0.hexagonsOnLastWalk < $1.hexagonsOnLastWalk }) else { return nil }
+            .filter { $0.openedOnLastWalk > 0 }
+        guard let best = places.max(by: { $0.openedOnLastWalk < $1.openedOnLastWalk }) else {
+            return nil
+        }
         return best.name
     }
 

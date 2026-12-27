@@ -146,17 +146,18 @@ is drawn once however many times it was walked, so a year of the same
 commute reads as the same few streets rather than filling in as a mass.
 
 `Reach/Enamel/` is the app and ships. Two tabs are gone: the rail on the map
-is the navigation now — Map and You, with Settings behind You, carrying
-everything the old Settings and Recording tabs had between them, battery log
-included.
+is the navigation now — Map, Boro and You, with Settings behind You,
+carrying everything the old Settings and Recording tabs had between them,
+battery log included.
 
-What is **not** shown yet, on purpose: boroughs, neighborhood names and any
-percentage of the city. All of them rest on `PreviewGeography`, which divides
-a published land area by one hexagon and treats a neighborhood as a circle
-around a hand-picked point — fine for judging a layout against generated
-data, not something to show anybody as a fact about their own walking. Stage
-3 replaces it with NYC Open Data's 2020 Neighborhood Tabulation Areas and
-they come back. The borough pages are written and waiting in `Reach/Design/`.
+The percentages are real, and they are the map's own measurement. Every
+figure in the app — the share of a neighborhood, of a borough, of the city,
+the ground a walk opened, the best day — is worked out from the same squares
+the map draws, divided by the ground there would be to open if you walked
+every street and path in that place. So 100% is reachable, nothing can go
+over it, and no two numbers on a page can disagree about the same walk. The
+boundaries are NYC Open Data's 2020 Neighborhood Tabulation Areas, clipped
+to the shoreline. `docs/percentages.md` has the rules.
 
 `docs/design-directions.md` has the research notes, the three directions that
 were compared, why the painted-streets layer won over the veil, and what

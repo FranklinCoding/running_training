@@ -147,3 +147,71 @@ final class NetworkTests: XCTestCase {
         }
     }
 }
+
+/// The street map is read from the file as it is needed rather than built
+/// into memory. That must change nothing about what it says.
+final class MappedNetworkTests: XCTestCase {
+    /// An index read from a file says exactly what the counted one says.
+    ///
+    /// This is the whole safety of the change: the counting still happens,
+    /// once, and what is written down is its own answer. If these ever
+    /// disagree, a walk would be snapped differently depending on whether
+    /// the phone had been launched before.
+    func testTheWrittenIndexSaysTheSameAsTheCountedOne() throws {
+        let counted = try BundledNetwork.required()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let indexFile = directory.appendingPathComponent("index.bin")
+        try counted.indexBytes().write(to: indexFile)
+
+        var mapped = try BundledNetwork.bare()
+        XCTAssertTrue(mapped.useIndex(at: indexFile), "the written index should be readable")
+
+        // Every edge would take a while; every three hundredth is three
+        // thousand of them, spread over the whole city.
+        var checked = 0
+        for edge in stride(from: 0, to: counted.edges.count, by: 311) {
+            let e = Int32(edge)
+            XCTAssertEqual(counted.servants(of: e), mapped.servants(of: e),
+                           "sidewalks of edge \(e)")
+            XCTAssertEqual(counted.blocksAlong(e), mapped.blocksAlong(e),
+                           "blocks along edge \(e)")
+            XCTAssertEqual(counted.edges[edge].from, mapped.edges[edge].from)
+            XCTAssertEqual(counted.edges[edge].length, mapped.edges[edge].length, accuracy: 0.001)
+            XCTAssertEqual(counted.points(of: e).count, mapped.points(of: e).count)
+            checked += 1
+        }
+        for node in stride(from: 0, to: counted.nodes.count, by: 311) {
+            XCTAssertEqual(counted.outgoing(Int32(node)), mapped.outgoing(Int32(node)),
+                           "edges at node \(node)")
+        }
+        XCTAssertGreaterThan(checked, 1_000, "the check should cover the whole city")
+    }
+
+    /// And a walk snapped through the mapped index comes out the same,
+    /// including where it crosses from one part of the city to another.
+    func testAWalkIsSnappedTheSameEitherWay() throws {
+        let counted = try BundledNetwork.required()
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let indexFile = directory.appendingPathComponent("index.bin")
+        try counted.indexBytes().write(to: indexFile)
+        var mapped = try BundledNetwork.bare()
+        XCTAssertTrue(mapped.useIndex(at: indexFile))
+
+        for scenario in Scenarios.all(network: counted, seed: 0xB0DE_6A00) {
+            let fixes = scenario.samples(from: Date(timeIntervalSince1970: 1_700_000_000))
+            let a = MapMatcher(network: counted).match(fixes)
+            let b = MapMatcher(network: mapped).match(fixes)
+            XCTAssertEqual(a.count, b.count, "\(scenario.name): same number of legs")
+            for (one, two) in zip(a, b) {
+                XCTAssertEqual(one.runs.map(\.edge), two.runs.map(\.edge),
+                               "\(scenario.name): same streets, in the same order")
+            }
+        }
+    }
+}

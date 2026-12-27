@@ -94,6 +94,10 @@ final class LocationRecorder: NSObject {
         store.flush()
     }
 
+    /// The fixes recorded but not yet written down, so the map can show
+    /// the last few seconds of a walk without changing what is stored.
+    var unsaved: [LocationSample] { store.unsaved }
+
     func log(_ kind: String, _ message: String) {
         let level = UIDevice.current.batteryLevel
         store.log(kind, message, battery: level < 0 ? nil : Double(level))

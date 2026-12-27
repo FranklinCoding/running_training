@@ -293,6 +293,24 @@ enum Figures {
         return (String(format: value < 100 ? "%.2f" : "%.1f", value), symbol)
     }
 
+    /// A piece of ground in whichever unit does not round it away: "3.2
+    /// acres" for a walk, "53.7 mi²" for a borough. One phrase, because
+    /// the unit is part of the answer rather than a column heading.
+    static func ground(squareMetres: Double, uppercased: Bool = false) -> String {
+        let small = Units.isSmall(squareMetres: squareMetres)
+        let (value, symbol) = small ? Units.smallArea(squareMetres: squareMetres)
+                                    : Units.area(squareMetres: squareMetres)
+        // Acres are a coarse unit and a second decimal on them is noise;
+        // square miles need both, because a borough's share of one walk
+        // lives in the hundredths.
+        let number = String(format: small && value >= 10 ? "%.1f"
+                                  : value < 100 ? "%.2f" : "%.1f", value)
+        return "\(number) \(uppercased ? symbol : symbol.lowercased())"
+    }
+
+    /// The symbol alone, for a column of figures that share one.
+    static var areaSymbol: String { Units.area(squareMetres: 1).symbol }
+
     /// "1.9 MI NORTH-WEST".
     static func distance(metres: Double) -> String {
         let (value, symbol) = Units.distance(metres: metres)

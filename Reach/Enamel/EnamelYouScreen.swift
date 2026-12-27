@@ -20,7 +20,7 @@ struct EnamelYouScreen: View {
     /// them: it belongs behind the page about you.
     var openSettings: (() -> Void)?
     /// Where you have been, against the city's own boundaries.
-    var progress: ExploredProgress?
+    var progress: MapProgress?
     /// Tapping a borough opens its page.
     var openBorough: ((String) -> Void)?
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -35,6 +35,7 @@ struct EnamelYouScreen: View {
                 card
                 if hasWalked {
                     shareRow
+                    boroughs
                     table
                     streetNames
                 }  else {
@@ -78,6 +79,15 @@ struct EnamelYouScreen: View {
 
     // MARK: The card
 
+    /// What the map has opened, which is the figure every percentage on
+    /// every screen is built from. The stored hexagons are still how the
+    /// app counts underneath, but they measure a different, coarser thing
+    /// — one hexagon is painted the moment a walk clips its corner — so
+    /// showing both side by side would be showing two answers.
+    private var groundOpened: Double {
+        progress?.openedSquareMetres ?? summary.squareMetres
+    }
+
     /// The thing you would show someone: how much ground, how many days,
     /// and nothing that says where any of it was.
     ///
@@ -94,13 +104,13 @@ struct EnamelYouScreen: View {
                     .tracking(2.0)
                     .foregroundStyle(palette.inkOnSurfaceDim)
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(Figures.area(squareMetres: summary.squareMetres).value)
+                    Text(Figures.area(squareMetres: groundOpened).value)
                         .font(ReachFont.display(direction, size: 66))
                         .foregroundStyle(palette.inkOnSurface)
                         .lineLimit(1)
                         .fixedSize()
                         .heroNumeral()
-                    Text(Figures.area(squareMetres: summary.squareMetres).symbol)
+                    Text(Figures.area(squareMetres: groundOpened).symbol)
                         .font(ReachFont.display(direction, size: 22, relativeTo: .title2))
                         .foregroundStyle(palette.inkOnSurface.opacity(0.85))
                         .fixedSize()
@@ -113,7 +123,7 @@ struct EnamelYouScreen: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
 
-                if let first = summary.firstDay {
+                if let first = progress?.firstDay ?? summary.firstDay {
                     Text("SINCE \(first.formatted(.dateTime.month(.abbreviated).year()).uppercased())")
                         .font(ReachFont.label(direction, size: 11))
                         .tracking(1.3)
@@ -121,9 +131,11 @@ struct EnamelYouScreen: View {
                         .padding(.top, 14)
                 }
                 HStack(spacing: 18) {
-                    cardFigure(Figures.count(summary.daysWithNewGround), "DAYS OF NEW GROUND")
-                    if let best = summary.bestDay {
-                        cardFigure(Figures.count(best.hexagons), "BEST DAY")
+                    cardFigure(Figures.count(progress?.daysWithNewGround
+                                             ?? summary.daysWithNewGround),
+                               "DAYS OF NEW GROUND")
+                    if let best = progress?.bestDay {
+                        cardFigure(Figures.ground(squareMetres: best.squareMetres), "BEST DAY")
                     }
                 }
                 .padding(.top, 10)
@@ -135,15 +147,20 @@ struct EnamelYouScreen: View {
         .padding(.horizontal, 16)
         .padding(.top, 10)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(Figures.area(squareMetres: summary.squareMetres).value) square \(Units.system() == .imperial ? "miles" : "kilometres"), \(Figures.count(summary.hexagons)) hexagons")
+        .accessibilityLabel("\(Figures.area(squareMetres: groundOpened).value) square "
+                            + "\(Units.system() == .imperial ? "miles" : "kilometres") walked")
     }
 
     /// "1,208 HEXAGONS WALKED · 0.35% OF NEW YORK", with the share left
     /// off when there is nothing real to measure it against.
+    /// Hexagons are how the app counts, not something to read about: the
+    /// card says what share of the city this is, which is the thing a
+    /// number of hexagons was always standing in for.
     private var cardHexagonLine: String {
-        let hexagons = "\(Figures.count(summary.hexagons)) HEXAGONS WALKED"
-        guard let progress, progress.cityHexagonTotal > 0, progress.cityFraction > 0 else { return hexagons }
-        return "\(hexagons) · \(Figures.percent(progress.cityFraction))% OF NEW YORK"
+        guard let progress, progress.openableSquareMetres > 0, progress.fraction > 0 else {
+            return "GROUND WALKED"
+        }
+        return "\(Figures.percent(progress.fraction))% OF NEW YORK WALKED"
     }
 
     private func cardFigure(_ value: String, _ caption: String) -> some View {
@@ -202,8 +219,9 @@ struct EnamelYouScreen: View {
                     Button { openBorough?(borough.id) } label: { bar(for: borough) }
                         .buttonStyle(.plain)
                         .accessibilityElement(children: .combine)
-                        .accessibilityLabel(borough.hexagons > 0
-                            ? "\(borough.name), \(Figures.percent(borough.fraction)) percent walked, \(Figures.count(borough.hexagons)) hexagons"
+                        .accessibilityLabel(borough.openedSquareMetres > 0
+                            ? "\(borough.name), \(Figures.percent(borough.fraction)) percent "
+                              + "of its streets walked"
                             : "\(borough.name), not walked yet")
                         .accessibilityHint("Opens the borough page")
                     Rectangle().fill(palette.hairline).frame(height: 0.5)
@@ -214,8 +232,8 @@ struct EnamelYouScreen: View {
         }
     }
 
-    private func bar(for borough: ExploredProgress.BoroughProgress) -> some View {
-        let walked = borough.hexagons > 0
+    private func bar(for borough: MapProgress.Borough) -> some View {
+        let walked = borough.openedSquareMetres > 0
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(borough.name)
@@ -255,26 +273,32 @@ struct EnamelYouScreen: View {
     private var table: some View {
         VStack(spacing: 0) {
             heading("ALL TIME")
-            row("First walk", summary.firstDay.map {
+            row("First walk", (progress?.firstDay ?? summary.firstDay).map {
                 $0.formatted(.dateTime.month(.abbreviated).day().year())
             } ?? "—", numeric: false)
-            row("Days with new ground", Figures.count(summary.daysWithNewGround))
-            row("Best day", summary.bestDay.map { Figures.count($0.hexagons) } ?? "—",
-                note: summary.bestDay.map { $0.date.formatted(.dateTime.month(.abbreviated).day()) })
-            row("Hexagons", Figures.count(summary.hexagons))
-            if let progress, progress.cityHexagonTotal > 0 {
-                row("Share of New York", "\(Figures.percent(progress.cityFraction))%")
+            row("Days with new ground",
+                Figures.count(progress?.daysWithNewGround ?? summary.daysWithNewGround))
+            row("Best day",
+                progress?.bestDay.map { Figures.ground(squareMetres: $0.squareMetres) } ?? "—",
+                note: progress?.bestDay.map {
+                    $0.date.formatted(.dateTime.month(.abbreviated).day())
+                },
+                numeric: false)
+            if let progress, progress.openableSquareMetres > 0 {
+                row("Share of New York", "\(Figures.percent(progress.fraction))%")
                 // Ground that belongs to no neighbourhood — bridges,
                 // piers, the odd sliver the shoreline cut off. It is in
                 // your total and in no percentage, and saying so is
                 // better than letting the numbers quietly disagree.
-                if progress.hexagonsOutsideEveryArea > 0 {
+                let outside = progress.openedSquareMetres - progress.cityOpenedSquareMetres
+                if outside > 1_000 {
+                    let area = Figures.area(squareMetres: outside)
                     row("Bridges and the water's edge",
-                        Figures.count(progress.hexagonsOutsideEveryArea),
-                        note: "in no borough")
+                        "\(area.value) \(area.symbol.lowercased())",
+                        note: "in no borough", numeric: false)
                 }
             }
-            row("Ground covered", "\(Figures.area(squareMetres: summary.squareMetres).value) \(Figures.area(squareMetres: summary.squareMetres).symbol.lowercased())",
+            row("Ground covered", Figures.ground(squareMetres: groundOpened),
                 numeric: false)
         }
         .padding(.horizontal, 20)

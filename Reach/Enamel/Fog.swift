@@ -97,7 +97,12 @@ struct FogPaint: Equatable {
                 : UIColor(red: 1.00, green: 1.00, blue: 0.98, alpha: 1),
             rimStrength: (dark ? 0.62 : 0.16) * scale,
             strength: strength.value(dark: dark) * scale,
-            feather: 9)
+            // How far the opening fades out, in screen points. In the dark
+            // the glow is the point — it is what makes a walked street read
+            // as walked. In daylight the map inside the opening is already
+            // bright, so a wide fade only smears the edge out over the
+            // buildings on either side instead of stopping at their fronts.
+            feather: dark ? 9 : 5)
     }
 }
 
@@ -119,6 +124,9 @@ final class Clearing: Sendable, Equatable {
         /// Metres, end to end. Zero for a ring.
         var width: Double
         var isRing: Bool
+        /// A guess rather than a street: fades much further and never opens
+        /// the whole way, so it reads as "somewhere about here".
+        var isSoft: Bool = false
         var bounds: MKMapRect
     }
 
@@ -135,11 +143,14 @@ final class Clearing: Sendable, Equatable {
         shapes.reserveCapacity(openings.count)
         for opening in openings {
             switch opening {
-            case .corridor(let points, let width), .ground(let points, let width):
+            case .corridor(let points, let width), .ground(let points, let width),
+                 .unsure(let points, let width):
+                var soft = false
+                if case .unsure = opening { soft = true }
                 let mapPoints = points.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude,
                                                                               longitude: $0.longitude)) }
                 guard mapPoints.count >= 2 else { continue }
-                shapes.append(Shape(points: mapPoints, width: width, isRing: false,
+                shapes.append(Shape(points: mapPoints, width: width, isRing: false, isSoft: soft,
                                     bounds: Self.bounds(of: mapPoints, pad: width)))
             case .block(let ring):
                 let mapPoints = ring.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude,
@@ -385,17 +396,29 @@ final class FogRenderer: MKOverlayRenderer {
             // stroke. Different groups do overlap, but `.lighten` means an
             // overlap takes the stronger of the two rather than both.
             var byWidth: [Double: CGMutablePath] = [:]
+            var soft: [Double: CGMutablePath] = [:]
             for shape in shapes where !shape.isRing {
-                let width = max(1, shape.width * metresToPoints - extra * 0 + extra)
-                let path = byWidth[shape.width] ?? CGMutablePath()
+                let path = (shape.isSoft ? soft[shape.width] : byWidth[shape.width])
+                    ?? CGMutablePath()
                 path.addLines(between: shape.points.map { CGPoint(x: $0.x, y: $0.y) })
-                byWidth[shape.width] = path
-                _ = width
+                if shape.isSoft { soft[shape.width] = path } else { byWidth[shape.width] = path }
             }
             for (widthInMetres, path) in byWidth {
                 mask.setLineWidth(max(widthInMetres * metresToPoints + extra, thinnest))
                 mask.addPath(path)
                 mask.strokePath()
+            }
+            // The unsure ones: a much wider fade and never fully open, so
+            // the map says the walk was somewhere about here without
+            // picking a street and lighting it up.
+            if !soft.isEmpty {
+                let haze = min(CGFloat(alpha) * 0.68, 0.72)
+                mask.setStrokeColor(UIColor(white: haze, alpha: 1).cgColor)
+                for (widthInMetres, path) in soft {
+                    mask.setLineWidth(max(widthInMetres * metresToPoints + extra * 2.4, thinnest))
+                    mask.addPath(path)
+                    mask.strokePath()
+                }
             }
         }
 
@@ -458,6 +481,10 @@ struct SnappedWalking: Equatable, Sendable {
     /// How far has been walked along the network.
     var metresWalked: Double = 0
     var blocksFilled: Int = 0
+    /// What share of each borough, neighbourhood and park this comes to.
+    /// Worked out from the same squares as `squareMetres`, so the map and
+    /// the percentages are one measurement rather than two.
+    var progress: MapProgress? = nil
 
     static let nothing = SnappedWalking(clearing: Clearing(openings: []))
 

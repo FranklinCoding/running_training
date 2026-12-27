@@ -40,6 +40,28 @@ public enum Units {
         }
     }
 
+    private static let squareMetresPerAcre = 4046.8564224
+    private static let squareMetresPerHectare = 10_000.0
+
+    /// A small piece of ground, as a number and a symbol.
+    ///
+    /// A walk opens a few thousandths of a square mile, which prints as
+    /// "0.00" and tells you nothing. Acres and hectares are the units that
+    /// people actually use for a piece of ground this size.
+    public static func smallArea(squareMetres: Double,
+                                 locale: Locale = .current) -> (value: Double, symbol: String) {
+        switch system(for: locale) {
+        case .imperial: return (squareMetres / squareMetresPerAcre, "ACRES")
+        case .metric: return (squareMetres / squareMetresPerHectare, "HA")
+        }
+    }
+
+    /// True when a piece of ground is too small to print in square miles
+    /// or square kilometres without rounding to nothing.
+    public static func isSmall(squareMetres: Double, locale: Locale = .current) -> Bool {
+        area(squareMetres: squareMetres, locale: locale).value < 0.05
+    }
+
     // MARK: Distance
 
     /// A distance to somewhere, as a number and a symbol.

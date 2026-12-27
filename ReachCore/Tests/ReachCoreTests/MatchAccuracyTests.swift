@@ -151,6 +151,8 @@ final class MatchAccuracyTests: XCTestCase {
         var allMetres = 0.0
         var walkedMetres = 0.0
         var foundMetres = 0.0
+        var missedWhole = 0.0, missedPart = 0.0
+        var missedWholeCount = 0, missedPartCount = 0
         var walksMeasured = 0
 
         for (number, start) in starts.prefix(walks * 3).enumerated() {
@@ -158,12 +160,23 @@ final class MatchAccuracyTests: XCTestCase {
             let truth = route(from: start, metres: 500, in: network, seed: UInt64(number) &+ 1)
             guard truth.count >= 3 else { continue }
             let truthStreets = Set(truth.map { street($0, network) })
-            // How far the walk really went, measured on the streets it was
-            // built from, each counted once.
+            // How far the walk really went, folded onto its streets the
+            // same way the match is folded onto them — the stretch of each
+            // street that was actually covered, not the whole street.
+            //
+            // Counting the whole street was why the first version of this
+            // said eighteen per cent of Brooklyn was missing: a route that
+            // turns the corner halfway down a block was credited with the
+            // whole block, so the match could not reach it however right
+            // it was. Five of the streets it called "never found" were
+            // streets the walk had barely entered.
+            var truthWalk = ExploredNetwork(network: network)
+            truthWalk.add([MapMatcher.Leg(runs: truth.map {
+                MapMatcher.Run(edge: $0, from: 0, to: network.edges[Int($0)].length)
+            }, openGround: [], started: 0, ended: 0, confidence: 1)])
             var truthLengths: [Int32: Double] = [:]
-            for edge in truth {
-                let parent = street(edge, network)
-                truthLengths[parent] = network.edges[Int(parent)].length
+            for (edge, intervals) in truthWalk.walkedStretches() {
+                truthLengths[edge] = intervals.reduce(0) { $0 + ($1.to - $1.from) }
             }
             let trueLength = truthLengths.values.reduce(0, +)
             walkedMetres += trueLength
@@ -205,8 +218,29 @@ final class MatchAccuracyTests: XCTestCase {
             for (edge, metres) in foundOnStreet {
                 foundMetres += min(metres, truthLengths[edge] ?? metres)
             }
+            // Where the missing route went: whole streets the matcher
+            // never put the walk on, against streets it found but did not
+            // cover end to end. The two want different fixes, and until
+            // this was counted it was not obvious which one 18% was.
+            for (parent, length) in truthLengths {
+                let got = foundOnStreet[parent] ?? 0
+                if got <= 0.5 {
+                    missedWhole += length
+                    missedWholeCount += 1
+                } else if got < length - 1 {
+                    missedPart += length - got
+                    missedPartCount += 1
+                }
+            }
         }
 
+        print("  cuts inside walks: \(MapMatcher.cuts), of which joined up: \(MapMatcher.bridged)")
+        MapMatcher.cuts = 0; MapMatcher.bridged = 0
+        if missedWhole + missedPart > 0 {
+            print(String(format: "  missing: %.0f m on %d streets never found, "
+                         + "%.0f m on %d streets found but not covered end to end",
+                         missedWhole, missedWholeCount, missedPart, missedPartCount))
+        }
         let score = allMetres > 0 ? rightMetres / allMetres : 0
         let found = walkedMetres > 0 ? foundMetres / walkedMetres : 0
         print(String(format: "ACCURACY %@: %.1f%% of the match on the right street, "

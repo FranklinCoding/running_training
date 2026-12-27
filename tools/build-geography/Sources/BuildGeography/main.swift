@@ -1,6 +1,42 @@
 import Foundation
 import ReachCore
 
+// `--openable <Network.bin> <Geography.bin> <Openable.bin>` works out how
+// much of each borough, neighbourhood and park could ever be opened, so a
+// percentage can be a share of that rather than of its land. It is a
+// property of the street map and the city's boundaries, so it is worked
+// out here and not on anybody's phone.
+if CommandLine.arguments.count >= 5, CommandLine.arguments[1] == "--openable" {
+    let networkURL = URL(fileURLWithPath: CommandLine.arguments[2])
+    let geographyURL = URL(fileURLWithPath: CommandLine.arguments[3])
+    let outURL = URL(fileURLWithPath: CommandLine.arguments[4])
+    print("reading the street map")
+    var network = try StreetNetwork(data: Data(contentsOf: networkURL))
+    network.buildIndexIfNeeded()
+    print("reading the city")
+    let geography = try Geography(data: Data(contentsOf: geographyURL))
+    print("measuring what can be opened")
+    let totals = Openable.measure(network: network, geography: geography) { print($0) }
+
+    var out = Data()
+    func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+    out.append(contentsOf: Array("RCHO".utf8))
+    u32(1)
+    u32(UInt32(totals.count))
+    for (code, metres) in totals.sorted(by: { $0.key < $1.key }) {
+        let bytes = Array(code.utf8)
+        out.append(UInt8(bytes.count))
+        out.append(contentsOf: bytes)
+        u32(UInt32(metres.rounded()))
+    }
+    try out.write(to: outURL, options: .atomic)
+    let km = totals.values.reduce(0, +) / 1_000_000
+    print(String(format: "wrote %d places, %.1f km2 of openable ground, %d bytes",
+                 totals.count, km, out.count))
+    exit(0)
+}
+
+
 // Turns NYC Open Data's 2020 Neighborhood Tabulation Areas into the one file
 // the app bundles: which hexagon belongs to which area, how many hexagons each
 // area holds, and an outline to draw it with.

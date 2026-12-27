@@ -70,10 +70,28 @@ was walked, and how much of the route that was really walked was found.
 
 | | on the right street | route found |
 |---|---|---|
-| Brooklyn, 8 m drift | 95.2% | 82.0% |
-| Brooklyn, 5 m drift | 95.3% | 82.9% |
-| Brooklyn, 30 m drift | 61.0% | 70.8% |
-| Midtown, 22 m drift | 55.2% | 61.2% |
+| Brooklyn, 8 m drift | 95.2% | 82.3% |
+| Brooklyn, 5 m drift | 95.3% | 83.4% |
+| Brooklyn, 30 m drift | 59.1% | 72.4% |
+| Midtown, 22 m drift | 56.7% | 64.9% |
+
+### Where the missing route goes
+
+Worth saying plainly, because the obvious guess was wrong. In Brooklyn the
+matcher does not lose its way: it cuts the route and starts again zero
+times in eleven walks, and only five per cent of what it paints is on a
+street that was not walked. The match is simply shorter than the walk —
+about 250 m of it on five whole streets the walk went down and the match
+placed nowhere, and about 100 m in ends that stop short of the corner.
+
+The cutting-and-restarting that does happen is in Midtown, and the holes
+it left are now filled: where the matcher picks the route up again within
+a few seconds and there is a way along the streets from one side to the
+other, short enough to have been walked in the time, the gap is joined.
+A subway ride can never be joined this way, because the walk was already
+split into separate legs at every gap in time and every jump too far to
+have been walked, so the two sides of a train journey never meet here.
+That alone moved Midtown's route-found from 61% to 65%.
 
 And the hard cases, each built on purpose:
 
@@ -154,6 +172,58 @@ Overlaps are counted once, on a five metre grid.
 Mileage is counted the same way the map is drawn — a street and both its
 sidewalks are one street, not three. Counting the raw matched edges instead
 said 372 km for a year of test walks where the map showed 178 km of street.
+
+## Memory
+
+The street map is forty-three megabytes of tables that a walk reads a few
+hundred bytes of. Read into Swift arrays it came to eighty-six megabytes,
+all of it dirty, all of it built at launch whether or not anybody looked at
+Queens that day, and none of it something the system could take back when
+it needed room — so an app woken in the background to write down one fix
+was an app holding the whole city, and the first one iOS would close.
+
+It is now mapped rather than read. The file is the memory: a page arrives
+when something reads that part of the city, and the system may drop any
+page whenever it likes, because it can always get it again from the bundle.
+That is "only what is on screen" at the finest grain there is, and it needs
+no tiles and no decision about what counts as nearby — the walk decides by
+walking. Snapping is unchanged by it, including where a walk crosses from
+one part of the city to the next; a test lays the same walks down both ways
+and checks that every leg comes out on the same streets in the same order.
+
+The index over the tables — which edges touch which junction, which
+sidewalks belong to which street, what is near a point — is thirty
+megabytes of counting over a million edges. Shipped in the app it would be
+thirty megabytes of download for everybody for ever; worked out at every
+launch it is seconds of waiting and thirty megabytes of memory for the
+session. It is worked out once on the phone, written to Application
+Support, and mapped ever after. Losing it costs a few seconds, once.
+
+Going off screen gives all of it back: the street map, the drawn shapes,
+the cache in memory. Recording never touches any of it.
+
+Measured in an optimised build, on a simulator, as physical footprint —
+which is what iOS uses when it decides what to close:
+
+| | d3e0a7d | now |
+|---|---|---|
+| first launch | 88.4 MB | 78.7 MB |
+| map open | 89.0 MB | 79.4 MB |
+| in the background | 96.1 MB | 68.1 MB |
+
+The whole street map, the fog and the snapping cost less than nothing
+against a version that has none of them, because what they added is clean
+and droppable and what they paid for is everything the app now gives back
+when it leaves the screen.
+
+To check it on a phone: run the app from Xcode and watch the memory gauge
+in the debug navigator; open the map, then press the home gesture and
+watch it fall. For a number rather than a graph, Debug ▸ Attach to
+Process, then Instruments' Allocations template, or `footprint -p <pid>`
+over a connected device in Terminal. The figure that matters is "physical
+footprint", not "resident size" — resident size counts the mapped file's
+clean pages and reads about four times higher for no reason that affects
+anything.
 
 ## While a walk is happening
 

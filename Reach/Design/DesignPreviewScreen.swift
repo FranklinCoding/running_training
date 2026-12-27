@@ -196,7 +196,7 @@ struct DesignScreenHost: View {
         return nil
     }
 
-    private var progress: ExploredProgress.BoroughProgress? {
+    private var progress: MapProgress.Borough? {
         boroughID.flatMap { data.borough($0) }
     }
 
@@ -281,7 +281,7 @@ struct DesignScreenHost: View {
         case (.enamel, .you):
             EnamelYouScreen(section: $railSection, summary: data.summary,
                             openSettings: { showingSettings = true },
-                            progress: data.progress)
+                            progress: data.mapProgress)
         case (.enamel, .settings):
             settings
         case (.enamel, .onboarding):

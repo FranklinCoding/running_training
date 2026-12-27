@@ -36,7 +36,11 @@ struct EnamelApp: View {
     /// being what the map draws. Showing a borough percentage now would
     /// mean showing a number the map no longer agrees with. The borough
     /// pages are written and waiting behind the design preview.
-    @State private var progress: ExploredProgress?
+    /// Gone: the figures used to be counted from the stored hexagons, and
+    /// now they are measured from the ground the map actually opens. They
+    /// arrive with the snapping, in `snapped.progress`, so that the
+    /// percentages and the picture are one answer rather than two that
+    /// have to be kept in step.
 
     /// The walking, laid onto the streets it was walked on, and the fog
     /// lifted from it. Built in the background from the recorded fixes,
@@ -49,7 +53,9 @@ struct EnamelApp: View {
     @State private var shownDataset: String?
     /// Decides when the snapper runs and whose answers are kept.
     @State private var queue = SnapQueue()
-    @State private var snapper: SnappedStore?
+    /// Holds the street map and the snapping between updates, off the
+    /// main thread.
+    @State private var engine = SnapEngine()
     /// Ticks while the app is on screen and recording, so the map follows
     /// the walk by the clock and not only when a new hexagon is reached.
     /// On streets already walked there is no new hexagon for an hour.
@@ -109,13 +115,27 @@ struct EnamelApp: View {
                     try? await Task.sleep(for: .seconds(4))
                     guard !Task.isCancelled else { return }
                     liveTick += 1
-                    // Anything the recorder is still holding goes into the
-                    // store first, or the last few seconds of the walk are
-                    // not there to be snapped. This is the recorder's own
-                    // method and writes nothing new.
-                    recorder.flush()
+                    // The fixes the recorder is still holding are read
+                    // where they are, not written out first. Flushing here
+                    // saved a batch of a handful of points every four
+                    // seconds for as long as the map was open, so the same
+                    // walk was stored differently depending on whether
+                    // anybody was watching it.
                     await snapInBackground()
                 }
+            }
+            // Off screen, everything the map needed goes. iOS keeps
+            // waking this app to write down a fix, and an app sitting on a
+            // forty-three megabyte street map and a few thousand drawn
+            // shapes it is not drawing is an app iOS closes first — which,
+            // for a walking app, means losing the rest of the walk. All of
+            // it is read back or worked out again in a few seconds.
+            .task(id: scenePhase == .background) {
+                guard scenePhase == .background else { return }
+                clearing = Clearing(openings: [])
+                snapped = .nothing
+                shownDataset = nil
+                await engine.release()
             }
             #if DEBUG
             .task(id: "\(fogStrength)-\(showsRawTrack)") {
@@ -132,6 +152,14 @@ struct EnamelApp: View {
                 openedFromLaunch = true
                 switch UserDefaults.standard.string(forKey: "openSection") {
                 case "you": section = .you
+                case "boroughs":
+                    section = .boroughs
+                    // So a screenshot can be taken of a particular borough
+                    // page on a simulator, which is nowhere near New York
+                    // and would otherwise only ever show the chooser.
+                    if let named = UserDefaults.standard.string(forKey: "borough") {
+                        chosenBorough = named
+                    }
                 case "settings": showingSettings = true
                 default: break
                 }
@@ -170,7 +198,6 @@ struct EnamelApp: View {
             let built = ExploredSummary.buildWithProgress(from: testMode.store.context,
                                                           geography: geography)
             summary = built.summary
-            progress = built.progress
             shownCells = ExploredSummary.cells(from: testMode.store.context)
             // Rebuilt, not reloaded, whenever the test store's contents
             // change: clearing it replaces the store object, so a model
@@ -188,7 +215,6 @@ struct EnamelApp: View {
         #endif
         let built = ExploredSummary.buildWithProgress(from: context, geography: geography)
         summary = built.summary
-        progress = built.progress
         shownCells = ExploredSummary.cells(from: context)
     }
 
@@ -205,15 +231,28 @@ struct EnamelApp: View {
                             snapped: snapped,
                             fogStrength: shownFogStrength,
                             showsRawTrack: shownRawTrack)
+        case .boroughs:
+            EnamelBoroughHost(section: $section,
+                              progress: snapped.progress,
+                              chosen: $chosenBorough,
+                              here: here,
+                              cells: shownCells,
+                              routes: shownRoutes)
         case .you:
             EnamelYouScreen(section: $section,
                             summary: summary,
-                            openSettings: { showingSettings = true })
+                            openSettings: { showingSettings = true },
+                            progress: snapped.progress,
+                            openBorough: { chosenBorough = $0; section = .boroughs })
         }
     }
 
     /// The explored cells behind whichever dataset is on screen.
     @State private var shownCells: [H3Cell] = []
+    /// A borough you picked yourself, which stands until you ask for the
+    /// five again. Nil means "wherever I am".
+    @State private var chosenBorough: String?
+    @State private var here = CurrentBorough()
 
     private var shownFogStrength: FogPaint.Strength {
         #if DEBUG
@@ -255,51 +294,25 @@ struct EnamelApp: View {
         let name = "Snapped.bin"
         #endif
 
-        // Whether there is already something on the map for this data. If
-        // there is not — a cold launch, or test mode just changed — the
-        // result has to be built even when no new fix has arrived, because
-        // otherwise the map stays empty with a perfectly good answer
-        // sitting in the cache. `snapped` is not an optional, so asking
-        // whether it is nil is always yes, which is how a cold launch came
-        // to show no walking at all.
-        let haveResult = shownDataset == runningFor
-        let result = await Task.detached(priority: .userInitiated) { () -> SnappedWalking? in
-            guard let network = CityNetwork.load() else { return nil }
-            let store = await SnappedStore(network: network,
-                                           directory: URL.applicationSupportDirectory,
-                                           name: name)
-            guard let store else { return nil }
-            let mark = await Self.fingerprint(of: context)
-            store.reconcile(with: mark, networkSize: CityNetwork.size)
-            let since = store.start(networkSize: CityNetwork.size)
-            // Fetched on the main actor because that is where SwiftData
-            // lives, but only the payloads cross over — bytes, not objects
-            // — and the decoding happens here, off the main thread. A year
-            // of walking is fifty thousand fixes, and unpacking those where
-            // the map is drawn is a visible stutter every few seconds.
-            let payloads = await Self.payloads(from: context, since: since)
-            var samples: [LocationSample] = []
-            for payload in payloads {
-                samples.append(contentsOf: (try? PointCodec.decode(payload)) ?? [])
-            }
-            // If nothing has arrived since last time, the answer is the
-            // one already on screen, and building it again would be work
-            // for nothing — which, every four seconds for a whole walk, is
-            // a measurable part of somebody's battery.
-            let changed = store.add(samples, since: since, networkSize: CityNetwork.size,
-                                    fingerprint: mark)
-            guard changed || !haveResult else { return nil }
-            let openings = store.explored.openings()
-            return SnappedWalking(clearing: Clearing(openings: openings),
-                                  squareMetres: store.explored.squareMetres,
-                                  metresWalked: store.explored.metresWalked,
-                                  blocksFilled: store.explored.blocksFilled)
-        }.value
+        let result = await engine.walking(
+            for: runningFor, name: name,
+            mark: { await Self.fingerprint(of: context) },
+            fixes: { since in
+                // Fetched on the main actor because that is where SwiftData
+                // lives, but only bytes and values cross over, never a
+                // SwiftData object, and the decoding happens in the engine.
+                // A year of walking is fifty thousand fixes, and unpacking
+                // those where the map is drawn is a visible stutter.
+                let payloads = await Self.payloads(from: context, since: since)
+                let unsaved = await Self.unsaved(from: recorder, since: since)
+                return (payloads, unsaved)
+            })
 
         // If the data changed underneath — test mode switched on or off, a
         // preset rebuilt — this answer is about a store nobody is looking
         // at any more.
-        if queue.accepts(dataset: runningFor, now: dataset), let result {
+        if queue.accepts(dataset: runningFor, now: dataset), let result,
+           scenePhase != .background {
             clearing = result.clearing
             snapped = result
             shownDataset = runningFor
@@ -335,6 +348,13 @@ struct EnamelApp: View {
             predicate: #Predicate { $0.end > since },
             sortBy: [SortDescriptor(\.start)])
         return ((try? context.fetch(descriptor)) ?? []).map(\.payload)
+    }
+
+    /// What the recorder is still holding, after a date. A read: nothing
+    /// is written, so having the map open does not change the record.
+    @MainActor
+    private static func unsaved(from recorder: LocationRecorder, since: Date) -> [LocationSample] {
+        recorder.unsaved.filter { $0.timestamp > since.timeIntervalSince1970 }
     }
 
     /// Every recorded fix after a date, decoded. A read and nothing else.
