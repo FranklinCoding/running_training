@@ -23,6 +23,26 @@ actor SnapEngine {
     /// answered with it rather than with nothing.
     private var shown: SnappedWalking?
 
+    /// Works out a route for each gap, while the network is already
+    /// mapped here.
+    ///
+    /// It lives in this file rather than with the rest of the gap code
+    /// because this is where the street network's lifetime is managed:
+    /// loading it anywhere else is how an app that is supposed to have
+    /// given its memory back ends up holding the whole city again. Only
+    /// values cross the boundary — the storing happens on the main actor,
+    /// where SwiftData is.
+    nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
+        -> [(id: String, guess: RouteGuess, metres: Double)] {
+        guard !pending.isEmpty, let network = CityNetwork.load() else { return [] }
+        let guesser = RouteGuesser(network: network)
+        return pending.map { item in
+            let guess = guesser.guess(item.gap, witness: item.witness)
+            let metres = guess.routes.first.map { guesser.length(of: $0) } ?? 0
+            return (item.id, guess, metres)
+        }
+    }
+
     /// What the map needs, or nil if nothing has changed since last time.
     ///
     /// `fixes` and `mark` are the caller's, and run wherever the caller

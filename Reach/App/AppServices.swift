@@ -8,6 +8,8 @@ final class AppServices {
     static let shared = AppServices()
 
     let container: ModelContainer
+    /// What is known about the stretches nothing was recorded for.
+    let gaps: GapKeeper
     let store: RecordingStore
     let coverage: CoverageModel
     let permissions: Permissions
@@ -23,11 +25,12 @@ final class AppServices {
             // Stored in Application Support with iOS's default file protection
             // (readable after first unlock, so background recording can write to it).
             // Included in the user's iCloud/Finder device backups like other app data.
-            container = try ModelContainer(for: PointBatch.self, ExploredCell.self, RecorderLogEntry.self)
+            container = try ModelContainer(for: PointBatch.self, ExploredCell.self, RecorderLogEntry.self, GapRecord.self)
         } catch {
             fatalError("Could not open the Reach database: \(error)")
         }
         store = RecordingStore(context: container.mainContext)
+        gaps = GapKeeper(store: store)
         coverage = CoverageModel(cells: store.allCells())
         permissions = Permissions()
         recorder = LocationRecorder(store: store, coverage: coverage)

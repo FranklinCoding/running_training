@@ -37,7 +37,7 @@ enum RealHistory {
     static func container() -> ModelContainer? {
         if let opened { return opened }
         guard exists else { return nil }
-        let schema = Schema([PointBatch.self, ExploredCell.self, RecorderLogEntry.self])
+        let schema = Schema([PointBatch.self, ExploredCell.self, RecorderLogEntry.self, GapRecord.self])
         do {
             let made = try ModelContainer(
                 for: schema,

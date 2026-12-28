@@ -32,6 +32,8 @@ struct EnamelSettingsScreen: View {
     /// What the Version row is for, besides saying the version. Debug only.
     var tapVersion: (() -> Void)?
     /// The way into test mode, once it is unlocked. Debug only.
+    /// What part of the map is a guess rather than a recording.
+    var guessedGround: AnyView?
     var testMode: AnyView?
     /// Today's raw track, as the Recording tab showed it.
     var todaysTrack: AnyView?
@@ -83,6 +85,9 @@ struct EnamelSettingsScreen: View {
                     line("Distance", Figures.distance(metres: metresToday))
                     line("Hexagons, all time", Figures.count(hexagons))
                     if let todaysTrack { todaysTrack }
+                }
+                if let guessedGround {
+                    group("FILLED-IN GAPS") { guessedGround }
                 }
                 group("DIAGNOSTICS") {
                     if log.isEmpty {

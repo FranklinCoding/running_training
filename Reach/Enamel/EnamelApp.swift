@@ -106,10 +106,20 @@ struct EnamelApp: View {
                 // moment the app can least afford to be holding them.
                 guard scenePhase != .background else { return }
                 recount()
+                // Before anything slow: copy what the phone remembers
+                // about the gaps. iOS forgets after about a week, so this
+                // is the one piece of work that cannot wait for a better
+                // moment. It needs no network and no map.
+                await AppServices.shared.gaps.keepWhatIsStillRemembered()
                 // Then the slow half: laying the walking onto the streets.
                 // The figures are up before it starts, and the map fills
                 // in when it arrives.
                 await snapInBackground()
+                // And last, because nobody is waiting for it: work out
+                // what the kept evidence says about each gap. The snapping
+                // engine does the part that needs the street network,
+                // because it is the only thing that should ever hold it.
+                await EnamelSettingsHost.decideTheGaps()
             }
             // While a walk is happening and the app is being looked at, the
             // map keeps up with it by the clock. New ground alone is not
@@ -487,6 +497,7 @@ struct EnamelSettingsHost: View {
                 ? nil : { permissions.requestLocation() },
             close: close,
             tapVersion: tapVersion,
+            guessedGround: guessedGroundRow,
             testMode: testModeRow,
             todaysTrack: trackRow)
     }
@@ -559,6 +570,33 @@ struct EnamelSettingsHost: View {
         codeWasWrong = false
         askingForCode = true
         #endif
+    }
+
+    /// Hands the pending gaps to the engine that holds the network, and
+    /// stores what comes back.
+    @MainActor
+    static func decideTheGaps(all: Bool = false) async {
+        let gaps = AppServices.shared.gaps
+        let waiting = gaps.pending(all: all)
+        guard !waiting.isEmpty else { return }
+        // Off the main actor: it maps the street network and walks it.
+        let decided = await Task.detached { SnapEngine.guesses(for: waiting) }.value
+        gaps.record(decided)
+    }
+
+    /// How much of what you are looking at was never actually recorded.
+    /// Anybody reading a map of their own life is owed this figure.
+    private var guessedGroundRow: AnyView? {
+        let gaps = AppServices.shared.gaps
+        guard gaps.kept > 0 else { return nil }
+        return AnyView(VStack(spacing: 0) {
+            SettingsRowButton(name: "Guessed",
+                              value: gaps.describedBriefly(walkedMetres: today.metres)) {}
+                .disabled(true)
+            SettingsRowButton(name: "Work them out again", value: "rebuild") {
+                Task { await Self.decideTheGaps(all: true) }
+            }
+        })
     }
 
     private var testModeRow: AnyView? {

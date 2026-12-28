@@ -60,3 +60,59 @@ final class RecorderLogEntry {
         self.battery = battery
     }
 }
+
+/// What was found out about one stretch where nothing was recorded.
+///
+/// Two separate things, kept apart on purpose. The **witness** is what
+/// the phone remembered — steps, distance, what Core Motion called it —
+/// and it is evidence: copied out of iOS before its seven days run out,
+/// never changed afterwards. The **verdict** is what Reach made of that
+/// evidence, and it is an opinion: it can be thrown away and worked out
+/// again whenever the guessing gets better, because the witness survives.
+///
+/// Neither touches the recorded fixes. A gap stays a gap in the stored
+/// track whatever is decided about it.
+@Model
+final class GapRecord {
+    /// Start and end seconds, so re-reading the fixes finds the same gap.
+    @Attribute(.unique) var id: String
+    var start: Date
+    var end: Date
+    /// A JSON `GapWitness`. The evidence, and the whole reason this
+    /// model had to exist before the walk was a week old.
+    var witness: Data
+    /// A `RouteGuess.Verdict`, or nil if nothing has been decided yet.
+    var verdict: String?
+    var reason: String?
+    /// JSON `[[Int32]]`: one route when filled, several when unsure.
+    var routes: Data?
+    /// How long the filled route is, in metres. Nil unless filled.
+    var metres: Double?
+    var decidedAt: Date?
+
+    init(id: String, start: Date, end: Date, witness: Data) {
+        self.id = id
+        self.start = start
+        self.end = end
+        self.witness = witness
+    }
+
+    func reading() -> GapWitness? {
+        try? JSONDecoder().decode(GapWitness.self, from: witness)
+    }
+
+    func guessedRoutes() -> [[Int32]] {
+        guard let routes else { return [] }
+        return (try? JSONDecoder().decode([[Int32]].self, from: routes)) ?? []
+    }
+
+    /// Throws the opinion away and keeps the evidence, so it can be
+    /// decided again by a better guesser.
+    func forgetTheVerdict() {
+        verdict = nil
+        reason = nil
+        routes = nil
+        metres = nil
+        decidedAt = nil
+    }
+}
