@@ -10,6 +10,17 @@ final class MotionMonitor {
 
     static var isAvailable: Bool { CMMotionActivityManager.isActivityAvailable() }
 
+    /// Whether Core Motion can actually be asked: the hardware is there
+    /// and permission has not been refused. "Not determined" counts as
+    /// usable — asking is what prompts for it.
+    static var isUsable: Bool {
+        guard isAvailable else { return false }
+        switch CMMotionActivityManager.authorizationStatus() {
+        case .denied, .restricted: return false
+        default: return true
+        }
+    }
+
     func start(_ handler: @escaping @MainActor (MotionKind, _ confident: Bool, Date) -> Void) {
         guard Self.isAvailable, !running else { return }
         switch CMMotionActivityManager.authorizationStatus() {

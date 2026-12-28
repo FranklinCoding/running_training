@@ -48,7 +48,15 @@ final class LocationRecorder: NSObject {
     @ObservationIgnored private let geofence = GeofenceWatcher()
     @ObservationIgnored private let store: RecordingStore
     @ObservationIgnored private let coverage: CoverageModel
-    @ObservationIgnored private var policy = TrackingPolicy()
+    @ObservationIgnored private var policy = {
+        var configuration = TrackingPolicy.Configuration()
+        // Told the truth from the start. The policy leans on Core Motion
+        // to decide whether silence means standing still, and if it
+        // believes Core Motion is there when it is not, it waits for an
+        // answer that never comes instead of falling back to the timeout.
+        configuration.motionAvailable = MotionMonitor.isUsable
+        return TrackingPolicy(configuration: configuration)
+    }()
     @ObservationIgnored private var filter = PointFilter()
     @ObservationIgnored private var thinner = FixThinner()
     @ObservationIgnored private var tracer = CoverageTracer()
@@ -88,6 +96,9 @@ final class LocationRecorder: NSObject {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.isRunning else { return }
+                    // Coming back is when a permission change from Settings
+                    // becomes visible, because changing it sent us away.
+                    self.checkMotionAvailability()
                     self.log("app", "\(message) — \(self.describeState())")
                 }
             }
@@ -365,8 +376,37 @@ final class LocationRecorder: NSObject {
     /// Debug only: compare Best, 10 m and 100 m on a real pavement.
     var walkingAccuracy: LocationAccuracy { policy.configuration.walkingAccuracy }
 
+    /// Whether the chosen walking accuracy is too coarse for anything
+    /// stored to mean much. At that point the trial can still answer the
+    /// battery question, which is the one it was built for.
+    var batteryTrialOnly: Bool {
+        switch policy.configuration.walkingAccuracy {
+        case .best: return false
+        case .metres(let m): return m > filter.configuration.maxHorizontalAccuracy
+        }
+    }
+
+    /// Permission for Motion & Fitness lives in Settings and people
+    /// change it, sometimes mid-walk.
+    func checkMotionAvailability() {
+        let usable = MotionMonitor.isUsable
+        guard usable != policy.configuration.motionAvailable else { return }
+        policy.motionBecame(available: usable)
+        store.log("motion", usable
+                  ? "Core Motion is available again"
+                  : "Core Motion cannot be asked — falling back to timeouts",
+                  battery: nil)
+    }
+
     func useWalkingAccuracy(_ accuracy: LocationAccuracy) {
         for action in policy.useWalkingAccuracy(accuracy) { perform(action) }
+        if batteryTrialOnly {
+            log("trial", "Walking accuracy \(accuracy.describedBriefly) is coarser than the "
+                + "\(Int(filter.configuration.maxHorizontalAccuracy)) m filter — "
+                + "measuring battery only, storing nothing")
+        } else {
+            log("trial", "Walking accuracy \(accuracy.describedBriefly)")
+        }
         log("trial", "Walking accuracy set to \(accuracy.describedBriefly)")
         trial.restart(battery: UIDevice.current.batteryLevel)
     }
@@ -394,7 +434,19 @@ final class LocationRecorder: NSObject {
             let sample = LocationSample(location)
             switch policy.mode {
             case .moving:
-                record(sample)
+                // A coarse-accuracy trial measures battery, not route.
+                // PointFilter throws away anything worse than fifty
+                // metres, so asking iOS for hundred-metre fixes and then
+                // storing the survivors would record almost nothing and
+                // call it a comparison. The fixes still arrive and still
+                // drive the policy; they are simply not painted on the
+                // map, so the trial costs no data.
+                if batteryTrialOnly {
+                    lastSample = sample
+                    tally.coarse += 1
+                } else {
+                    record(sample)
+                }
                 handle(.location(sample))
             case .resting:
                 // A hundred-metre fix is worth having as proof the updates
@@ -535,11 +587,15 @@ private struct FixTally {
     var teleport = 0
     var thinned = 0
     var resting = 0
+    /// Arrived during a coarse-accuracy battery trial, so deliberately
+    /// not stored.
+    var coarse = 0
 
     func summary(over seconds: TimeInterval) -> String {
         var parts = ["\(received) in \(Int(seconds / 60))m", "\(saved) saved"]
         if thinned > 0 { parts.append("\(thinned) too close") }
         if resting > 0 { parts.append("\(resting) while resting") }
+        if coarse > 0 { parts.append("\(coarse) in a battery trial, not stored") }
         if vague > 0 { parts.append("\(vague) vague") }
         if tooSoon > 0 { parts.append("\(tooSoon) too soon") }
         if teleport > 0 { parts.append("\(teleport) teleport") }

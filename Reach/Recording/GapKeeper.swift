@@ -50,22 +50,55 @@ final class GapKeeper {
 
         let gaps = GapFinder.gaps(in: samples).filter { MotionWitness.stillRemembered($0) }
         guard !gaps.isEmpty else { return }
-        let known = Set(existing().map(\.id))
+        let known = Dictionary(existing().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
-        var added = 0
-        for gap in gaps where !known.contains(gap.id) {
-            let reading = await witness.witness(for: gap)
+        var added = 0, retried = 0, failed = 0
+        for gap in gaps {
+            let record = known[gap.id]
+            // Already answered: leave it alone forever. Only a gap nobody
+            // could answer about is worth asking again, and only while
+            // iOS still has the history to answer from.
+            if let record, record.answered { continue }
+            let answer = await witness.witness(for: gap)
+            let reading: GapWitness
+            let answered: Bool
+            switch answer {
+            case .answered(let w):
+                reading = w
+                answered = true
+            case .couldNotAsk(let w):
+                reading = w
+                answered = false
+                failed += 1
+            }
             guard let data = try? JSONEncoder().encode(reading) else { continue }
-            context.insert(GapRecord(id: gap.id,
-                                     start: Date(timeIntervalSince1970: gap.start),
-                                     end: Date(timeIntervalSince1970: gap.end),
-                                     witness: data))
-            added += 1
+            if let record {
+                record.witness = data
+                record.answered = answered
+                record.attempts += 1
+                if answered { retried += 1 }
+            } else {
+                let fresh = GapRecord(id: gap.id,
+                                      start: Date(timeIntervalSince1970: gap.start),
+                                      end: Date(timeIntervalSince1970: gap.end),
+                                      witness: data)
+                fresh.answered = answered
+                fresh.attempts = 1
+                context.insert(fresh)
+                added += 1
+            }
         }
-        if added > 0 {
+        if added > 0 || retried > 0 {
             store.save()
-            store.log("gaps", "Kept what the phone remembers about \(added) gap"
-                      + (added == 1 ? "" : "s"), battery: nil)
+            var said = "Kept what the phone remembers about \(added) gap"
+                + (added == 1 ? "" : "s")
+            if retried > 0 { said += ", and got an answer at last for \(retried)" }
+            store.log("gaps", said, battery: nil)
+        }
+        if failed > 0 {
+            store.save()
+            store.log("gaps", "Could not ask about \(failed) gap"
+                      + (failed == 1 ? "" : "s") + " — will try again", battery: nil)
         }
         refreshCounts()
     }
@@ -81,7 +114,7 @@ final class GapKeeper {
         var waiting: [(String, Gap, GapWitness)] = []
         for record in existing() {
             if all { record.forgetTheVerdict() }
-            guard record.verdict == nil else { continue }
+            guard record.verdict == nil, record.answered else { continue }
             guard let gap = byID[record.id], let reading = record.reading() else { continue }
             waiting.append((record.id, gap, reading))
         }
@@ -89,7 +122,8 @@ final class GapKeeper {
     }
 
     /// Writes down what was decided. The evidence is not touched.
-    func record(_ decisions: [(id: String, guess: RouteGuess, metres: Double)]) {
+    func record(_ decisions: [(id: String, guess: RouteGuess, metres: Double,
+                               shape: [GeoCoordinate])]) {
         guard !decisions.isEmpty else { return }
         let byID = Dictionary(existing().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for decision in decisions {
@@ -102,6 +136,11 @@ final class GapKeeper {
             }
             if decision.guess.verdict == .filled {
                 record.metres = decision.metres
+            }
+            // Kept whatever the verdict, so that turning drawing on shows
+            // the soft areas too without re-running every guess.
+            if !decision.shape.isEmpty, decision.guess.verdict != .left {
+                record.shape = try? JSONEncoder().encode(decision.shape)
             }
         }
         store.save()
@@ -128,6 +167,25 @@ final class GapKeeper {
 
     /// What to say in Settings. Deliberately plain: somebody looking at a
     /// map wants to know how much of it is a guess.
+    /// The lines to draw: filled ones to paint like any other walking,
+    /// unsure ones to show soft. Nothing here is counted — a guessed route
+    /// never becomes a stored fix, so percentages, mileage and blocks
+    /// cannot see it at all. That is the whole reason it is kept over
+    /// here instead of being written into the track.
+    func linesToDraw() -> (filled: [[GeoCoordinate]], unsure: [[GeoCoordinate]]) {
+        guard GapDrawing.isOn else { return ([], []) }
+        var filled: [[GeoCoordinate]] = [], unsure: [[GeoCoordinate]] = []
+        for record in existing() {
+            guard let shape = record.drawnShape(), shape.count > 1 else { continue }
+            switch record.verdict {
+            case RouteGuess.Verdict.filled.rawValue: filled.append(shape)
+            case RouteGuess.Verdict.unsure.rawValue: unsure.append(shape)
+            default: break
+            }
+        }
+        return (filled, unsure)
+    }
+
     func describedBriefly(walkedMetres: Double) -> String {
         guard kept > 0 else { return "None" }
         guard filled > 0 else { return "\(kept) gaps, none filled in" }

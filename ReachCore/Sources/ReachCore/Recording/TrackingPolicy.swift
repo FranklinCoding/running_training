@@ -135,9 +135,21 @@ public struct TrackingPolicy: Sendable {
         public var geofenceRadius: Double = 150
         /// A significant-change fix closer than this to the anchor is just noise.
         public var wakeDistance: Double = 250
-        /// Whether Core Motion can be asked at all. False means no activity
-        /// updates and no history: fall back to timeouts.
+        /// Whether Core Motion can be asked at all: the hardware is there
+        /// and permission was given. False means no activity updates and
+        /// no history, so the timeouts have to stand in. Set from the real
+        /// state by the recorder, and updated when permission changes —
+        /// it defaulted to true and was never set, so a phone with Motion
+        /// & Fitness switched off was treated as one that simply had
+        /// nothing to report.
         public var motionAvailable: Bool = true
+        /// How many fixes in a row must agree that you have left before
+        /// resting gives way to full GPS. One is not enough: indoors, a
+        /// hundred-metre fix wanders by more than that all night.
+        public var fixesToLeave: Int = 3
+        /// A fix only counts as "somewhere else" if it is further away
+        /// than its own error allows for.
+        public var leavingMargin: Double = 25
 
         public var walkingAccuracy: LocationAccuracy = .best
         public var vehicleAccuracy: LocationAccuracy = .metres(10)
@@ -181,11 +193,19 @@ public struct TrackingPolicy: Sendable {
     private var lastKickAt: Double = -.greatestFiniteMagnitude
     private var stallInterval: Double
     private var awaitingStillness = false
+    /// Fixes in a row, while resting, that put us away from the anchor.
+    private var leavingFor = 0
 
     public init(configuration: Configuration = .init()) {
         self.configuration = configuration
         self.stallInterval = configuration.stallTimeout
         self.accuracy = configuration.walkingAccuracy
+    }
+
+    /// Core Motion's availability can change while the app runs — the
+    /// permission is in Settings and people change it.
+    public mutating func motionBecame(available: Bool) {
+        configuration.motionAvailable = available
     }
 
     /// Change how hard the phone works for a walk, mid-walk. Debug only in
@@ -275,14 +295,31 @@ public struct TrackingPolicy: Sendable {
         // so go straight to full accuracy. This is the street-level
         // recovery after a tunnel, and it must not wait for a timer.
         if case .resting(let anchor) = mode {
-            let wandered = anchor.map { Geo.distance($0, sample.coordinate) > configuration.dwellRadius } ?? true
-            if wandered {
+            // Leaving has to be shown, not merely suggested. While resting
+            // the fixes are good to a hundred metres, and indoors they
+            // wander: a single fix fifty metres off is the commonest thing
+            // a phone on a bedside table does all night, and acting on one
+            // would turn full GPS on until morning.
+            guard let anchor else {
+                // No anchor at all, so there is nothing to be away from.
+                // One good fix is all there is to go on.
+                guard sample.horizontalAccuracy <= configuration.dwellRadius else { return [] }
                 movedAt = sample.timestamp
                 var actions = enterMoving(at: sample.timestamp)
                 actions.append(.breakTrace)
                 return actions
             }
-            return []
+            let away = Geo.distance(anchor, sample.coordinate)
+            // Further off than the fix's own error can account for.
+            let convincing = away > configuration.dwellRadius
+                + max(0, sample.horizontalAccuracy)
+                + configuration.leavingMargin
+            leavingFor = convincing ? leavingFor + 1 : 0
+            guard leavingFor >= configuration.fixesToLeave else { return [] }
+            movedAt = sample.timestamp
+            var actions = enterMoving(at: sample.timestamp)
+            actions.append(.breakTrace)
+            return actions
         }
 
         updateDwell(with: sample)
@@ -412,6 +449,7 @@ public struct TrackingPolicy: Sendable {
         isStalled = false
         restarts = 0
         awaitingStillness = false
+        leavingFor = 0
         accuracy = configuration.accuracy(for: profile)
         // Resting never stopped the updates, so they do not need starting
         // again — but the accuracy does need putting back.
@@ -424,6 +462,7 @@ public struct TrackingPolicy: Sendable {
         mode = .resting(anchor: anchor)
         lastAnchor = anchor
         isStalled = false
+        leavingFor = 0
         accuracy = configuration.restingAccuracy
         stallInterval = configuration.stallTimeout
         lastKickAt = -.greatestFiniteMagnitude

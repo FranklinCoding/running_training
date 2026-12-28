@@ -274,3 +274,48 @@ What means it is still broken:
 used per hour, and how much of the route each one got. That comparison is
 the point of the switch, and it is the only way the battery question gets
 a real answer.
+
+
+## Leaving a rest has to be shown, not suggested
+
+While resting, the fixes are only asked to be good to a hundred metres,
+and a phone indoors reports positions that wander. The first version
+came out of resting on one fix more than the dwell radius from the
+anchor, which is the commonest thing a phone on a bedside table does all
+night: one stray fix would have switched full GPS on until morning, and
+the 1-2% a day target with it.
+
+It now takes either Core Motion saying you are moving, or three fixes in
+a row that put you further off than their own stated error can account
+for, plus a margin. A fix reporting 100 m of error has to be more than
+about 190 m away to count at all, which indoor noise does not reach.
+
+The test is eight hours of one-minute fixes jumping up to 90 m around
+the anchor with an honest 100 m error: GPS never comes back on. The
+companion test walks away with ordinary 10 m fixes and is noticed inside
+a minute.
+
+## Core Motion's availability was a guess
+
+`motionAvailable` decided whether the policy may ask Core Motion whether
+silence meant standing still, or must fall back to a timeout. It
+defaulted to true and nothing ever set it, so a phone with Motion &
+Fitness switched off was treated as one that simply had nothing to
+report. It is now set from the hardware and the permission at startup,
+and checked again whenever the app comes back to the foreground, since
+that is what changing the permission in Settings does.
+
+## The 100 m walking trial measures battery only
+
+`PointFilter` discards any fix worse than 50 m, which is right: a 100 m
+fix paints the wrong street. But it means asking iOS for hundred-metre
+accuracy and then storing the survivors would record almost nothing and
+present that as a comparison between accuracies.
+
+So a walking-accuracy trial coarser than the filter now runs as a
+battery trial: the fixes arrive, drive the policy, and are counted in
+the log as `in a battery trial, not stored`, but nothing is written to
+the map. It answers the question the option was added for — what
+hundred-metre accuracy costs per hour — without putting coarse fixes
+into a real history. The log line says so when the trial starts, so a
+reading can never be mistaken for a route.

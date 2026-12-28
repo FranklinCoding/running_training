@@ -89,6 +89,16 @@ final class GapRecord {
     /// How long the filled route is, in metres. Nil unless filled.
     var metres: Double?
     var decidedAt: Date?
+    /// Whether iOS actually answered, as opposed to refusing or failing.
+    /// An empty witness stored as an answer is indistinguishable from a
+    /// gap where nothing happened, and would never be asked about again.
+    var answered: Bool = false
+    var attempts: Int = 0
+    /// The chosen route as plain coordinates, written when the verdict is
+    /// decided. Kept so the map can draw a guessed route without opening
+    /// the street network, which only the snapping is allowed to do and
+    /// which costs tens of megabytes to map.
+    var shape: Data?
 
     init(id: String, start: Date, end: Date, witness: Data) {
         self.id = id
@@ -99,6 +109,12 @@ final class GapRecord {
 
     func reading() -> GapWitness? {
         try? JSONDecoder().decode(GapWitness.self, from: witness)
+    }
+
+    /// The line to draw, if there is one.
+    func drawnShape() -> [GeoCoordinate]? {
+        guard let shape else { return nil }
+        return try? JSONDecoder().decode([GeoCoordinate].self, from: shape)
     }
 
     func guessedRoutes() -> [[Int32]] {

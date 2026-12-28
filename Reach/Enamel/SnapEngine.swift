@@ -33,13 +33,23 @@ actor SnapEngine {
     /// values cross the boundary — the storing happens on the main actor,
     /// where SwiftData is.
     nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
-        -> [(id: String, guess: RouteGuess, metres: Double)] {
+        -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate])] {
         guard !pending.isEmpty, let network = CityNetwork.load() else { return [] }
         let guesser = RouteGuesser(network: network)
         return pending.map { item in
             let guess = guesser.guess(item.gap, witness: item.witness)
             let metres = guess.routes.first.map { guesser.length(of: $0) } ?? 0
-            return (item.id, guess, metres)
+            // The line is taken now, while the network is open, so that
+            // drawing it later needs nothing but the stored coordinates.
+            var shape: [GeoCoordinate] = []
+            if let best = guess.routes.first {
+                for edge in best {
+                    for point in network.points(of: edge) where shape.last != point {
+                        shape.append(point)
+                    }
+                }
+            }
+            return (item.id, guess, metres, shape)
         }
     }
 

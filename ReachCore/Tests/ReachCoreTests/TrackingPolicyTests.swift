@@ -384,3 +384,130 @@ final class FixThinnerTests: XCTestCase {
         XCTAssertLessThan(spacing, 7)
     }
 }
+
+/// Leaving has to be shown, not suggested. While resting the fixes are
+/// only good to a hundred metres, and a phone indoors reports positions
+/// that wander by more than the dwell radius all night.
+final class LeavingWhileRestingTests: XCTestCase {
+    private func resting(at anchor: GeoCoordinate) -> TrackingPolicy {
+        var policy = TrackingPolicy()
+        var now = 1_000.0
+        _ = policy.handle(.start(at: now))
+        // Walk, then stand still long enough to rest.
+        _ = policy.handle(.motion(.walking, confident: true, at: now))
+        _ = policy.handle(.location(sample(at: anchor, time: now, accuracy: 8)))
+        _ = policy.handle(.motion(.stationary, confident: true, at: now + 10))
+        _ = policy.handle(.location(sample(at: anchor, time: now + 10, accuracy: 8)))
+        now += 200
+        _ = policy.handle(.tick(at: now))
+        XCTAssertTrue(policy.mode.isResting, "three minutes still is resting")
+        return policy
+    }
+
+    /// A point so many metres away on the given bearing.
+    private func away(from origin: GeoCoordinate, metres: Double,
+                      bearing degrees: Double) -> GeoCoordinate {
+        let radians = degrees * .pi / 180
+        let north = metres * cos(radians) / StreetNetwork.metresPerDegree
+        let east = metres * sin(radians)
+            / (StreetNetwork.metresPerDegree * cos(origin.latitude * .pi / 180))
+        return GeoCoordinate(latitude: origin.latitude + north,
+                             longitude: origin.longitude + east)
+    }
+
+    private func sample(at point: GeoCoordinate, time: Double,
+                        accuracy: Double) -> LocationSample {
+        LocationSample(timestamp: time, latitude: point.latitude,
+                       longitude: point.longitude,
+                       horizontalAccuracy: accuracy, speed: 0, course: -1)
+    }
+
+    /// Eight hours on a bedside table, with the position jumping about as
+    /// it does indoors. Not one of those jumps may switch full GPS on.
+    func testANightOfNoisyIndoorFixesNeverWakesGPS() {
+        let anchor = GeoCoordinate(latitude: 40.6800, longitude: -73.9700)
+        var policy = resting(at: anchor)
+        var random = SplitMix64(seed: 0x1A7E)
+        var time = 1_200.0
+        var woke = 0
+
+        // One fix a minute for eight hours.
+        for _ in 0..<480 {
+            time += 60
+            // A jump of up to 90 m, reported with the honest 100 m error
+            // that a coarse fix carries.
+            let metres = random.nextDouble(in: 20...90)
+            let bearing = random.nextDouble(in: 0...360)
+            let wandered = away(from: anchor, metres: metres, bearing: bearing)
+            _ = policy.handle(.tick(at: time))
+            _ = policy.handle(.location(sample(at: wandered, time: time, accuracy: 100)))
+            if policy.mode.isMoving { woke += 1 }
+        }
+        XCTAssertEqual(woke, 0, "indoor noise is not a departure")
+        XCTAssertTrue(policy.mode.isResting || policy.mode.isStationary,
+                      "after a night it should be resting or asleep, never walking")
+    }
+
+    /// Actually leaving, with good fixes, must be noticed quickly.
+    func testARealDepartureIsNoticed() {
+        let anchor = GeoCoordinate(latitude: 40.6800, longitude: -73.9700)
+        var policy = resting(at: anchor)
+        var time = 1_300.0
+        // Walking away down the street, with ordinary outdoor accuracy.
+        for step in 1...6 {
+            time += 20
+            let away = away(from: anchor, metres: Double(step) * 40, bearing: 90)
+            _ = policy.handle(.location(sample(at: away, time: time, accuracy: 10)))
+            if policy.mode.isMoving { break }
+        }
+        XCTAssertTrue(policy.mode.isMoving, "walking away from the anchor is leaving")
+        XCTAssertLessThanOrEqual(time, 1_400.0, "and it should be noticed within a minute or so")
+    }
+
+    /// Core Motion saying you are walking is enough on its own; it does
+    /// not have to wait for three agreeing fixes.
+    func testCoreMotionAloneIsEnoughToLeave() {
+        let anchor = GeoCoordinate(latitude: 40.6800, longitude: -73.9700)
+        var policy = resting(at: anchor)
+        _ = policy.handle(.motion(.walking, confident: true, at: 1_300))
+        _ = policy.handle(.tick(at: 1_301))
+        XCTAssertTrue(policy.mode.isMoving, "Core Motion saying walking is movement")
+    }
+
+    /// One good fix a long way off is still not enough on its own.
+    func testOneDistantFixIsNotEnough() {
+        let anchor = GeoCoordinate(latitude: 40.6800, longitude: -73.9700)
+        var policy = resting(at: anchor)
+        let away = away(from: anchor, metres: 300, bearing: 45)
+        _ = policy.handle(.location(sample(at: away, time: 1_300, accuracy: 10)))
+        XCTAssertTrue(policy.mode.isResting, "one fix is a rumour, not a departure")
+    }
+}
+
+/// Core Motion's availability is a fact about the phone, not a default.
+final class MotionAvailabilityTests: XCTestCase {
+    func testWithoutCoreMotionItDoesNotWaitForAnAnswer() {
+        var configuration = TrackingPolicy.Configuration()
+        configuration.motionAvailable = false
+        var policy = TrackingPolicy(configuration: configuration)
+        _ = policy.handle(.start(at: 0))
+        _ = policy.handle(.location(LocationSample(timestamp: 0, latitude: 40.68, longitude: -73.97,
+                                           horizontalAccuracy: 8, speed: 1.3, course: -1)))
+        // Long enough to rest and then to sleep.
+        _ = policy.handle(.tick(at: 200))
+        let actions = policy.handle(.tick(at: 2_200))
+        XCTAssertFalse(actions.contains { if case .confirmStillness = $0 { return true }
+                                          return false },
+                       "there is nobody to ask, so it must not ask")
+        XCTAssertTrue(policy.mode.isStationary, "it falls back to the timeout instead")
+    }
+
+    func testAvailabilityCanChangeWhileRunning() {
+        var policy = TrackingPolicy()
+        XCTAssertTrue(policy.configuration.motionAvailable)
+        policy.motionBecame(available: false)
+        XCTAssertFalse(policy.configuration.motionAvailable)
+        policy.motionBecame(available: true)
+        XCTAssertTrue(policy.configuration.motionAvailable)
+    }
+}

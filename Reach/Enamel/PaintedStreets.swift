@@ -30,6 +30,22 @@ struct RouteLine {
 }
 
 enum RouteBuilder {
+    /// One line through a list of coordinates, for a route that was
+    /// worked out rather than recorded. There are no timestamps to split
+    /// on and no accuracy to judge: a guessed route is one continuous
+    /// stretch or it is nothing.
+    static func line(through points: [GeoCoordinate]) -> RouteLine? {
+        guard points.count > 1 else { return nil }
+        let mapPoints = points.map {
+            MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude))
+        }
+        var bounds = MKMapRect(origin: mapPoints[0], size: MKMapSize(width: 0, height: 0))
+        for point in mapPoints.dropFirst() {
+            bounds = bounds.union(MKMapRect(origin: point, size: MKMapSize(width: 0, height: 0)))
+        }
+        return RouteLine(points: mapPoints, bounds: bounds)
+    }
+
     /// The ribbon is drawn along exactly the segments the tracer counted
     /// cells along: same accuracy limit, same rule about what is too long a
     /// gap in time or space to join. So the drawing can never claim ground

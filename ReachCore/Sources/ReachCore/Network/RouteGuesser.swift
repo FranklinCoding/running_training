@@ -45,8 +45,16 @@ public struct RouteGuesser: Sendable {
         /// A route longer than this multiple of the straight line is a
         /// detour nobody took to get from one fix to the next.
         public var wanderLimit: Double = 2.5
-        /// How many routes to look at.
-        public var candidates: Int = 6
+        /// How many routes to weigh.
+        ///
+        /// Worth more than it looks. Matching on length only identifies a
+        /// route if the true one is among the candidates — when it is
+        /// missing, a wrong route of about the right length wins
+        /// unopposed, which is where every bad fill came from. Looking at
+        /// more routes makes that less likely, and costs nothing when it
+        /// does happen anyway: extra routes of the same length produce a
+        /// tie, and a tie is drawn soft rather than claimed.
+        public var candidates: Int = 14
         /// The winner must be at least this much more likely than the
         /// runner-up to be drawn as a street.
         public var clearMargin: Double = 2.0
@@ -98,12 +106,13 @@ public struct RouteGuesser: Sendable {
             return .left("too few steps for the distance")
         }
 
-        let (routes, slack) = candidates(for: gap, paced: paced)
+        let (routes, lengths) = candidates(for: gap, paced: paced)
         guard !routes.isEmpty else { return .left("no walkable route joins the two ends") }
 
-        let scored = routes.map { route in
-            (route: route, length: length(of: route),
-             score: score(route, gap: gap, paced: paced, steps: steps, witness: witness))
+        let scored = zip(routes, lengths).map { route, walked in
+            (route: route, length: walked,
+             score: score(route, walked: walked, gap: gap, paced: paced,
+                          steps: steps, witness: witness))
         }.filter { $0.score > 0 }.sorted { $0.score > $1.score }
         guard let best = scored.first else {
             return .left("no route fits what the pedometer says")
@@ -116,12 +125,9 @@ public struct RouteGuesser: Sendable {
         // They are never allowed to promote a route to a painted street,
         // because in a grid they would always find a reason to pick one,
         // and the reason would be made up.
-        // The pedometer's few per cent, plus how far the two ends of the
-        // gap sat from the junctions the route had to start and finish at.
-        // A route is measured junction to junction while the walk began
-        // and ended mid-street, and pretending that error away is how a
-        // route a block too long comes to look like the only one that fits.
-        let tolerance = max(30.0, paced * 0.10) + slack
+        // The pedometer's few per cent, and nothing else: the ends of the
+        // route are measured now rather than allowed for by widening this.
+        let tolerance = max(30.0, paced * 0.10)
         let fits = scored.filter { abs($0.length - paced) <= tolerance }
         guard let best = fits.first else {
             return .left("no route matches the distance walked", considered: scored.count)
@@ -167,9 +173,25 @@ public struct RouteGuesser: Sendable {
         route.reduce(0.0) { $0 + Double(network.edges[Int($1)].length) }
     }
 
-    private func score(_ route: [Int32], gap: Gap, paced: Double,
+    /// A route as a list of streets rather than a list of edges.
+    ///
+    /// A street is a roadway and its two pavements. Compared edge by
+    /// edge, walking up one pavement and walking up the other are two
+    /// different routes — so the guesser was counting a street against
+    /// itself, finding three or four "rivals" that were all the same
+    /// street, and refusing to fill in gaps where there was in truth only
+    /// one way to go.
+    public func streets(of route: [Int32]) -> [Int32] {
+        var named: [Int32] = []
+        for edge in route {
+            let street = network.street(of: edge)
+            if named.last != street { named.append(street) }
+        }
+        return named
+    }
+
+    private func score(_ route: [Int32], walked length: Double, gap: Gap, paced: Double,
                        steps: Int, witness: GapWitness) -> Double {
-        let length = length(of: route)
         guard length > 0 else { return 0 }
 
         // Impossible on its face.
@@ -227,6 +249,8 @@ public struct RouteGuesser: Sendable {
         return d
     }
 
+    /// Turns between one street and the next, not between one edge and
+    /// the next: a street bending round a corner is not a decision.
     private func turns(in route: [Int32]) -> Int {
         guard route.count > 1 else { return 0 }
         var count = 0
@@ -244,62 +268,121 @@ public struct RouteGuesser: Sendable {
     /// Several distinct walkable routes between the two ends, found by
     /// taking the shortest and then making its streets expensive so the
     /// next search has to go another way.
-    func candidates(for gap: Gap, paced: Double) -> (routes: [[Int32]], slack: Double) {
-        let starts = network.edges(near: gap.before.coordinate, radius: 40)
-        let ends = Set(network.edges(near: gap.after.coordinate, radius: 40))
-        guard let from = nearestNode(to: gap.before.coordinate, among: starts),
-              let to = nearestNode(to: gap.after.coordinate, among: Array(ends)) else {
-            return ([], 0)
-        }
-        // How much of each end of the route was never walked, because the
-        // walk started and stopped between junctions.
-        let slack = Geo.distance(network.nodes[Int(from)], gap.before.coordinate)
-            + Geo.distance(network.nodes[Int(to)], gap.after.coordinate)
+    func candidates(for gap: Gap, paced: Double) -> (routes: [[Int32]], lengths: [Double]) {
+        guard let start = anchor(at: gap.before.coordinate),
+              let finish = anchor(at: gap.after.coordinate) else { return ([], []) }
 
         // How long a candidate may be. Bounded by the distance the
         // pedometer says was walked, not by the straight line between the
         // ends — go round a block and back and the straight line is zero
-        // while the walk is half a kilometre, and a limit built on the
-        // straight line finds nothing at all.
+        // while the walk is half a kilometre.
         let limit = paced * 1.4 + 100
-        guard let best = shortest(from: from, to: to, ceiling: limit, penalties: [:]),
-              length(of: best) <= limit else { return ([], slack) }
+        guard let best = shortest(from: start.node, to: finish.node,
+                                  ceiling: limit, penalties: [:]) else { return ([], []) }
+        func walked(_ route: [Int32]) -> Double {
+            max(0, length(of: route) + endsAdjustment(route, start: start, finish: finish))
+        }
+        guard walked(best) <= limit else { return ([], []) }
         var found = [best]
+        var seen = Set([streets(of: best)])
 
         // Alternatives are found by shutting one street of the best route
         // at a time and asking again. Making the whole route expensive
-        // instead — the obvious thing, and what this did first — pushes
-        // the search into long detours, when the route that actually
-        // competes in a grid is the same length: along then across is
-        // exactly as far as across then along. Those are the ones that
-        // have to be weighed, because those are the ones the pedometer
-        // cannot tell apart.
+        // instead pushes the search into long detours, when the route
+        // that actually competes in a grid is the same length: along then
+        // across is exactly as far as across then along.
         let spread = max(1, best.count / configuration.candidates)
         for index in Swift.stride(from: 0, to: best.count, by: spread) {
             guard found.count < configuration.candidates else { break }
-            let shut = [best[index]: 10_000.0]
-            guard let other = shortest(from: from, to: to, ceiling: limit,
-                                       penalties: shut) else { continue }
-            guard length(of: other) <= limit, !found.contains(other) else { continue }
+            // Shut the whole street, not the one edge. Shutting an edge
+            // only sends the search up the pavement beside it, which is
+            // the same street and therefore no alternative at all.
+            let street = network.street(of: best[index])
+            var shut: [Int32: Double] = [:]
+            for edge in best where network.street(of: edge) == street { shut[edge] = 10_000 }
+            guard let other = shortest(from: start.node, to: finish.node,
+                                       ceiling: limit, penalties: shut) else { continue }
+            guard walked(other) <= limit else { continue }
+            // Two routes along the same streets are one route.
+            guard seen.insert(streets(of: other)).inserted else { continue }
             found.append(other)
         }
-        return (found, slack)
+        return (found, found.map(walked))
     }
 
-    private func nearestNode(to point: GeoCoordinate, among edges: [Int32]) -> Int32? {
-        var best: (node: Int32, distance: Double)?
-        for edge in edges {
-            let e = network.edges[Int(edge)]
-            for node in [e.from, e.to] {
-                let d = Geo.distance(network.nodes[Int(node)], point)
-                if best == nil || d < best!.distance { best = (node, d) }
+    /// Where a fix sits on the network: the junction a route through it
+    /// has to run from, and how much of its own street lies between the
+    /// two. That last part used to be thrown away and smuggled back as
+    /// slack in the tolerance; counting it properly is the difference
+    /// between a route measured junction to junction and one measured
+    /// from where somebody actually was.
+    private struct Anchor {
+        var node: Int32
+        /// The edge the fix sits on.
+        var edge: Int32
+        /// Metres from the fix's place on that street to the junction.
+        var partial: Double
+    }
+
+    /// How much to add to or take off a junction-to-junction route to get
+    /// the distance actually walked.
+    ///
+    /// Which way round it goes depends on where the route sets off. If it
+    /// begins along the very street the fix was standing on, the route
+    /// counts the whole of that street while the walk covered only part
+    /// of it, so the rest comes off. If it begins anywhere else, the walk
+    /// included getting to the junction first, so that goes on. Adding it
+    /// both ways — which is what the first version did — makes every
+    /// route about fifty metres too long, and then nothing matches the
+    /// pedometer and every gap is refused.
+    private func endsAdjustment(_ route: [Int32], start: Anchor, finish: Anchor) -> Double {
+        var delta = 0.0
+        if let first = route.first, sameStretch(first, start.edge) {
+            delta -= start.partial
+        } else {
+            delta += start.partial
+        }
+        if let last = route.last, sameStretch(last, finish.edge) {
+            delta -= finish.partial
+        } else {
+            delta += finish.partial
+        }
+        return delta
+    }
+
+    /// The same piece of road: one block of it, not the whole street.
+    ///
+    /// By street would be too coarse here — a mile of avenue is one
+    /// street, so a fix three blocks back would look like it was on the
+    /// route's first block and have its distance taken off instead of
+    /// added. A roadway and its own pavement are the same stretch; the
+    /// next block along is not.
+    private func sameStretch(_ a: Int32, _ b: Int32) -> Bool {
+        if a == b { return true }
+        let first = network.edges[Int(a)], second = network.edges[Int(b)]
+        let aParent = first.parent >= 0 ? first.parent : a
+        let bParent = second.parent >= 0 ? second.parent : b
+        return aParent == bParent
+    }
+
+    private func anchor(at point: GeoCoordinate) -> Anchor? {
+        var best: (edge: Int32, distance: Double, along: Double)?
+        for edge in network.edges(near: point, radius: 45) {
+            let (distance, along) = network.closest(on: edge, to: point)
+            if best == nil || distance < best!.distance {
+                best = (edge, distance, along)
             }
         }
-        return best?.node
+        guard let best else { return nil }
+        let e = network.edges[Int(best.edge)]
+        let length = Double(e.length)
+        // Out by whichever end of this street is nearer.
+        if best.along <= length / 2 {
+            return Anchor(node: e.from, edge: best.edge, partial: best.along)
+        }
+        return Anchor(node: e.to, edge: best.edge, partial: max(0, length - best.along))
     }
 
-    /// Plain Dijkstra over the walkable network, with optional per-edge
-    /// multipliers so alternatives can be asked for.
     private func shortest(from: Int32, to: Int32, ceiling: Double,
                           penalties: [Int32: Double]) -> [Int32]? {
         guard from != to else { return nil }

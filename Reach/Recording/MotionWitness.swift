@@ -27,34 +27,62 @@ final class MotionWitness {
         now.timeIntervalSince1970 - gap.start <= remembers
     }
 
-    func witness(for gap: Gap) async -> GapWitness {
+    /// "Nothing happened" and "nobody answered" look identical in the
+    /// stored witness unless they are told apart here. The first is a
+    /// finding and should be kept forever; the second is a failure and
+    /// should be tried again while iOS still has the history. Storing a
+    /// failure as a finding loses the walk just as surely as not asking.
+    enum Answer {
+        /// iOS answered. It may have answered with nothing, which is
+        /// itself worth knowing.
+        case answered(GapWitness)
+        /// The query failed, the hardware is absent, or permission was
+        /// refused. Nothing is known and it is worth asking again.
+        case couldNotAsk(GapWitness)
+    }
+
+    func witness(for gap: Gap) async -> Answer {
         let from = Date(timeIntervalSince1970: gap.start)
         let to = Date(timeIntervalSince1970: gap.end)
         async let steps = countSteps(from: from, to: to)
         async let spells = activities(from: from, to: to)
         let (counted, told) = await (steps, spells)
 
-        return GapWitness(start: gap.start, end: gap.end,
-                          steps: counted?.steps, metres: counted?.metres,
-                          floorsUp: counted?.up, floorsDown: counted?.down,
-                          spells: told,
-                          asked: true)
+        // The pedometer is the part that matters: without it there is no
+        // evidence worth the name. The activity history failing on its
+        // own is a thinner answer, not a missing one.
+        let answered = counted.answered
+        let witness = GapWitness(start: gap.start, end: gap.end,
+                                 steps: counted.data?.steps, metres: counted.data?.metres,
+                                 floorsUp: counted.data?.up, floorsDown: counted.data?.down,
+                                 spells: told,
+                                 asked: answered)
+        return answered ? .answered(witness) : .couldNotAsk(witness)
     }
 
+    private typealias Steps = (steps: Int, metres: Double?, up: Int?, down: Int?)
+
     private func countSteps(from: Date, to: Date)
-        async -> (steps: Int, metres: Double?, up: Int?, down: Int?)? {
-        guard Self.canCount else { return nil }
+        async -> (answered: Bool, data: Steps?) {
+        guard Self.canCount else { return (false, nil) }
         return await withCheckedContinuation { continuation in
-            pedometer.queryPedometerData(from: from, to: to) { data, _ in
-                guard let data else {
-                    continuation.resume(returning: nil)
+            pedometer.queryPedometerData(from: from, to: to) { data, error in
+                // An error means iOS would not answer — permission, or a
+                // query it could not serve. A nil body with no error is
+                // an answer of nothing.
+                if error != nil {
+                    continuation.resume(returning: (false, nil))
                     return
                 }
-                continuation.resume(returning: (
+                guard let data else {
+                    continuation.resume(returning: (true, nil))
+                    return
+                }
+                continuation.resume(returning: (true, (
                     steps: data.numberOfSteps.intValue,
                     metres: data.distance?.doubleValue,
                     up: data.floorsAscended?.intValue,
-                    down: data.floorsDescended?.intValue))
+                    down: data.floorsDescended?.intValue)))
             }
         }
     }

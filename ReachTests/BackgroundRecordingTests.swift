@@ -76,7 +76,11 @@ final class BackgroundRecordingTests: XCTestCase {
 
         // In receive(), the policy is told about the fix whatever record() did.
         let receive = try XCTUnwrap(text.range(of: "private func receive(")).lowerBound
-        let body = text[receive...].prefix(700)
+        // To the end of the switch over the mode, rather than a fixed
+        // number of characters: a comment added inside it is not a change
+        // in behaviour and should not fail this.
+        let after = text[receive...]
+        let body = after.range(of: "reportTallyIfDue()").map { after[..<$0.lowerBound] } ?? after
         XCTAssertTrue(body.contains("record(sample)"))
         XCTAssertTrue(body.contains("handle(.location(sample))"),
                       "the policy must see the fix even when it is not stored")

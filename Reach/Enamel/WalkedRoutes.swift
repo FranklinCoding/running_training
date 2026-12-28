@@ -78,7 +78,16 @@ final class WalkedRoutes {
         }.value
 
         drawnThrough = loaded.1
-        overlay = SoftOverlay(lines: loaded.0)
+        // Guessed routes are drawn with the walked ones, because a filled
+        // gap is meant to look like ordinary walking rather than like a
+        // repair. They arrive from a separate store and were never fixes,
+        // so nothing they cover is counted.
+        var lines = loaded.0
+        let guessed = AppServices.shared.gaps.linesToDraw()
+        for shape in guessed.filled {
+            if let line = RouteBuilder.line(through: shape) { lines.append(line) }
+        }
+        overlay = SoftOverlay(lines: lines)
         isLoading = false
         revision += 1
     }
