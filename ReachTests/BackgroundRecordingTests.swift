@@ -102,6 +102,44 @@ final class BackgroundRecordingTests: XCTestCase {
     }
 }
 
+/// The accuracies, where ReachCore's enum meets CoreLocation's constants.
+final class AccuracyTests: XCTestCase {
+    func testTheMetreFiguresReachTheRightConstants() {
+        XCTAssertEqual(LocationAccuracy.best.coreLocationValue, kCLLocationAccuracyBest)
+        XCTAssertEqual(LocationAccuracy.metres(10).coreLocationValue,
+                       kCLLocationAccuracyNearestTenMeters)
+        XCTAssertEqual(LocationAccuracy.metres(100).coreLocationValue,
+                       kCLLocationAccuracyHundredMeters)
+        XCTAssertEqual(LocationAccuracy.metres(3000).coreLocationValue,
+                       kCLLocationAccuracyThreeKilometers)
+    }
+
+    /// Resting has to stay alive, and the iOS 16.4 reports advise 100 m or
+    /// better for that. Three kilometres is a test option, never a default.
+    func testRestingDefaultsToAHundredMetres() {
+        let configuration = TrackingPolicy.Configuration()
+        XCTAssertEqual(configuration.restingAccuracy, .metres(100))
+        XCTAssertEqual(configuration.restingAccuracy.coreLocationValue,
+                       kCLLocationAccuracyHundredMeters)
+        XCTAssertNotEqual(configuration.restingAccuracy.coreLocationValue,
+                          kCLLocationAccuracyThreeKilometers)
+    }
+
+    /// The gap clock has to start when moving starts, or an hour parked
+    /// reads as an hour-long gap in a walk and buries the real ones.
+    func testTheGapClockRestartsWithEachWalk() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let text = try String(contentsOf: root.appendingPathComponent(
+            "Reach/Recording/LocationRecorder.swift"), encoding: .utf8)
+        let moving = try XCTUnwrap(text.range(of: "case .moving:\n            // The gap clock starts here"))
+        let reset = try XCTUnwrap(text.range(of: "lastFixArrived = nil", range: moving.lowerBound..<text.endIndex))
+        XCTAssertLessThan(reset.lowerBound,
+                          try XCTUnwrap(text.range(of: "case .resting:", range: moving.lowerBound..<text.endIndex)).lowerBound,
+                          "the clock is cleared on entering moving")
+    }
+}
+
 /// The policy's half of stall recovery, run rather than read.
 final class StallRecoveryTests: XCTestCase {
     private let barclays = GeoCoordinate(latitude: 40.6826, longitude: -73.9754)

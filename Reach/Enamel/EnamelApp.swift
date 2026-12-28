@@ -491,6 +491,20 @@ struct EnamelSettingsHost: View {
             todaysTrack: trackRow)
     }
 
+    #if DEBUG
+    /// Best → 10 m → 100 m, and 3 km last because the iOS 16.4 reports
+    /// advise 100 m or better for staying alive: it is here to be tested,
+    /// not to be chosen.
+    private static func nextAccuracy(after current: LocationAccuracy) -> LocationAccuracy {
+        switch current {
+        case .best: return .metres(10)
+        case .metres(let m) where m < 20: return .metres(100)
+        case .metres(let m) where m < 200: return .metres(3000)
+        default: return .best
+        }
+    }
+    #endif
+
     // MARK: Today
 
     private func reload() {
@@ -514,7 +528,8 @@ struct EnamelSettingsHost: View {
         guard recorder.isRunning else { return recorder.isEnabled ? "Starting" : "Off" }
         switch recorder.mode {
         case .off: return "Off"
-        case .moving: return "Recording"
+        case .moving: return recorder.health == .stalled ? "Recording, no signal" : "Recording"
+        case .resting: return "Resting, still listening"
         case .stationary: return "Paused, you're still"
         }
     }
@@ -549,9 +564,19 @@ struct EnamelSettingsHost: View {
     private var testModeRow: AnyView? {
         #if DEBUG
         guard testMode.isUnlocked else { return nil }
-        return AnyView(SettingsRowButton(name: "Test mode",
-                                         value: testMode.isOn ? "On" : "Off") {
-            showingTestMode = true
+        return AnyView(VStack(spacing: 0) {
+            SettingsRowButton(name: "Test mode", value: testMode.isOn ? "On" : "Off") {
+                showingTestMode = true
+            }
+            // Real recording, real pavement, one accuracy at a time. The
+            // only way to find out what each costs is to walk with it.
+            SettingsRowButton(name: "Walking accuracy",
+                              value: recorder.walkingAccuracy.describedBriefly) {
+                recorder.useWalkingAccuracy(Self.nextAccuracy(after: recorder.walkingAccuracy))
+            }
+            SettingsRowButton(name: "Write a trial line", value: "now") {
+                recorder.reportTrial("asked for")
+            }
         })
         #else
         // Nothing to return: in a Release build the whole of test mode is

@@ -59,6 +59,7 @@ final class LocationRecorder: NSObject {
     @ObservationIgnored private var tally = FixTally()
     @ObservationIgnored private var lastFixArrived: Date?
     @ObservationIgnored private var lastTallyLog = Date()
+    @ObservationIgnored private var trial = FieldTrial()
 
     /// A gap longer than this, while moving, goes in the log. Short enough
     /// to catch the start of a stall, long enough not to fill the log with
@@ -142,11 +143,13 @@ final class LocationRecorder: NSObject {
             + (status == .authorizedAlways ? "Recording with Always permission"
                                            : "Recording while the app is in use only")
             + " — \(describeState())")
+        trial.restart(battery: UIDevice.current.batteryLevel)
         handle(.start(at: Date().timeIntervalSince1970))
     }
 
     func stop() {
         guard isRunning else { return }
+        reportTrial("switched off")
         handle(.stop)
         manager.stopMonitoringVisits()
         manager.stopMonitoringSignificantLocationChanges()
@@ -194,7 +197,14 @@ final class LocationRecorder: NSObject {
         guard policy.mode != before else { return }
         switch policy.mode {
         case .moving:
-            log("moving", "GPS on (\(policy.profile.rawValue))")
+            // The gap clock starts here. Measured from before, the first
+            // fix after a night parked reads as an eight hour gap in a walk.
+            lastFixArrived = nil
+            log("moving", "Full accuracy (\(policy.profile.rawValue))")
+        case .resting:
+            reportTallyIfDue(force: true)
+            log("resting", "Nothing moving — reduced accuracy, updates still running")
+            store.flush()
         case .stationary(let anchor):
             reportTallyIfDue(force: true)
             log("stationary", anchor == nil ? "GPS off, no fix found" : "GPS off, waiting to leave")
@@ -211,7 +221,7 @@ final class LocationRecorder: NSObject {
             now = .off
         case .moving:
             now = policy.isStalled ? .stalled : .recording
-        case .stationary:
+        case .resting, .stationary:
             now = .waiting
         }
         guard now != health else { return }
@@ -269,6 +279,14 @@ final class LocationRecorder: NSObject {
             session = nil
             manager.showsBackgroundLocationIndicator = false
             stopTicking()
+        case .setAccuracy(let accuracy):
+            // No stopping and starting: the updates keep running, which is
+            // the whole point of resting. Changing this property is what
+            // the battery saving now costs.
+            manager.desiredAccuracy = accuracy.coreLocationValue
+            log("accuracy", "Now \(accuracy.describedBriefly)")
+        case .confirmStillness:
+            askWhetherItWasReallyStill()
         case let .setGeofence(center, radius):
             geofence.setAnchor(CLLocationCoordinate2D(center), radius: radius)
         case .clearGeofence:
@@ -280,14 +298,8 @@ final class LocationRecorder: NSObject {
     }
 
     private func beginUpdates(_ profile: LocationProfile) {
-        switch profile {
-        case .onFoot:
-            manager.activityType = .fitness
-            manager.desiredAccuracy = kCLLocationAccuracyBest
-        case .vehicle:
-            manager.activityType = .automotiveNavigation
-            manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
-        }
+        manager.activityType = profile == .vehicle ? .automotiveNavigation : .fitness
+        manager.desiredAccuracy = policy.accuracy.coreLocationValue
         // Every fix the phone has, not every fifth metre. The thinning that
         // the distance filter used to do is in `FixThinner` now, after the
         // policy has seen the fix — because a filtered-out fix is still
@@ -308,10 +320,62 @@ final class LocationRecorder: NSObject {
         session = CLBackgroundActivitySession()
     }
 
+    /// The policy wants to switch GPS off and is asking for evidence
+    /// first. Core Motion's history is the only thing that can give it:
+    /// live updates have been silent, which is exactly the ambiguity.
+    private func askWhetherItWasReallyStill() {
+        let window = policy.configuration.sleepDuration
+        let since = Date(timeIntervalSinceNow: -window)
+        motion.recentlyMoved(since: since) { [weak self] moved in
+            guard let self else { return }
+            log("stillness", moved ? "Core Motion remembers movement — staying awake"
+                                   : "Core Motion saw nothing move — GPS off")
+            handle(.stillnessChecked(moved: moved, at: Date().timeIntervalSince1970))
+        }
+    }
+
+    /// How much of the walk the app was actually running for.
+    ///
+    /// The tick fires every 30 s while recording. If it is late, the app
+    /// was not running in between — iOS had suspended it. Comparing the
+    /// time the ticks account for with the time on the clock is the
+    /// cheapest suspension detector there is, and it is the number that
+    /// says whether any of this worked: a day showing 19 minutes of
+    /// background for a 66 minute walk is the bug, stated in one figure.
+    private func noteTick() {
+        let now = Date()
+        defer { trial.lastTick = now }
+        guard let last = trial.lastTick else { return }
+        let elapsed = now.timeIntervalSince(last)
+        let awake = min(elapsed, Self.tickInterval * 1.5)
+        trial.awake += awake
+        trial.secondsAt[policy.accuracy.describedBriefly, default: 0] += awake
+        if elapsed > Self.tickInterval * 1.5 {
+            trial.asleep += elapsed - awake
+        }
+    }
+
+    /// Everything a walk is worth measuring by, in one line.
+    func reportTrial(_ why: String) {
+        guard trial.lastTick != nil else { return }
+        let battery = UIDevice.current.batteryLevel
+        log("trial", trial.summary(why: why, batteryNow: battery < 0 ? nil : Double(battery)))
+    }
+
+    /// Debug only: compare Best, 10 m and 100 m on a real pavement.
+    var walkingAccuracy: LocationAccuracy { policy.configuration.walkingAccuracy }
+
+    func useWalkingAccuracy(_ accuracy: LocationAccuracy) {
+        for action in policy.useWalkingAccuracy(accuracy) { perform(action) }
+        log("trial", "Walking accuracy set to \(accuracy.describedBriefly)")
+        trial.restart(battery: UIDevice.current.batteryLevel)
+    }
+
     private func startTicking() {
         guard tickTimer == nil else { return }
         tickTimer = Timer.scheduledTimer(withTimeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                self?.noteTick()
                 self?.handle(.tick(at: Date().timeIntervalSince1970))
             }
         }
@@ -332,6 +396,14 @@ final class LocationRecorder: NSObject {
             case .moving:
                 record(sample)
                 handle(.location(sample))
+            case .resting:
+                // A hundred-metre fix is worth having as proof the updates
+                // are alive, and as the first sign of moving again. It is
+                // not worth painting a street with, so it is not stored:
+                // resting means nothing is being drawn.
+                lastSample = sample
+                tally.resting += 1
+                handle(.location(sample))
             case .stationary:
                 // Continuous updates are off, so this is a significant-change fix.
                 handle(.significantChange(sample))
@@ -346,6 +418,9 @@ final class LocationRecorder: NSObject {
     /// it is noticed as it happens rather than worked out afterwards.
     private func noteArrival(count: Int) {
         let now = Date()
+        // Only while moving, and only measured from the moment moving
+        // began. An hour parked with GPS off is not a gap in a walk, and
+        // logging it as one buried the real gaps in noise.
         if case .moving = policy.mode, let last = lastFixArrived {
             let gap = now.timeIntervalSince(last)
             if gap >= Self.gapWorthLogging {
@@ -389,8 +464,11 @@ final class LocationRecorder: NSObject {
         guard tally.received > 0 else { return }
         guard force || now.timeIntervalSince(lastTallyLog) >= Self.tallyInterval else { return }
         log("fixes", tally.summary(over: now.timeIntervalSince(lastTallyLog)))
+        trial.received += tally.received
+        trial.saved += tally.saved
         tally = FixTally()
         lastTallyLog = now
+        reportTrial("so far")
     }
 }
 
@@ -408,6 +486,45 @@ enum RecordingHealth: Equatable, Sendable {
     case stalled
 }
 
+/// One walk's worth of measurement, for comparing accuracies on a real
+/// pavement. Debug-shaped, but it costs nothing and it is the only way to
+/// answer the battery question honestly.
+private struct FieldTrial {
+    var started = Date()
+    var batteryAtStart: Double?
+    var lastTick: Date?
+    /// Seconds the ticks can account for, and seconds they cannot.
+    var awake: TimeInterval = 0
+    var asleep: TimeInterval = 0
+    var secondsAt: [String: TimeInterval] = [:]
+    var received = 0
+    var saved = 0
+
+    mutating func restart(battery: Float) {
+        self = FieldTrial()
+        batteryAtStart = battery < 0 ? nil : Double(battery)
+    }
+
+    func summary(why: String, batteryNow: Double?) -> String {
+        let elapsed = Date().timeIntervalSince(started)
+        var parts = [why, String(format: "%.0f min", elapsed / 60)]
+        if elapsed > 0 {
+            parts.append(String(format: "app awake %.0f%% of it", 100 * awake / elapsed))
+        }
+        let spread = secondsAt.sorted { $0.value > $1.value }
+            .map { String(format: "%@ %.0fm", $0.key, $0.value / 60) }
+        if !spread.isEmpty { parts.append(spread.joined(separator: " / ")) }
+        parts.append("\(received) fixes, \(saved) saved")
+        if let batteryAtStart, let batteryNow {
+            let used = (batteryAtStart - batteryNow) * 100
+            parts.append(String(format: "battery %.0f%%→%.0f%% (%.1f%% used", 
+                                batteryAtStart * 100, batteryNow * 100, used)
+                         + (elapsed > 300 ? String(format: ", %.1f%%/h)", used * 3600 / elapsed) : ")"))
+        }
+        return parts.joined(separator: ", ")
+    }
+}
+
 /// Fixes received, and what became of them. Logged as one line every few
 /// minutes rather than one line each, so the log stays readable.
 private struct FixTally {
@@ -417,10 +534,12 @@ private struct FixTally {
     var tooSoon = 0
     var teleport = 0
     var thinned = 0
+    var resting = 0
 
     func summary(over seconds: TimeInterval) -> String {
         var parts = ["\(received) in \(Int(seconds / 60))m", "\(saved) saved"]
         if thinned > 0 { parts.append("\(thinned) too close") }
+        if resting > 0 { parts.append("\(resting) while resting") }
         if vague > 0 { parts.append("\(vague) vague") }
         if tooSoon > 0 { parts.append("\(tooSoon) too soon") }
         if teleport > 0 { parts.append("\(teleport) teleport") }
@@ -467,6 +586,32 @@ extension LocationRecorder: CLLocationManagerDelegate {
             // locationUnknown is transient (no fix yet); not worth logging.
             guard code != .locationUnknown else { return }
             log("error", error.localizedDescription)
+        }
+    }
+}
+
+extension LocationAccuracy {
+    /// The only place ReachCore's accuracy meets CoreLocation's constants.
+    var coreLocationValue: CLLocationAccuracy {
+        switch self {
+        case .best:
+            return kCLLocationAccuracyBest
+        case .metres(let metres):
+            // The named constants are what the system is tuned around, so
+            // use them where they fit rather than a bare number.
+            switch metres {
+            case ..<20: return kCLLocationAccuracyNearestTenMeters
+            case ..<200: return kCLLocationAccuracyHundredMeters
+            case ..<2000: return kCLLocationAccuracyKilometer
+            default: return kCLLocationAccuracyThreeKilometers
+            }
+        }
+    }
+
+    var describedBriefly: String {
+        switch self {
+        case .best: return "best"
+        case .metres(let metres): return "\(Int(metres)) m"
         }
     }
 }

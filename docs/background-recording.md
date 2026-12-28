@@ -89,45 +89,94 @@ updates have stopped. The policy reads it that way.
 Standing still with the fixes still arriving is untouched: that is the
 ordinary end of a walk and it still ends it after three minutes.
 
-## Should it stop at all?
+## Three states, not two
 
-Waking from stationary means starting GPS from the background, which is
-the unreliable case. So it is worth asking whether to stop at all.
+GPS at full power or GPS off was never the right choice, because GPS off
+cannot be recovered from without starting location updates from the
+background — the unreliable thing. There is now a middle state.
 
-| | GPS running | Battery | The risky moment |
+| | GPS | Accuracy | App |
 |---|---|---|---|
-| **A. Stop when still** (now) | only while moving | lowest | starting updates from a background wakeup |
-| **B. Never stop** | all day | highest | none — never suspended, never restarted |
-| **C. Drop to coarse** | all day, cheaply | between | none |
+| **moving** | full | best (10 m in a vehicle) | awake |
+| **resting** after ~3 min still | on, cheap | **100 m** | awake |
+| **stationary** after ~30 min still | off | — | asleep, waiting for a wakeup |
 
-**A is kept, for now.** Not because the risky moment went away, but
-because it is now defended: three independent wakeups (geofence, visit,
-significant change), a `CLBackgroundActivitySession` created at the
-instant of waking, and — new — a stall detector that notices when a wake
-produced no fixes and asks again, instead of going quietly back to sleep.
-The old code could not tell a failed wake from a quiet afternoon.
+Resting answers from Wi-Fi and cell towers rather than the GPS chip, so
+it costs a fraction of moving — and the updates keep arriving, so the app
+is never suspended and coming back is a property change rather than a
+background start. Going from resting to moving takes one fix or one Core
+Motion event.
 
-**B is a real option and the only one that removes the risky moment
-entirely**, which is why always-on trackers use it. It costs GPS all day
-and a permanent indicator in the status bar. For an app whose whole
-premise is that it is unobtrusive, that is a high price.
+**Not three kilometres.** Three kilometres would be cheaper still, but the
+same iOS 16.4 reports that started all this advise 100 m or better to stay
+alive, and an accuracy so coarse that no update ever arrives would put us
+straight back where we began. Three kilometres exists as a test option in
+the debug build and nowhere else.
 
-**C is the one to reach for if A keeps failing.** Instead of
-`stopUpdatingLocation` when stationary, set
-`desiredAccuracy = kCLLocationAccuracyThreeKilometers` and leave updates
-running. At three kilometres iOS does not power the GPS chip at all — it
-answers from cell towers and Wi-Fi — so the cost is much nearer A than B,
-while the app is never suspended and the return to full accuracy is a
-property change rather than a background start. It is about fifteen lines
-in `perform(_:)`.
+**Silence alone never switches GPS off.** Reaching the stationary state
+needs evidence: either Core Motion saying outright that you are standing
+still, or its stored history, asked at the moment of the decision,
+reporting that nothing moved in the last half hour. If Core Motion cannot
+be asked at all — permission refused, or an iPad without the hardware —
+the old six-minute timeout stands as a safety valve, because otherwise the
+phone would search for a satellite all night.
 
-**On the battery numbers: I have not measured them.** No figure in that
-table is from a real phone, and I am not going to invent one. What the
-change does is make the measurement possible: the recorder logs the
-battery level with every entry, and the stall and tally lines now say what
-recording was actually doing between two readings. One ordinary day on A
-and one on C, read off the battery log in Settings, will answer it
-properly. Until then the table is structure, not evidence.
+### A steady walk is one Core Motion event
+
+Core Motion reports *changes*, not a heartbeat. Walk steadily for an hour
+and it may send a single "walking" event at the start. The old code
+expired that after sixty seconds and then had nothing, so three minutes of
+quiet could switch GPS off mid-walk — the second half of the original bug,
+and it survived the first fix.
+
+The activity is now **latched**: the last confident reading stays current
+until a different confident reading replaces it. One "walking" event
+carries the whole walk. There is a test that does exactly that — one
+event, two minutes of fixes, then ten minutes of total silence — and
+requires that GPS is neither switched off nor reduced.
+
+### Tunnels
+
+A forty-minute subway ride used to mean a restart every forty-five seconds
+for the whole ride. The interval now doubles after each unanswered kick,
+up to eight minutes, so the same ride costs a handful. Recovery does not
+wait for the backoff: the first fix at street level resets everything at
+once and goes straight back to full accuracy.
+
+## Battery, and what the evidence already says
+
+One day's iOS Battery Usage, from the walk that started this: **5 minutes
+on screen, 19 minutes in background, 2% used**, for a session that ran
+from 4:38 PM to 5:44 PM.
+
+Read that again, because it is the whole diagnosis in three numbers. The
+session lasted **66 minutes** and the app ran for **19** of them. It was
+suspended for roughly two thirds of the walk. And it used **2%** — which
+means battery was never the constraint. There was headroom all along to
+spend on staying alive, and the old design spent it on being asleep.
+
+That is also why the field trial measures *app awake as a percentage of
+elapsed*. It is the cheapest suspension detector there is: the tick fires
+every 30 s while recording, and a tick that comes late is time the app was
+not running. One number, and it should now be near 100%.
+
+### Working targets
+
+| target | realistic? |
+|---|---|
+| ~5% per hour walking | **Probably, and probably pessimistic.** Continuous full-accuracy GPS is usually quoted near this. Your own figure was 2% for a whole day including a 66-minute walk — but the app was asleep for two thirds of it, so expect the true cost of a *properly recorded* walk to be higher than anything measured so far. |
+| 1–2% per day while still | **Yes, but watch the resting state.** Stationary costs almost nothing. Resting at 100 m is cheap, not free, and it runs for the first 30 minutes of every stillness. Many short stops in a day could push past 2%. If it does, shortening `restDuration` is the dial. |
+| at least 95% of the route | **This is the one to judge it on.** It is also the one no amount of code review can settle; it needs a walk. |
+
+Keeping heavy work out of the background is unchanged and still holds:
+map drawing, snapping and the route guessing of Part B all run on screen,
+never from a background wakeup, and fixes are written in batches.
+
+**On the battery numbers: still not measured by me.** No figure in the
+first table is from a real phone. What the change does is make the
+measurement possible — the trial line reports battery at the start and
+now, time spent at each accuracy, fixes received and saved, and the awake
+percentage, every five minutes and at the end of every walk.
 
 ## What the log now says
 
@@ -182,31 +231,46 @@ cover:
 
 ### The locked-phone test
 
-Twenty-five minutes, and it is the only thing that proves any of this.
+Twenty-five minutes, once. It is the only thing that proves any of this,
+and the simulator cannot stand in for it.
 
-1. Settings → Reach → Location: **Always**, and **Precise Location on**.
-2. Open Reach, check the lamp says `RECORDING`, then **lock the phone and
-   put it in a pocket.** Not in your hand, and do not look at it.
-3. **Walk for twenty minutes**, somewhere with at least four or five turns
-   — around several blocks beats a straight line. The blue background
-   location indicator should be visible when you glance at the lock
-   screen; that is the indicator this change turned on.
-4. Somewhere in the middle, **go inside for two or three minutes** — a
-   shop or a lobby — then come back out. This is the stall case.
-5. Open Reach. The map should show the whole walk, including the part
-   indoors or a short break across it, with no missing blocks.
-6. Settings → the recorder log. What to look for:
-   - **No `stationary` line while you were walking.** That is the bug.
-   - `gap` lines are expected indoors. `stall` after them is the recovery
-     working; `recovered` is it working.
-   - `fixes` lines roughly every five minutes, with the count arriving far
-     larger than the count stored — that is the thinning, and it means
-     fixes were flowing.
-   - `app` saying it went to the background near the start, and **no
-     further `start` line** until you reopened it. A `start` saying
-     "Relaunched in the background" means iOS killed and relaunched the
-     app mid-walk; it should still have recorded, and that is worth
-     knowing.
-7. If the lamp ever says `NO SIGNAL` while you are plainly walking
-   outdoors with a clear sky, the restart is not working and the answer is
-   option C above.
+**Before you go.** Settings → Reach → Location: **Always**, **Precise
+Location on**. Open Reach, confirm the lamp reads `RECORDING`. In test
+mode, set **Walking accuracy** to whichever you are testing — start with
+**Best**. Note the battery percentage.
+
+**The walk.** Lock the phone and put it in a pocket. Not in your hand, and
+do not look at it.
+
+| minutes | what to do | what it tests |
+|---|---|---|
+| 0–8 | Walk, several turns, around blocks rather than in a line | ordinary recording |
+| 8–11 | Go inside — a shop or lobby — and stay there | the stall, and that GPS is *not* switched off |
+| 11–19 | Back out, walk a different way, including one street you walked already | recovery, and that it did not lose the thread |
+| 19–22 | Sit still outdoors, phone still pocketed | the rest state: ~3 min in, accuracy should drop |
+| 22–25 | Get up and walk again | recovery from resting, which should be instant |
+
+**Then open Reach** and read the recorder log in Settings.
+
+What should be there:
+
+- a `trial` line saying **app awake 90%+ of it**. This is the headline. If
+  it says 30%, nothing else matters and the app is still being suspended.
+- `moving` → `resting` around minute 22, and **no `stationary` line at
+  all** — 25 minutes is nowhere near the 30 minutes that switches GPS off.
+- `gap` lines while you were indoors, then `stall`, then `recovered`.
+- `fixes` lines every five minutes, received far exceeding saved.
+- `accuracy` lines where you expect them, and nowhere else.
+
+What means it is still broken:
+
+- **a `stationary` line while you were walking.** That is the original bug.
+- the lamp reading `NO SIGNAL` while you are outdoors under open sky.
+- awake well under 90%.
+- a `start` line saying "Relaunched in the background" mid-walk — survivable,
+  but it means iOS killed the app, and that is worth knowing.
+
+**Then do it again at 100 m** and compare the two `trial` lines: battery
+used per hour, and how much of the route each one got. That comparison is
+the point of the switch, and it is the only way the battery question gets
+a real answer.

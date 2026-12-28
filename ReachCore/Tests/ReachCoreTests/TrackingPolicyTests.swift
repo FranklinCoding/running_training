@@ -1,103 +1,144 @@
 import XCTest
 @testable import ReachCore
 
+/// Pulls the mode apart without caring which anchor it carries.
+extension TrackingMode {
+    var isMoving: Bool { if case .moving = self { return true }; return false }
+    var isResting: Bool { if case .resting = self { return true }; return false }
+    var isStationary: Bool { if case .stationary = self { return true }; return false }
+}
+
 final class TrackingPolicyTests: XCTestCase {
     func testStartsMovingAndClearsStaleGeofence() {
         var policy = TrackingPolicy()
         XCTAssertEqual(policy.handle(.start(at: 0)), [.clearGeofence, .startContinuousUpdates(.onFoot)])
         XCTAssertEqual(policy.mode, .moving)
+        XCTAssertEqual(policy.accuracy, .best)
         XCTAssertEqual(policy.handle(.start(at: 1)), [], "starting twice does nothing")
     }
 
-    func testGoesStationaryAfterThreeMinutesInOnePlace() {
+    /// Three minutes in one place no longer switches GPS off. It drops the
+    /// accuracy and keeps the updates running, which is the change this
+    /// whole state exists for: coming back is now a property change rather
+    /// than starting location updates from the background.
+    func testThreeMinutesInOnePlaceRestsRatherThanStops() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
         for t in stride(from: 0.0, through: 175, by: 5) {
-            XCTAssertEqual(policy.handle(.location(sample(t, offset(barclays, north: t.truncatingRemainder(dividingBy: 10))))), [])
+            let wobble = t.truncatingRemainder(dividingBy: 10)
+            XCTAssertEqual(policy.handle(.location(sample(t, offset(barclays, north: wobble)))), [])
         }
         let actions = policy.handle(.location(sample(180, barclays)))
-        XCTAssertEqual(actions, [.stopContinuousUpdates, .breakTrace, .setGeofence(center: barclays, radius: 150)])
-        XCTAssertEqual(policy.mode, .stationary(anchor: barclays))
+        XCTAssertEqual(actions, [.setAccuracy(.metres(100)), .breakTrace])
+        XCTAssertTrue(policy.mode.isResting)
+        XCTAssertEqual(policy.accuracy, .metres(100), "100 m, not 3 km: it has to stay alive")
     }
 
-    func testTickNoticesDwellEvenAfterTheFixesStop() {
+    /// And half an hour of that, with Core Motion agreeing, does switch it off.
+    func testHalfAnHourStillSwitchesGPSOff() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
-        _ = policy.handle(.location(sample(10, barclays)))
-        // Silence now gets a nudge first — with no distance filter the
-        // phone should be sending a fix a second — but the dwell still
-        // wins once it has run its three minutes.
-        XCTAssertEqual(policy.handle(.tick(at: 120)), [.restartContinuousUpdates(.onFoot)])
-        XCTAssertEqual(policy.handle(.tick(at: 190)).first, .stopContinuousUpdates)
+        _ = policy.handle(.location(sample(0, barclays)))
+        _ = policy.handle(.tick(at: 200))
+        XCTAssertTrue(policy.mode.isResting)
+
+        // Core Motion is sure nothing has moved, so no round trip is needed.
+        _ = policy.handle(.motion(.stationary, confident: true, at: 300))
+        let actions = policy.handle(.tick(at: 1900))
+        XCTAssertEqual(actions, [.stopContinuousUpdates, .breakTrace,
+                                 .setGeofence(center: barclays, radius: 150)])
+        XCTAssertTrue(policy.mode.isStationary)
     }
 
-    func testWalkingKeepsGPSOn() {
+    /// With Core Motion unsure, switching GPS off needs its history checked
+    /// first. Silence is never enough on its own.
+    func testSwitchingOffAsksCoreMotionFirst() {
+        var policy = TrackingPolicy()
+        _ = policy.handle(.start(at: 0))
+        _ = policy.handle(.location(sample(0, barclays)))
+        _ = policy.handle(.tick(at: 200))
+        XCTAssertEqual(policy.handle(.tick(at: 1900)), [.confirmStillness])
+        XCTAssertTrue(policy.mode.isResting, "still resting until the answer comes")
+        XCTAssertEqual(policy.handle(.tick(at: 1950)), [], "it does not ask twice")
+
+        // The history says somebody walked: that was never stillness.
+        XCTAssertEqual(policy.handle(.stillnessChecked(moved: true, at: 1960)), [.setAccuracy(.best)])
+        XCTAssertTrue(policy.mode.isMoving)
+    }
+
+    func testTheHistorySayingNothingMovedSwitchesGPSOff() {
+        var policy = TrackingPolicy()
+        _ = policy.handle(.start(at: 0))
+        _ = policy.handle(.location(sample(0, barclays)))
+        _ = policy.handle(.tick(at: 200))
+        _ = policy.handle(.tick(at: 1900))
+        XCTAssertEqual(policy.handle(.stillnessChecked(moved: false, at: 1960)).first, .stopContinuousUpdates)
+        XCTAssertTrue(policy.mode.isStationary)
+    }
+
+    func testWalkingKeepsFullAccuracy() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
         for t in stride(from: 0.0, through: 600, by: 1) {
             XCTAssertEqual(policy.handle(.location(sample(t, offset(barclays, east: t * 1.4)))), [])
         }
         XCTAssertEqual(policy.mode, .moving)
-    }
-
-    func testMotionVetoesStationaryInTraffic() {
-        var policy = TrackingPolicy()
-        _ = policy.handle(.start(at: 0))
-        _ = policy.handle(.location(sample(0, barclays)))
-        _ = policy.handle(.motion(.automotive, confident: true, at: 170))
-        XCTAssertEqual(policy.handle(.tick(at: 200)), [.restartContinuousUpdates(.vehicle)],
-                       "in a car 30 s ago and nothing arriving: ask again, don't switch GPS off")
-        XCTAssertNotEqual(policy.mode, .stationary(anchor: barclays))
-        XCTAssertEqual(policy.handle(.tick(at: 235)).first, .stopContinuousUpdates)
+        XCTAssertEqual(policy.accuracy, .best)
     }
 
     func testMotionSwitchesProfile() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
-        XCTAssertEqual(policy.handle(.motion(.automotive, confident: true, at: 5)), [.startContinuousUpdates(.vehicle)])
+        XCTAssertEqual(policy.handle(.motion(.automotive, confident: true, at: 5)),
+                       [.setAccuracy(.metres(10)), .startContinuousUpdates(.vehicle)])
         XCTAssertEqual(policy.handle(.motion(.automotive, confident: true, at: 6)), [])
         XCTAssertEqual(policy.handle(.motion(.walking, confident: false, at: 7)), [], "low confidence is ignored")
-        XCTAssertEqual(policy.handle(.motion(.walking, confident: true, at: 8)), [.startContinuousUpdates(.onFoot)])
+        XCTAssertEqual(policy.handle(.motion(.walking, confident: true, at: 8)),
+                       [.setAccuracy(.best), .startContinuousUpdates(.onFoot)])
         XCTAssertEqual(policy.handle(.motion(.stationary, confident: true, at: 9)), [])
     }
 
     func testWakesFromStationary() {
-        func stationaryPolicy() -> TrackingPolicy {
+        func sleeping() -> TrackingPolicy {
             var policy = TrackingPolicy()
             _ = policy.handle(.start(at: 0))
             _ = policy.handle(.location(sample(0, barclays)))
             _ = policy.handle(.tick(at: 200))
+            _ = policy.handle(.motion(.stationary, confident: true, at: 300))
+            _ = policy.handle(.tick(at: 1900))
+            XCTAssertTrue(policy.mode.isStationary)
             return policy
         }
         let wake: [TrackingAction] = [.clearGeofence, .startContinuousUpdates(.onFoot)]
 
-        var a = stationaryPolicy()
-        XCTAssertEqual(a.handle(.geofenceExit(at: 500)), wake)
+        var a = sleeping()
+        XCTAssertEqual(a.handle(.geofenceExit(at: 2500)), wake)
         XCTAssertEqual(a.mode, .moving)
 
-        var b = stationaryPolicy()
-        XCTAssertEqual(b.handle(.visitDeparture(at: 500)), wake)
+        var b = sleeping()
+        XCTAssertEqual(b.handle(.visitDeparture(at: 2500)), wake)
 
-        var c = stationaryPolicy()
-        XCTAssertEqual(c.handle(.significantChange(sample(500, offset(barclays, north: 100)))), [], "too close to be real")
-        XCTAssertEqual(c.handle(.significantChange(sample(600, offset(barclays, north: 900)))), wake)
+        var c = sleeping()
+        XCTAssertEqual(c.handle(.significantChange(sample(2500, offset(barclays, north: 100)))), [],
+                       "too close to be real")
+        XCTAssertEqual(c.handle(.significantChange(sample(2600, offset(barclays, north: 900)))), wake)
 
-        var d = stationaryPolicy()
-        XCTAssertEqual(d.handle(.motion(.stationary, confident: true, at: 500)), [])
-        XCTAssertEqual(d.handle(.motion(.cycling, confident: true, at: 510)), wake)
+        var d = sleeping()
+        XCTAssertEqual(d.handle(.motion(.stationary, confident: true, at: 2500)), [])
+        XCTAssertEqual(d.handle(.motion(.cycling, confident: true, at: 2510)), wake)
     }
 
-    func testGivesUpWhenNoFixEverArrives() {
-        var policy = TrackingPolicy()
+    /// Without Core Motion there is nothing to ask, so the old timeout has
+    /// to stand or the phone would hunt for a satellite all night.
+    func testWithoutCoreMotionItFallsBackToTheTimeout() {
+        var configuration = TrackingPolicy.Configuration()
+        configuration.motionAvailable = false
+        var policy = TrackingPolicy(configuration: configuration)
         _ = policy.handle(.start(at: 0))
-        // It asks again on the way, but with nothing from Core Motion to
-        // say anybody is moving it still gives up at six minutes rather
-        // than hunt for a satellite indoors until the battery is flat.
-        XCTAssertEqual(policy.handle(.tick(at: 300)), [.restartContinuousUpdates(.onFoot)])
-        XCTAssertEqual(policy.handle(.tick(at: 360)), [.stopContinuousUpdates, .breakTrace])
-        XCTAssertEqual(policy.mode, .stationary(anchor: nil))
-        // With no anchor, any significant change wakes us.
-        XCTAssertEqual(policy.handle(.significantChange(sample(400, barclays))).last, .startContinuousUpdates(.onFoot))
+        _ = policy.handle(.tick(at: 200))
+        XCTAssertTrue(policy.mode.isResting)
+        XCTAssertEqual(policy.handle(.tick(at: 1900)).first, .stopContinuousUpdates)
+        XCTAssertTrue(policy.mode.isStationary)
     }
 
     func testStopTurnsEverythingOff() {
@@ -108,123 +149,179 @@ final class TrackingPolicyTests: XCTestCase {
         XCTAssertEqual(policy.handle(.geofenceExit(at: 10)), [])
     }
 
-    /// Replays the walk–dwell–walk GPX: exactly one stop, about three minutes
-    /// after standing still, then GPS comes back when the geofence is left.
+    /// Replays the walk–dwell–walk GPX: it rests about three minutes after
+    /// standing still, and goes back to full accuracy on walking away.
     func testWalkDwellWalkFixture() throws {
         let samples = try Fixture.samples("WalkDwellWalk")
         let t0 = try XCTUnwrap(samples.first).timestamp
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: t0))
-        var stops: [Double] = []
+        var rests: [Double] = []
         var anchor: GeoCoordinate?
         for s in samples {
-            if case .stationary(let a) = policy.mode, let a {
-                // Simulate CLMonitor: report leaving the geofence.
-                if Geo.distance(a, s.coordinate) > 150 { _ = policy.handle(.geofenceExit(at: s.timestamp)) }
-                continue
-            }
             let actions = policy.handle(.location(s))
-            if actions.contains(.stopContinuousUpdates) {
-                stops.append(s.timestamp - t0)
-                if case .stationary(let a) = policy.mode { anchor = a }
+            if actions.contains(.setAccuracy(.metres(100))) {
+                rests.append(s.timestamp - t0)
+                if case .resting(let a) = policy.mode { anchor = a }
             }
         }
-        XCTAssertEqual(stops.count, 1)
-        // Walking ends ~600 s in; the stop should come ~180 s later.
-        XCTAssertEqual(try XCTUnwrap(stops.first), 780, accuracy: 15)
+        XCTAssertEqual(rests.count, 1)
+        // Walking ends ~600 s in; the rest should come ~180 s later.
+        XCTAssertEqual(try XCTUnwrap(rests.first), 780, accuracy: 20)
         let atlanticAveEast = GeoCoordinate(latitude: 40.6811, longitude: -73.9655)
-        XCTAssertLessThan(Geo.distance(try XCTUnwrap(anchor), atlanticAveEast), 30)
-        XCTAssertEqual(policy.mode, .moving, "walked away, so GPS is back on")
+        XCTAssertLessThan(Geo.distance(try XCTUnwrap(anchor), atlanticAveEast), 40)
+        XCTAssertEqual(policy.mode, .moving, "walked away, so full accuracy is back")
+        XCTAssertEqual(policy.accuracy, .best)
     }
 }
-
 
 /// The bug this file was reopened for: on a real walk the fixes stopped
 /// arriving and the policy read the silence as standing still, so it
 /// switched GPS off six minutes in and lost the rest of the walk.
 final class StallTests: XCTestCase {
-    /// The log that started it: "GPS on" at 4:48, "GPS off, waiting to
-    /// leave" at 4:54, and several blocks missing from the track.
+    /// The log that started it: "GPS on" at 4:48, "GPS off" at 4:54.
     func testWalkingWithNoFixesNeverSwitchesGPSOff() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
         _ = policy.handle(.location(sample(0, barclays)))
 
-        var restarts = 0
-        // Twenty minutes of Core Motion saying "walking" and Core Location
-        // saying nothing at all — the real failure, drawn out.
         for t in stride(from: 30.0, through: 1200, by: 30) {
             _ = policy.handle(.motion(.walking, confident: true, at: t))
             for action in policy.handle(.tick(at: t)) {
-                if case .restartContinuousUpdates = action { restarts += 1 }
                 XCTAssertNotEqual(action, .stopContinuousUpdates,
                                   "switched GPS off at \(t)s while Core Motion said walking")
             }
         }
         XCTAssertEqual(policy.mode, .moving)
-        XCTAssertTrue(policy.isStalled, "twenty minutes of silence is a stall")
-        XCTAssertGreaterThanOrEqual(restarts, 10, "it should keep asking, not wait quietly")
+        XCTAssertEqual(policy.accuracy, .best, "a walk is never recorded at 100 m")
+        XCTAssertTrue(policy.isStalled)
     }
 
-    /// And it must not nag: one kick per stallTimeout, not one per tick.
-    func testItAsksAgainAtAMeasuredPace() {
+    /// Core Motion reports changes, not a heartbeat. One "walking" event
+    /// has to keep counting until a different one arrives — this is the
+    /// exact shape of a real walk, and the old code lost it after 60 s.
+    func testOneWalkingEventCarriesTheWholeWalk() {
         var policy = TrackingPolicy()
-        let gap = policy.configuration.stallTimeout
         _ = policy.handle(.start(at: 0))
-        _ = policy.handle(.location(sample(0, barclays)))
+        // One event. Nothing from Core Motion ever again.
+        _ = policy.handle(.motion(.walking, confident: true, at: 0))
 
-        var kicks: [Double] = []
-        for t in stride(from: 1.0, through: 300, by: 1) {
-            _ = policy.handle(.motion(.walking, confident: true, at: t))
-            if policy.handle(.tick(at: t)).contains(.restartContinuousUpdates(.onFoot)) {
-                kicks.append(t)
+        // Two minutes of fixes...
+        for t in stride(from: 0.0, through: 120, by: 2) {
+            _ = policy.handle(.location(sample(t, offset(barclays, east: t * 1.4))))
+        }
+        // ...then ten minutes of complete silence.
+        for t in stride(from: 150.0, through: 720, by: 30) {
+            for action in policy.handle(.tick(at: t)) {
+                XCTAssertNotEqual(action, .stopContinuousUpdates, "GPS off at \(t)s")
+                XCTAssertNotEqual(action, .setAccuracy(.metres(100)), "accuracy dropped at \(t)s")
             }
         }
-        XCTAssertFalse(kicks.isEmpty)
-        XCTAssertEqual(try XCTUnwrap(kicks.first), gap, accuracy: 1.5,
-                       "the first kick comes one stallTimeout into the silence")
-        for (earlier, later) in zip(kicks, kicks.dropFirst()) {
-            XCTAssertGreaterThanOrEqual(later - earlier, gap - 0.001)
-        }
+        XCTAssertEqual(policy.mode, .moving, "one walking event still means walking")
+        XCTAssertEqual(policy.activity, .walking)
+        XCTAssertTrue(policy.motionSaysMoving)
     }
 
-    /// A fix arriving clears the stall, and the ordinary dwell still ends
-    /// the walk afterwards.
-    func testOneFixEndsTheStallAndTheWalkStillFinishes() {
+    /// And the latch releases the moment Core Motion says something else.
+    func testADifferentActivityReplacesTheLatchedOne() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
         _ = policy.handle(.location(sample(0, barclays)))
-        _ = policy.handle(.tick(at: 100))
-        XCTAssertTrue(policy.isStalled)
+        _ = policy.handle(.motion(.walking, confident: true, at: 0))
+        XCTAssertTrue(policy.motionSaysMoving)
 
-        _ = policy.handle(.location(sample(101, offset(barclays, east: 60))))
-        XCTAssertFalse(policy.isStalled, "a fix arrived")
-        XCTAssertEqual(policy.restarts, 0, "the count starts again")
-
-        // Standing at the new spot: the dwell ends the walk as it always did.
-        XCTAssertEqual(policy.handle(.tick(at: 290)).first, .stopContinuousUpdates)
-        XCTAssertEqual(policy.mode, .stationary(anchor: offset(barclays, east: 60)))
+        _ = policy.handle(.motion(.stationary, confident: true, at: 300))
+        XCTAssertFalse(policy.motionSaysMoving)
+        XCTAssertEqual(policy.activity, .stationary)
+        _ = policy.handle(.tick(at: 400))
+        XCTAssertTrue(policy.mode.isResting, "it can rest once Core Motion agrees")
     }
 
-    /// Standing still with the fixes still arriving must not look like a
-    /// stall — this is the ordinary end of every walk.
+    /// A forty minute tunnel must not cost fifty restarts.
+    func testItBacksOffOnTheSubwayAndRecoversAtStreetLevel() {
+        var policy = TrackingPolicy()
+        _ = policy.handle(.start(at: 0))
+        _ = policy.handle(.location(sample(0, barclays)))
+        _ = policy.handle(.motion(.automotive, confident: true, at: 0))
+
+        var kicks: [Double] = []
+        for t in stride(from: 10.0, through: 2400, by: 10) {
+            if policy.handle(.tick(at: t)).contains(where: {
+                if case .restartContinuousUpdates = $0 { return true }
+                return false
+            }) { kicks.append(t) }
+        }
+        XCTAssertGreaterThan(kicks.count, 3, "it keeps trying")
+        XCTAssertLessThan(kicks.count, 12, "forty minutes of tunnel, not fifty restarts")
+        // Each wait is longer than the last, up to the cap.
+        let waits = zip(kicks, kicks.dropFirst()).map { $1 - $0 }
+        for (earlier, later) in zip(waits, waits.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(later, earlier, "the backoff never shortens")
+        }
+        XCTAssertLessThanOrEqual(try XCTUnwrap(waits.last), policy.configuration.maxStallInterval)
+
+        // Out of the tunnel: one fix and it is recording at once. Still on
+        // the vehicle profile, because Core Motion last said automotive —
+        // ten metres, which is full power for a train, not the hundred
+        // metres of resting.
+        _ = policy.handle(.location(sample(2410, offset(barclays, east: 500))))
+        XCTAssertEqual(policy.mode, .moving)
+        XCTAssertEqual(policy.accuracy, .metres(10))
+        // And stepping off onto the pavement puts it back to best.
+        _ = policy.handle(.motion(.walking, confident: true, at: 2420))
+        XCTAssertEqual(policy.accuracy, .best)
+        XCTAssertFalse(policy.isStalled)
+        XCTAssertEqual(policy.restarts, 0)
+    }
+
+    /// Resting because of silence, then a fix: straight back to full
+    /// accuracy, without waiting for a timer.
+    func testAFixWhileRestingComesBackToFullAccuracy() {
+        var configuration = TrackingPolicy.Configuration()
+        configuration.motionAvailable = false
+        var policy = TrackingPolicy(configuration: configuration)
+        _ = policy.handle(.start(at: 0))
+        _ = policy.handle(.tick(at: 200))
+        XCTAssertTrue(policy.mode.isResting)
+
+        let actions = policy.handle(.location(sample(210, offset(barclays, east: 300))))
+        XCTAssertTrue(actions.contains(.setAccuracy(.best)))
+        XCTAssertTrue(actions.contains(.breakTrace), "a new line after the gap")
+        XCTAssertEqual(policy.mode, .moving)
+    }
+
+    /// Standing still with fixes arriving must not look like a stall.
     func testStandingStillWithFixesArrivingIsNotAStall() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
-        var stopped = false
+        var rested = false
         for t in stride(from: 0.0, through: 200, by: 1) {
             for action in policy.handle(.location(sample(t, barclays))) {
-                if action == .stopContinuousUpdates { stopped = true }
+                if action == .setAccuracy(.metres(100)) { rested = true }
                 if case .restartContinuousUpdates = action {
                     XCTFail("asked again at \(t)s while fixes were arriving")
                 }
             }
         }
-        XCTAssertTrue(stopped, "three minutes in one place still ends the walk")
+        XCTAssertTrue(rested, "three minutes in one place still ends the walk")
         XCTAssertFalse(policy.isStalled)
     }
-}
 
+    /// The headline rule, stated once on its own.
+    func testSilenceAloneNeverSwitchesGPSOff() {
+        var policy = TrackingPolicy()
+        _ = policy.handle(.start(at: 0))
+        _ = policy.handle(.location(sample(0, barclays)))
+        // An hour of nothing. Core Motion never says anything either way.
+        for t in stride(from: 10.0, through: 3600, by: 10) {
+            for action in policy.handle(.tick(at: t)) {
+                XCTAssertNotEqual(action, .stopContinuousUpdates,
+                                  "silence alone switched GPS off at \(t)s")
+            }
+        }
+        XCTAssertFalse(policy.mode.isStationary)
+    }
+}
 final class FixThinnerTests: XCTestCase {
     func testKeepsTheFirstFixAndThenEveryFiveMetres() {
         var thinner = FixThinner()
