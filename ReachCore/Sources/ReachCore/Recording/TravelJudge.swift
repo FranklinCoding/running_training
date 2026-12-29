@@ -128,8 +128,23 @@ public struct TravelJudge: Sendable {
         }
         ordered = ordered.filter { $0.end > $0.start }
         guard !ordered.isEmpty else { return [] }
-        var stretches = foldTrafficStopsIntoRides(ordered)
+        // One stop can arrive as several records. Core Motion reports a
+        // change at a time, and it changes its mind about what standing
+        // still is called: "stationary", then "unknown", then "stationary"
+        // again, all within one wait at a crossing. Each of those is
+        // unclear, and each has walking on only one side of it, so neither
+        // fold below could see a stop at all — and a stop long enough to
+        // break a walk in two was then split into pieces short enough that
+        // every one of them looked harmless. They are run together first,
+        // and the limits below are then applied to the whole wait.
+        var stretches = mergeNeighbours(ordered)
+        stretches = foldTrafficStopsIntoRides(stretches)
+        // Folding a stop into the ride on either side of it can leave two
+        // rides with a third between them, so the blocks are run together
+        // again before the next fold reads the sides of anything.
+        stretches = mergeNeighbours(stretches)
         stretches = foldPausesIntoWalks(stretches)
+        stretches = mergeNeighbours(stretches)
         stretches = dropBriefWalksInsideRides(stretches, samples: samples, steps: steps)
         return join(stretches)
     }
@@ -142,6 +157,25 @@ public struct TravelJudge: Sendable {
         // to depends on what surrounds it, and that is decided below.
         case .stationary, .unknown: return .unclear
         }
+    }
+
+    /// Runs consecutive records of the same kind together.
+    ///
+    /// Only where they actually touch. A gap between two records is time
+    /// nobody observed, and closing it here would be claiming the phone
+    /// stood still through hours it was switched off for.
+    private func mergeNeighbours(_ stretches: [Stretch]) -> [Stretch] {
+        var result: [Stretch] = []
+        for stretch in stretches {
+            if var last = result.last, last.travel == stretch.travel,
+               stretch.start <= last.end {
+                last.end = max(last.end, stretch.end)
+                result[result.count - 1] = last
+            } else {
+                result.append(stretch)
+            }
+        }
+        return result
     }
 
     private func foldTrafficStopsIntoRides(_ stretches: [Stretch]) -> [Stretch] {

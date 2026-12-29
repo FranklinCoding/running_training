@@ -173,6 +173,20 @@ final class MotionSpellRecord {
     /// How sure Core Motion was, as it reported it. Low-confidence spells
     /// are kept but are not acted on.
     var confident: Bool
+    /// How many steps the pedometer counted over this spell, or -1 if it
+    /// has not answered about it yet.
+    ///
+    /// iOS forgets the step count after about a week, the same as the
+    /// activity history, and the step count is what separates a real short
+    /// walk between two rides from a phone calling slow traffic "walking".
+    /// So it is copied out and kept here, against the spell it belongs to —
+    /// which is also exactly the span the judge reasons about.
+    ///
+    /// -1 rather than 0 because "nobody asked" and "nobody moved" are
+    /// different findings, and a query that failed must never be written
+    /// down as the second. Existing records default to -1 and are asked
+    /// about on the next launch while iOS can still answer.
+    var steps: Int = -1
 
     init(start: Date, seconds: Double, kind: MotionKind, confident: Bool) {
         self.id = "\(Int(start.timeIntervalSince1970.rounded()))-\(kind.rawValue)"

@@ -115,6 +115,11 @@ struct EnamelApp: View {
                 // A week after a drive there is no way left to know it was
                 // a drive, and a rebuilt map would light the road again.
                 await AppServices.shared.activity.backfill()
+                // And the step counts for the spells it has just settled.
+                // iOS forgets these on the same week-long clock, and they
+                // are what tells a real short walk between two rides from a
+                // phone calling slow traffic "walking".
+                await AppServices.shared.activity.countSteps()
                 // With the activity history as good as it is going to get,
                 // the hexagons can be recomputed from the fixes. Only on a
                 // rules change, and only over real recorded data: a test
@@ -129,12 +134,17 @@ struct EnamelApp: View {
                 let activity = AppServices.shared.activity
                 let changed = activity.earliestEvidenceChange
                 if let changed {
-                    engine.reconsiderFrom = changed
+                    await engine.reconsider(from: changed)
                     activity.forgetEvidenceChange()
                 }
                 if overRealData, HexagonRebuild.isNeeded() || changed != nil {
-                    HexagonRebuild(store: AppServices.shared.store,
-                                   history: activity).run()
+                    // The reading and the tracing happen off this thread;
+                    // only the swap comes back here. And the figures on
+                    // screen were worked out before any of it, so they are
+                    // counted again once the summary underneath has moved.
+                    let rebuilt = await HexagonRebuild(store: AppServices.shared.store,
+                                                       history: activity).run()
+                    if rebuilt { recount() }
                 }
                 await AppServices.shared.gaps.keepWhatIsStillRemembered()
                 // Then the slow half: laying the walking onto the streets.
@@ -371,6 +381,9 @@ struct EnamelApp: View {
             },
             activity: { from, to in
                 await AppServices.shared.activity.spells(from: from, to: to)
+            },
+            steps: { from, to in
+                await AppServices.shared.activity.steps(from: from, to: to)
             },
             guessed: {
                 // Never over test data: a guess about a real walk drawn on

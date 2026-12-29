@@ -61,6 +61,19 @@ final class RecordingStore {
             + pending.filter { $0.timestamp >= date.timeIntervalSince1970 }
     }
 
+    /// The stored fixes as they sit on disk, undecoded, with the ones not
+    /// yet written.
+    ///
+    /// For work that wants to decode away from the main thread: bytes cross
+    /// the boundary, no SwiftData object does.
+    func payloads(since date: Date) -> (stored: [Data], unsaved: [LocationSample]) {
+        let descriptor = FetchDescriptor<PointBatch>(predicate: #Predicate { $0.end >= date },
+                                                     sortBy: [SortDescriptor(\.start)])
+        let batches = (try? context.fetch(descriptor)) ?? []
+        return (batches.map(\.payload),
+                pending.filter { $0.timestamp >= date.timeIntervalSince1970 })
+    }
+
     // MARK: Cells
 
     func allCells() -> [H3Cell] {
@@ -95,7 +108,10 @@ final class RecordingStore {
     /// One save, so there is no instant where the old cells are gone and
     /// the new ones are not yet there. The fixes are not involved: this
     /// only rewrites the summary of them.
-    func replaceCells(with rebuilt: [Int64: (passes: Int, first: Double, last: Double)]) {
+    /// Returns whether the swap reached the disk. A failed save leaves the
+    /// old cells in place and must not be reported as a rebuild.
+    @discardableResult
+    func replaceCells(with rebuilt: [Int64: (passes: Int, first: Double, last: Double)]) -> Bool {
         let existing = (try? context.fetch(FetchDescriptor<ExploredCell>())) ?? []
         for cell in existing where rebuilt[cell.cellID] == nil {
             context.delete(cell)
@@ -117,7 +133,7 @@ final class RecordingStore {
             }
         }
         cells = nil
-        save()
+        return save()
     }
 
     private func loadCells() -> [Int64: ExploredCell] {
@@ -160,12 +176,21 @@ final class RecordingStore {
         }
     }
 
-    func save() {
-        guard context.hasChanges else { return }
+    /// Returns whether the store is on disk as the caller left it.
+    ///
+    /// Nothing to write counts as written. A caller that marks a long piece
+    /// of work as finished needs to know the difference between that and a
+    /// failure, because recording a rebuild as done when its save threw
+    /// means the broken summary is never rebuilt again.
+    @discardableResult
+    func save() -> Bool {
+        guard context.hasChanges else { return true }
         do {
             try context.save()
+            return true
         } catch {
             Self.logger.error("Save failed: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 }

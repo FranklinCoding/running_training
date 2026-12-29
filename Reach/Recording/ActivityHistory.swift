@@ -57,6 +57,12 @@ final class ActivityHistory {
 
     private let store: RecordingStore
     private let manager = CMMotionActivityManager()
+    private let pedometer = CMPedometer()
+    /// A duration correction smaller than this is not worth rebuilding the
+    /// map for. Core Motion's own account of a spell wobbles by a second or
+    /// two between reads, and treating that as late evidence had the whole
+    /// summary recomputed on launches where nothing had really changed.
+    nonisolated static let tinyChange: TimeInterval = 5
 
     private(set) var spellsKept = 0
     private(set) var lastBackfill: Date?
@@ -138,6 +144,70 @@ final class ActivityHistory {
         return ends > record.start ? ends : nil
     }
 
+    /// What the pedometer counted, spell by spell, over a window.
+    ///
+    /// Only spells that were actually asked about are handed out. A spell
+    /// with no answer contributes nothing rather than nought steps, because
+    /// nought steps is evidence that nobody walked and "not asked" is not.
+    func steps(from: Date, to: Date) -> [TravelJudge.Steps] {
+        let lookBack = from.addingTimeInterval(-Self.longestSpell)
+        var descriptor = FetchDescriptor<MotionSpellRecord>(
+            predicate: #Predicate { $0.start >= lookBack && $0.start <= to && $0.steps >= 0 },
+            sortBy: [SortDescriptor(\.start)])
+        descriptor.fetchLimit = 20_000
+        let records = (try? store.context.fetch(descriptor)) ?? []
+        return records.compactMap { record in
+            let ends = record.start.addingTimeInterval(record.seconds)
+            guard record.seconds > 0, ends > from else { return nil }
+            return TravelJudge.Steps(start: record.start.timeIntervalSince1970,
+                                     end: ends.timeIntervalSince1970,
+                                     steps: record.steps)
+        }
+    }
+
+    /// Asks the pedometer about every settled spell nobody has asked about.
+    ///
+    /// Run after the activity back-fill, for the same reason: iOS answers
+    /// for about a week and then the count is gone for good. A spell is only
+    /// asked about once it has a duration — an open one has no window to
+    /// ask about yet — and a failed query leaves the record as it was, so
+    /// nothing good is ever written over by a refusal.
+    func countSteps(now: Date = Date()) async {
+        guard CMPedometer.isStepCountingAvailable() else { return }
+        let earliest = now.addingTimeInterval(-Self.remembers)
+        var descriptor = FetchDescriptor<MotionSpellRecord>(
+            predicate: #Predicate { $0.start >= earliest && $0.steps < 0 && $0.seconds > 0 },
+            sortBy: [SortDescriptor(\.start, order: .reverse)])
+        // A bound, so a first launch over a week of history cannot turn
+        // into a thousand serial queries. The rest are picked up next time.
+        descriptor.fetchLimit = 400
+        let records = (try? store.context.fetch(descriptor)) ?? []
+        guard !records.isEmpty else { return }
+        var counted = 0
+        for record in records {
+            let ends = record.start.addingTimeInterval(record.seconds)
+            guard ends <= now else { continue }
+            guard let steps = await count(from: record.start, to: ends) else { continue }
+            record.steps = steps
+            counted += 1
+        }
+        guard counted > 0 else { return }
+        store.save()
+    }
+
+    /// Nil when iOS would not answer, which is not the same as nought.
+    private func count(from: Date, to: Date) async -> Int? {
+        await withCheckedContinuation { continuation in
+            pedometer.queryPedometerData(from: from, to: to) { data, error in
+                if error != nil || data == nil {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: data?.numberOfSteps.intValue)
+            }
+        }
+    }
+
     func refreshCount() {
         let descriptor = FetchDescriptor<MotionSpellRecord>()
         spellsKept = (try? store.context.fetchCount(descriptor)) ?? 0
@@ -172,7 +242,11 @@ final class ActivityHistory {
             store.log("motion", "Could not read the activity history — will try again",
                       battery: nil, important: true)
         case .read(let activities):
-            let (added, repaired) = keep(activities)
+            // Where the summary had already been brought up to. Anything
+            // newer than this is time nothing has judged yet, and learning
+            // about it is ordinary forward progress, not late evidence.
+            let judgedUpTo = mark?.latest ?? from
+            let (added, repaired) = keep(activities, judgedUpTo: judgedUpTo)
             let mark = mark ?? newMark(earliest: from, latest: now)
             mark.earliest = min(mark.earliest, from)
             // The mark may only advance to the last activity whose end is
@@ -251,7 +325,8 @@ final class ActivityHistory {
     /// duration forever even once iOS could say what it really was. And
     /// where a live record and the phone's own history disagree, the
     /// phone's history is the better evidence and should win.
-    private func keep(_ activities: [CMMotionActivity]) -> (added: Int, repaired: Int) {
+    private func keep(_ activities: [CMMotionActivity],
+                      judgedUpTo: Date) -> (added: Int, repaired: Int) {
         let ordered = activities.sorted { $0.startDate < $1.startDate }
         var added = 0, repaired = 0
         for (index, activity) in ordered.enumerated() {
@@ -276,16 +351,22 @@ final class ActivityHistory {
                 // live guess, but never overwrite a known duration with
                 // the nothing that an unfinished activity carries.
                 if seconds > 0, existing.seconds != seconds {
+                    // A correction of a second or two is Core Motion
+                    // rounding differently between two reads. Taking it is
+                    // right; rebuilding the whole summary because of it is
+                    // not, and doing so on every launch was what made the
+                    // rebuild look like a fixed cost of opening the app.
+                    let moved = Self.worthRebuilding(change: existing.seconds - seconds)
                     existing.seconds = seconds
                     repaired += 1
-                    noteChange(at: activity.startDate)
+                    if moved { noteChange(at: activity.startDate, judgedUpTo: judgedUpTo) }
                 }
                 existing.confident = confident
                 continue
             }
             store.context.insert(record)
             added += 1
-            noteChange(at: activity.startDate)
+            noteChange(at: activity.startDate, judgedUpTo: judgedUpTo)
         }
         clipOverlaps(around: ordered.first?.startDate)
         return (added, repaired)
@@ -321,7 +402,24 @@ final class ActivityHistory {
         activities.map(\.startDate).max()
     }
 
-    private func noteChange(at when: Date) {
+    /// Records that something already judged has to be judged again.
+    ///
+    /// Only for time that had been judged. Every launch reads activity from
+    /// the mark onwards and stores it, and calling all of that a change had
+    /// the streets and the hexagons rebuilt from scratch every single time
+    /// the app was opened — which is not what late evidence means. Late
+    /// evidence is the phone answering about a stretch that has already
+    /// been settled and drawn.
+    /// Whether a correction to a stored duration is news or rounding.
+    nonisolated static func worthRebuilding(change: TimeInterval) -> Bool {
+        abs(change) > tinyChange
+    }
+
+    /// Whether a moment had already been judged and drawn.
+    nonisolated static func alreadyJudged(_ when: Date, upTo: Date) -> Bool { when < upTo }
+
+    private func noteChange(at when: Date, judgedUpTo: Date) {
+        guard Self.alreadyJudged(when, upTo: judgedUpTo) else { return }
         earliestEvidenceChange = min(earliestEvidenceChange ?? when, when)
     }
 

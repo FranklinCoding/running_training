@@ -157,4 +157,89 @@ final class ActivityHistoryTests: XCTestCase {
                                      "no two spells claim the same seconds")
         }
     }
+    // MARK: Steps, kept past the week iOS remembers
+
+    /// Only spells the pedometer was actually asked about are handed out.
+    ///
+    /// Nought steps means nobody walked, which is evidence. "Nobody asked"
+    /// is not, and handing it over as nought would have the judge call a
+    /// real walk a car.
+    @MainActor
+    func testOnlySpellsWithAnAnswerContributeSteps() throws {
+        let store = try store()
+        let history = makeHistory(store, alive: noon)
+
+        let asked = MotionSpellRecord(start: noon, seconds: 120, kind: .walking,
+                                      confident: true)
+        asked.steps = 210
+        let none = MotionSpellRecord(start: noon.addingTimeInterval(200), seconds: 120,
+                                     kind: .walking, confident: true)
+        none.steps = 0
+        let unasked = MotionSpellRecord(start: noon.addingTimeInterval(400), seconds: 120,
+                                        kind: .walking, confident: true)
+        for record in [asked, none, unasked] { store.context.insert(record) }
+        store.save()
+
+        let steps = history.steps(from: noon.addingTimeInterval(-60),
+                                  to: noon.addingTimeInterval(600))
+        XCTAssertEqual(steps.count, 2, "the two that were asked about, and not the third")
+        XCTAssertEqual(steps.map(\.steps).sorted(), [0, 210])
+        XCTAssertEqual(steps.first?.start, noon.timeIntervalSince1970)
+        XCTAssertEqual(steps.first?.end, noon.timeIntervalSince1970 + 120)
+    }
+
+    /// A stored count is never written over by a query that failed.
+    @MainActor
+    func testAFailedStepQueryKeepsWhatWasAlreadyKnown() async throws {
+        let store = try store()
+        let history = makeHistory(store, alive: noon)
+        let kept = MotionSpellRecord(start: noon, seconds: 120, kind: .walking,
+                                     confident: true)
+        kept.steps = 210
+        store.context.insert(kept)
+        store.save()
+
+        // On the simulator there is no pedometer to answer, so every query
+        // here fails — which is precisely the case being tested.
+        await history.countSteps(now: noon.addingTimeInterval(3600))
+        XCTAssertEqual(kept.steps, 210, "a refusal is not an answer of nought")
+    }
+
+    // MARK: What counts as late evidence
+
+    /// Activity newer than the mark is forward progress, not late evidence.
+    ///
+    /// Every launch reads whatever iOS has learned since last time and
+    /// stores it. Calling all of that a change had the streets and the
+    /// hexagons rebuilt from scratch on every single launch.
+    @MainActor
+    func testNewActivityAtTheTailIsNotLateEvidence() throws {
+        let store = try store()
+        let history = makeHistory(store, alive: noon)
+        history.note(.walking, confident: true, at: noon)
+        XCTAssertNil(history.earliestEvidenceChange,
+                     "writing down what is happening now changes nothing already judged")
+    }
+
+    /// A correction of a second or two is Core Motion rounding, not news.
+    ///
+    /// Taking the correction is right. Rebuilding every street and every
+    /// hexagon because of it is not, and that was the whole cost of opening
+    /// the app.
+    func testATinyDurationCorrectionIsNotLateEvidence() {
+        XCTAssertFalse(ActivityHistory.worthRebuilding(change: 1))
+        XCTAssertFalse(ActivityHistory.worthRebuilding(change: -2))
+        XCTAssertFalse(ActivityHistory.worthRebuilding(change: ActivityHistory.tinyChange))
+        XCTAssertTrue(ActivityHistory.worthRebuilding(change: 60))
+        XCTAssertTrue(ActivityHistory.worthRebuilding(change: -600))
+    }
+
+    /// And only a moment that had already been judged is late evidence.
+    func testOnlyTimeAlreadyJudgedIsLateEvidence() {
+        let mark = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertTrue(ActivityHistory.alreadyJudged(mark.addingTimeInterval(-1), upTo: mark))
+        XCTAssertFalse(ActivityHistory.alreadyJudged(mark, upTo: mark))
+        XCTAssertFalse(ActivityHistory.alreadyJudged(mark.addingTimeInterval(60), upTo: mark))
+    }
+
 }

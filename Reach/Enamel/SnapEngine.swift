@@ -38,7 +38,18 @@ actor SnapEngine {
     private(set) var leftOutAsRiding = 0
     /// Set when the activity history answers for a time already matched,
     /// so that time can be judged again. See `walking`.
-    var reconsiderFrom: Date?
+    private var reconsiderFrom: Date?
+
+    /// Asks for a stretch of already-settled time to be judged again.
+    ///
+    /// An actor's own method, not a property anybody may reach in and set.
+    /// Writing to it from the main actor compiled — with a warning, under
+    /// the older language mode — and did the write without ever hopping
+    /// onto this actor, which is a data race against a snapping run reading
+    /// it. Set through here it is an ordinary isolated write.
+    func reconsider(from when: Date) {
+        reconsiderFrom = min(reconsiderFrom ?? when, when)
+    }
 
     nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
         -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate],
@@ -95,6 +106,7 @@ actor SnapEngine {
                  mark: @Sendable () async -> SnappedStore.Fingerprint,
                  fixes: @Sendable (Date) async -> ([Data], [LocationSample]),
                  activity: @Sendable (Date, Date) async -> [GapWitness.Spell] = { _, _ in [] },
+                 steps: @Sendable (Date, Date) async -> [TravelJudge.Steps] = { _, _ in [] },
                  guessed: @Sendable () async -> [MapMatcher.Run] = { [] },
                  now: Date = Date()) async -> SnappedWalking? {
         guard let network = CityNetwork.load() else { return nil }
@@ -166,20 +178,38 @@ actor SnapEngine {
         // The fixes themselves are untouched on disk. This decides what
         // counts, not what is kept, and raising the rules version makes
         // every walk be judged again from the original record.
+        //
+        // The walks come back as groups, and they stay groups. Pouring them
+        // into one array was how a bus ride stopped being a boundary: the
+        // matcher saw two legs near each other and nothing to say that a
+        // vehicle had been between them.
+        var walks: [[LocationSample]] = [samples]
         if let earliest = samples.first?.timestamp, let latest = samples.last?.timestamp {
-            let spells = await activity(Date(timeIntervalSince1970: earliest),
-                                        Date(timeIntervalSince1970: latest))
+            let from = Date(timeIntervalSince1970: earliest)
+            let to = Date(timeIntervalSince1970: latest)
+            let spells = await activity(from, to)
             guard generation == releases else {
                 release()
                 return nil
             }
-            let onFoot = TravelJudge().walks(in: samples, spells: spells)
+            // Steps are the one piece of evidence that separates a real
+            // two-minute walk between two buses from the false minute of
+            // "walking" a phone reports in slow traffic. The judge has
+            // always been able to use them; until now nothing but a test
+            // ever handed it any.
+            let counted = await steps(from, to)
+            guard generation == releases else {
+                release()
+                return nil
+            }
+            let onFoot = TravelJudge().walks(in: samples, spells: spells, steps: counted)
             let kept = onFoot.flatMap { $0 }
             leftOutAsRiding = samples.count - kept.count
             samples = kept
+            walks = onFoot
         }
 
-        let changed = store.add(samples, since: since, networkSize: size,
+        let changed = store.add(walks: walks, since: since, networkSize: size,
                                 fingerprint: fingerprint, now: now)
         // Standing still: no new fix, nothing settled, and an answer
         // already on screen. Doing it all again would cost a few hundred

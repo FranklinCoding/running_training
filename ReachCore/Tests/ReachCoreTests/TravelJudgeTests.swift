@@ -391,4 +391,64 @@ final class RidingAndWalkingTogetherTests: XCTestCase {
         XCTAssertTrue(lit.contains(network.street(of: edge)),
                       "walked once is enough, whatever else happened on it")
     }
+    // MARK: One stop, several records
+
+    /// Core Motion reports a stop as several changes, and changes its mind
+    /// about what standing still is called while it does: stationary, then
+    /// unknown, then stationary again. Each of those is a separate record,
+    /// and none of them has walking on both sides of it — so the fold that
+    /// keeps a stop inside its walk could not see a stop at all.
+    func testAStopSplitAcrossThreeRecordsIsStillOneStop() {
+        let judge = TravelJudge()
+        let whole = judge.readWhatMotionSaid([
+            GapWitness.Spell(kind: .walking, start: 0, seconds: 120),
+            GapWitness.Spell(kind: .stationary, start: 120, seconds: 60),
+            GapWitness.Spell(kind: .walking, start: 180, seconds: 120),
+        ])
+        let split = judge.readWhatMotionSaid([
+            GapWitness.Spell(kind: .walking, start: 0, seconds: 120),
+            GapWitness.Spell(kind: .stationary, start: 120, seconds: 20),
+            GapWitness.Spell(kind: .unknown, start: 140, seconds: 20),
+            GapWitness.Spell(kind: .stationary, start: 160, seconds: 20),
+            GapWitness.Spell(kind: .walking, start: 180, seconds: 120),
+        ])
+        XCTAssertEqual(split.count, 1, "the whole thing is one walk")
+        XCTAssertEqual(split, whole, "and the same walk as when it arrived in one record")
+        XCTAssertEqual(split.first?.travel, .onFoot)
+        XCTAssertEqual(split.first?.seconds, 300)
+    }
+
+    /// The limit applies to the whole wait, not to each record of it.
+    ///
+    /// Three records of eleven minutes each are a wait of over half an hour,
+    /// and half an hour is not a pause in a walk however it is reported.
+    func testTheLimitAppliesToTheWholeWaitNotEachRecord() {
+        let judge = TravelJudge()
+        let eleven = 660.0
+        let split = judge.readWhatMotionSaid([
+            GapWitness.Spell(kind: .walking, start: 0, seconds: 120),
+            GapWitness.Spell(kind: .stationary, start: 120, seconds: eleven),
+            GapWitness.Spell(kind: .unknown, start: 120 + eleven, seconds: eleven),
+            GapWitness.Spell(kind: .stationary, start: 120 + 2 * eleven, seconds: eleven),
+            GapWitness.Spell(kind: .walking, start: 120 + 3 * eleven, seconds: 120),
+        ])
+        XCTAssertEqual(split.count, 3, "the long wait breaks the walk in two")
+        XCTAssertEqual(split.map(\.travel), [.onFoot, .unclear, .onFoot])
+        XCTAssertEqual(split[1].seconds, 3 * eleven,
+                       "and the wait is recorded as the whole of itself")
+    }
+
+    /// The same for a stop in traffic, reported in pieces.
+    func testATrafficStopSplitAcrossRecordsStillFoldsIntoTheRide() {
+        let judge = TravelJudge()
+        let folded = judge.readWhatMotionSaid([
+            GapWitness.Spell(kind: .automotive, start: 0, seconds: 300),
+            GapWitness.Spell(kind: .stationary, start: 300, seconds: 40),
+            GapWitness.Spell(kind: .unknown, start: 340, seconds: 40),
+            GapWitness.Spell(kind: .automotive, start: 380, seconds: 300),
+        ])
+        XCTAssertEqual(folded.count, 1, "one drive with a red light in it")
+        XCTAssertEqual(folded.first?.travel, .riding)
+    }
+
 }

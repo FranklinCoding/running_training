@@ -32,6 +32,18 @@ final class WholePathTests: XCTestCase {
         /// being forty metres out, and that is the case that puts a walk on
         /// the wrong street.
         case drift(seconds: Double, metres: Double, accuracy: Double = 35)
+        /// Time passes and ground is covered with nothing recorded at all:
+        /// the app asleep, or a ride it never saw. None of it is walked, so
+        /// any street lit along the way is a street nobody walked.
+        ///
+        /// `motionSaysWalking` is the awkward case. Core Motion, asked
+        /// later about the same stretch, happily reports one long "walking"
+        /// spell either side of a gap it knows nothing about — so the judge
+        /// sees a single walk with a hole in it, and the only thing left to
+        /// stop the hole being drawn is how long it lasted.
+        case unseen(seconds: Double, blocks: Int, motionSaysWalking: Bool = false)
+        /// Time passes where it stands, with nothing recorded.
+        case asleep(seconds: Double)
     }
 
     struct Journey {
@@ -68,7 +80,11 @@ final class WholePathTests: XCTestCase {
         for edge in edges {
             for point in network.points(of: edge) where path.last != point { path.append(point) }
         }
-        guard path.count > 2 else { throw XCTSkip("no run near the seed") }
+        // Two points is a block: a straight edge is stored as its ends, and
+        // densifying fills it in. Asking for three threw away every
+        // one-block phase, which is exactly the length a short ride or an
+        // unseen hop needs to be.
+        guard path.count >= 2 else { throw XCTSkip("no run near the seed") }
         return Scenarios.densify(path, everyMetres: 8)
     }
 
@@ -154,6 +170,17 @@ final class WholePathTests: XCTestCase {
                 }
                 made.spells.append(GapWitness.Spell(kind: .stationary, start: from,
                                                     seconds: time - from))
+            case .unseen(let seconds, let blocks, let walking):
+                let path = try run(from: at, blocks: blocks, in: network)
+                at = path.last ?? at
+                let from = time
+                time += seconds
+                if walking {
+                    made.spells.append(GapWitness.Spell(kind: .walking, start: from,
+                                                        seconds: seconds))
+                }
+            case .asleep(let seconds):
+                time += seconds
             case .drift(let seconds, let metres, let accuracy):
                 // Indoors: the position wanders across the road and back.
                 let from = time
@@ -201,12 +228,14 @@ final class WholePathTests: XCTestCase {
         let onFoot = TravelJudge().walks(in: samples, spells: made.spells, steps: made.steps)
         let matcher = MapMatcher(network: network)
         var explored = ExploredNetwork(network: network)
-        var pieces = 0
-        for walk in onFoot {
-            let legs = matcher.match(walk)
-            pieces += legs.count
-            explored.add(legs)
-        }
+        // Exactly as the app does it: the walks go to the matcher as
+        // groups. Handing them over one at a time, as this measurement used
+        // to, hid the thing that actually happened in the app — the groups
+        // were poured into one array first, and a rest-join could then
+        // reach across a ride.
+        let legs = matcher.match(walks: onFoot)
+        let pieces = legs.count
+        explored.add(legs)
 
         let walkThick = Scenarios.densify(made.walked, everyMetres: 8)
         let rideThick = made.ridden.isEmpty ? [] : Scenarios.densify(made.ridden, everyMetres: 8)
@@ -416,5 +445,146 @@ final class WholePathTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(r.recovered, 0.9,
                                         "and the walk either side of it survives")
         }
+    }
+
+    // MARK: What must never be joined
+
+    /// A walk, a ride of one block, then a walk starting a block away.
+    ///
+    /// The two walks are near each other along the streets and only moments
+    /// apart, because the ride was short. Nothing in the fixes says a
+    /// vehicle was between them — the ride's own fixes are taken out before
+    /// the matcher sees anything — so the only thing that can say so is the
+    /// judge, by keeping the two walks in separate groups. Flattened into
+    /// one array they were joined, and the ridden block was drawn.
+    func testAWalkARideAndAWalkABlockAwayAreNotJoined() throws {
+        let network = try network()
+        let made = try journey([.walk(blocks: 4), .ride(blocks: 1), .walk(blocks: 3)],
+                               from: seed, in: network)
+        MapMatcher.restsJoined = 0
+        let r = lit(made, in: network)
+        report("walk, ride, walk a block away", r)
+        XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
+                       "nothing may be drawn across the ride")
+        XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1,
+                       "and the ridden block stays dark")
+        XCTAssertGreaterThanOrEqual(r.recovered, 0.9, "both walks still arrive")
+        // The outcome above is necessary but not sufficient, because on
+        // these streets the block the car took is also walked later and a
+        // wrongly drawn line would land on ground that was walked anyway.
+        // What has to be true is that no join was attempted at all: with
+        // the walks flattened into one array this is 1, and the ride stops
+        // being a boundary.
+        XCTAssertEqual(MapMatcher.restsJoined, 0,
+                       "a ride is a boundary, so nothing may be joined across it")
+    }
+
+    /// Two walks hours apart from almost the same doorway.
+    ///
+    /// Along the streets they are one block apart, which is well inside the
+    /// join's reach. What separates them is the afternoon in between, and
+    /// the block between them was not necessarily walked at all — it may
+    /// have been a bus, a car, or the inside of a building.
+    ///
+    /// Both readings of the gap are tried. In the first the phone's history
+    /// says nothing about the hours, so the judge hands over two walks. In
+    /// the second it reports one long walking spell across the lot, so the
+    /// judge hands over one walk with a hole in it, and the only thing left
+    /// to stop the hole being drawn is the limit on how long a rest may be.
+    func testTwoWalksHoursApartAreNotJoined() throws {
+        let network = try network()
+        for claimed in [false, true] {
+            let made = try journey([.walk(blocks: 3),
+                                    .unseen(seconds: 3 * 3600, blocks: 1,
+                                            motionSaysWalking: claimed),
+                                    .walk(blocks: 3)],
+                                   from: seed, in: network)
+            MapMatcher.restsJoined = 0
+            let r = lit(made, in: network)
+            report("two walks three hours apart"
+                   + (claimed ? ", motion claiming one long walk" : ""), r)
+            XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
+                           "the block between them was not walked")
+            XCTAssertGreaterThanOrEqual(r.recovered, 0.9, "both walks still arrive")
+            // As above: the same ground gets walked later on these streets,
+            // so the test that can fail is whether a join happened. Lift
+            // the twenty-minute limit and this is 1 in both readings.
+            XCTAssertEqual(MapMatcher.restsJoined, 0,
+                           "three hours is not a rest in one walk")
+        }
+    }
+
+    /// A leg made of nothing but indoor drift, after a rest.
+    ///
+    /// The fixes arrive on their own, minutes after the walk and minutes
+    /// before the next one, so they are a leg of their own with a single
+    /// run in it — which the old rule skipped outright for not having a
+    /// second run to compare against. They never went anywhere, so no
+    /// street may be lit for them.
+    func testADriftOnlyLegAfterARestLightsNothing() throws {
+        let network = try network()
+        let made = try journey([.walk(blocks: 3),
+                                .asleep(seconds: 600),
+                                .drift(seconds: 900, metres: 20, accuracy: 30),
+                                .asleep(seconds: 600),
+                                .walk(blocks: 3)],
+                               from: seed, in: network)
+        MapMatcher.driftDropped = 0
+        let r = lit(made, in: network)
+        let dropped = MapMatcher.driftDropped
+        report("drift-only leg after a rest", r)
+        XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
+                       "standing indoors lights nothing")
+        XCTAssertGreaterThanOrEqual(r.recovered, 0.9, "the walks either side survive")
+        XCTAssertGreaterThan(dropped, 0, "the drift leg was recognised and dropped")
+
+        // And it drew nothing the same two walks would not have drawn on
+        // their own. A leg of one run used to be waved through untouched.
+        let without = try journey([.walk(blocks: 3), .asleep(seconds: 600),
+                                   .asleep(seconds: 600), .walk(blocks: 3)],
+                                  from: seed, in: network)
+        let plain = lit(without, in: network)
+        report("the same two walks with no drift at all", plain)
+        XCTAssertLessThanOrEqual(r.litMetres, plain.litMetres + 2,
+                                 "the drift added no street of its own")
+    }
+
+    /// One stop, reported as several motion records.
+    ///
+    /// Core Motion changes its mind about what standing still is called —
+    /// stationary, then unknown, then stationary again — and reports each
+    /// as its own record. Neither fold could see a stop at all that way,
+    /// because no single record had walking on both sides of it.
+    func testStopsSplitAcrossSeveralMotionRecords() throws {
+        let network = try network()
+        let made = try journey([.walk(blocks: 8, stopEvery: 90, stopFor: 60)],
+                               from: seed, in: network)
+        // The same journey, with every stop broken into three records the
+        // way the phone actually reports one: stationary, unknown,
+        // stationary. Not one second of it moves.
+        var split = made
+        split.spells = []
+        for spell in made.spells {
+            guard spell.kind == .stationary else {
+                split.spells.append(spell)
+                continue
+            }
+            let third = spell.seconds / 3
+            for (index, kind) in [MotionKind.stationary, .unknown, .stationary].enumerated() {
+                split.spells.append(GapWitness.Spell(
+                    kind: kind, start: spell.start + third * Double(index), seconds: third))
+            }
+        }
+        XCTAssertGreaterThan(split.spells.count, made.spells.count, "the stops are split")
+
+        let whole = lit(made, in: network)
+        let pieces = lit(split, in: network)
+        report("stops as one record", whole)
+        report("stops split across three records", pieces)
+        XCTAssertGreaterThanOrEqual(pieces.recovered, 0.95,
+            "a stop reported in pieces is still one stop")
+        XCTAssertEqual(pieces.wrongMetres, 0, accuracy: 1)
+        XCTAssertEqual(pieces.recovered, whole.recovered, accuracy: 0.02,
+            "and the walk comes out the same as when it arrived in one record")
     }
 }

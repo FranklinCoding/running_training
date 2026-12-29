@@ -52,12 +52,20 @@ public struct MapMatcher: Sendable {
         /// How far apart two legs may be, along the streets, and still be
         /// joined across the rest between them.
         public var joinAcrossRestMetres: Double = 260
+        /// And how long the rest between them may be. A shop stop is
+        /// minutes; two walks separated by an afternoon are two walks, and
+        /// the street between them was not necessarily walked at all.
+        public var restAtMost: Double = 1200
         /// A run shorter than this, sitting on a street nothing else in
         /// the walk touches, is looked at twice before it is believed.
         public var lonelyRunMetres: Double = 45
         /// How tightly the fixes behind such a run have to be bunched for
         /// it to be drift standing still rather than somebody walking.
         public var driftSpread: Double = 30
+        /// And how long they have to have stayed there. Somebody walking
+        /// the short side of a small block covers it in seconds; a phone
+        /// milling about inside a shop does it for minutes.
+        public var millingFor: Double = 120
         /// A fix this far from every street is off the network.
         public var offNetwork: Double = 32
         /// And a run of them this long is somewhere worth opening up.
@@ -198,10 +206,34 @@ public struct MapMatcher: Sendable {
     // MARK: Matching
 
     public func match(_ samples: [LocationSample]) -> [Leg] {
-        let pieces = legs(of: samples)
-        var matched = pieces.compactMap { match(leg: thinned($0)) }
-        matched = matched.map { dropDriftRuns(in: $0) }
-        return joinAcrossRests(matched, legs: pieces)
+        match(walks: [samples])
+    }
+
+    /// Matches several walks, keeping them apart.
+    ///
+    /// What separates one walk from the next is not a gap in the fixes but
+    /// what happened in between: a drive, or time nothing could account
+    /// for. Only the judge knows that, and it says so by handing the fixes
+    /// over in groups. Pouring them into one array first threw that away —
+    /// and then a rest-join could reach across a bus ride, because all it
+    /// could see was two legs that happened to be near each other.
+    public func match(walks: [[LocationSample]]) -> [Leg] {
+        var result: [Leg] = []
+        for walk in walks {
+            let pieces = legs(of: walk)
+            var matched: [Leg] = []
+            var fixes: [[LocationSample]] = []
+            for piece in pieces {
+                guard let leg = match(leg: thinned(piece)) else { continue }
+                matched.append(leg)
+                fixes.append(piece)
+            }
+            for index in matched.indices {
+                matched[index] = dropDriftRuns(in: matched[index], samples: fixes[index])
+            }
+            result.append(contentsOf: joinAcrossRests(matched))
+        }
+        return result
     }
 
     /// Joins two legs across the rest that separated them.
@@ -215,11 +247,15 @@ public struct MapMatcher: Sendable {
     /// it. Where any of that fails the two legs stay apart, because a
     /// drawn line that nobody walked is worse than a gap.
     ///
-    /// Nothing here can cross a real journey. Legs are cut at every gap in
-    /// time and every jump too far to have been walked, so the far side of
-    /// a train ride is hundreds of metres away along the streets and fails
-    /// the distance test outright.
-    private func joinAcrossRests(_ legs: [Leg], legs pieces: [[LocationSample]]) -> [Leg] {
+    /// Nothing here can cross a real journey. Only legs from the same walk
+    /// are ever considered — the caller keeps the walks apart, so a ride or
+    /// a stretch of time nothing could account for is a boundary this never
+    /// sees across — and within one walk the rest itself may not be longer
+    /// than `restAtMost`. Distance alone was not enough: two walks hours
+    /// apart from the same doorway are a few metres apart along the
+    /// streets, and the time between them is time in which anything could
+    /// have happened.
+    private func joinAcrossRests(_ legs: [Leg]) -> [Leg] {
         guard legs.count >= 2 else { return legs }
         var result = [legs[0]]
         for index in 1..<legs.count {
@@ -230,12 +266,18 @@ public struct MapMatcher: Sendable {
                 continue
             }
             let apart = next.started - previous.ended
+            // Long enough ago and it is not a rest in one walk, whatever
+            // the streets say about the distance.
+            guard apart >= 0, apart <= configuration.restAtMost else {
+                result.append(next)
+                continue
+            }
             let joined = routeBetween(from, to, within: configuration.joinAcrossRestMetres)
             // A rest is time spent not moving, so the walking itself has to
             // fit in what is left. With no way of telling how much of the
             // gap was spent walking, the whole gap is allowed — a walk is
             // only ever joined to the next one when the distance is short.
-            if let joined, apart >= 0,
+            if let joined,
                joined.metres <= max(0, apart) * configuration.walkingSpeed {
                 previous.runs.append(contentsOf: joined.runs)
                 previous.ended = next.ended
@@ -251,18 +293,36 @@ public struct MapMatcher: Sendable {
         return result
     }
 
-    /// A short run on a street nothing else in the walk touches, made by
-    /// fixes that never went anywhere, is the building wandering and not a
-    /// walk down that street.
+    /// Fixes that never went anywhere are the building wandering, not a
+    /// walk.
     ///
     /// Standing inside a shop, a phone reports positions that drift across
     /// the road and back. The matcher explains them the only way it can, by
     /// putting them on the nearest street, and a side street nobody entered
-    /// is lit a block from where its owner was standing. The two things
-    /// that give it away are that the run touches nothing else in the walk
-    /// and that the fixes behind it are a cluster rather than a line.
-    func dropDriftRuns(in leg: Leg) -> Leg {
-        guard leg.runs.count > 1 else { return leg }
+    /// is lit a block from where its owner was standing.
+    ///
+    /// The fixes are what settle it, not the shape of the answer. Three
+    /// things were wrong with deciding this from the runs alone: a leg made
+    /// of nothing but drift has a single run and was skipped for not having
+    /// a second one to compare against; anything over `lonelyRunMetres` was
+    /// waved through, although ten minutes of indoor wandering easily lights
+    /// more street than that, so length is now only the fallback for a run
+    /// with no fixes behind it to ask; and `driftSpread` — the one number
+    /// that says what drift looks like — was never read. So this now asks the fixes
+    /// directly: did they cover ground, or did they mill about inside a
+    /// circle no wider than the accuracy the phone claimed?
+    func dropDriftRuns(in leg: Leg, samples: [LocationSample] = []) -> Leg {
+        guard !leg.runs.isEmpty else { return leg }
+        // The whole leg first. Fixes that stay inside a small circle and
+        // finish where they started did not walk down anything, however
+        // much street the matcher laid under them.
+        if milledAbout(samples) {
+            Self.driftDropped += leg.runs.count
+            var blank = leg
+            blank.runs = []
+            return blank
+        }
+
         // Gathered once. Asking "does anything else in this walk touch
         // this?" per run, by scanning the others, is quadratic, and over a
         // year of walking that showed up as minutes of matching time.
@@ -276,24 +336,107 @@ public struct MapMatcher: Sendable {
         }
 
         var kept: [Run] = []
-        for run in leg.runs {
-            // `from` and `to` are metres along the edge, not fractions.
-            guard abs(run.to - run.from) <= configuration.lonelyRunMetres else {
+        for (index, run) in leg.runs.enumerated() {
+            let e = network.edges[Int(run.edge)]
+            // Its own entries are discounted: one run contributes its street
+            // once and each of its two nodes once. Something the walk
+            // reached from a junction it was on is part of the walk.
+            let sharesAStreet = (streets[network.street(of: run.edge)] ?? 0) > 1
+            let sharesANode = (nodes[e.from] ?? 0) > 1 || (nodes[e.to] ?? 0) > 1
+            if sharesAStreet || sharesANode {
                 kept.append(run)
                 continue
             }
-            let e = network.edges[Int(run.edge)]
-            // Its own entries are discounted: one run contributes its street
-            // once and each of its two nodes once.
-            let sharesAStreet = (streets[network.street(of: run.edge)] ?? 0) > 1
-            let sharesANode = (nodes[e.from] ?? 0) > 1 || (nodes[e.to] ?? 0) > 1
-            if sharesAStreet || sharesANode { kept.append(run) }
+            // Touching nothing else is suspicious, not damning. A short
+            // walk down a side street and a stand inside the shop on the
+            // corner look identical from the runs; what tells them apart is
+            // whether the fixes under this stretch moved.
+            //
+            // The stretches on either side of it in the walk: whatever the
+            // matcher thought somebody was on just before and just after.
+            let neighbours = [index > 0 ? leg.runs[index - 1].edge : nil,
+                              index + 1 < leg.runs.count ? leg.runs[index + 1].edge : nil]
+                .compactMap { $0 }.filter { $0 != run.edge }
+            guard !samples.isEmpty else {
+                // Nothing to ask — a run somebody stated by hand. Length is
+                // all that is left, which is the answer this used to give
+                // for everything. `from` and `to` are metres along the
+                // edge, not fractions.
+                if abs(run.to - run.from) > configuration.lonelyRunMetres {
+                    kept.append(run)
+                }
+                continue
+            }
+            if milledAbout(fixesUnder(run, rather: neighbours, in: samples)) { continue }
+            kept.append(run)
         }
         guard kept.count < leg.runs.count else { return leg }
         Self.driftDropped += leg.runs.count - kept.count
         var trimmed = leg
         trimmed.runs = kept
         return trimmed
+    }
+
+    /// Whether a handful of fixes milled about rather than going anywhere.
+    ///
+    /// Three things have to hold, and the third is what tells drift from a
+    /// short walk. They have to be bunched — no fix further from the middle
+    /// of them than `driftSpread`, or than the accuracy the phone itself
+    /// claimed, whichever is larger, because a phone reporting fifty metres
+    /// of doubt and wandering forty is not evidence of forty metres of
+    /// walking. They have to finish about where they began. And they have
+    /// to have taken their time about it.
+    ///
+    /// That last test is what the first attempt got wrong. It compared the
+    /// distance travelled with the distance covered, on the reasoning that
+    /// drift doubles back and a walk does not — and GPS noise doubles back
+    /// too. Five fixes of ordinary six-metre wobble along a twenty-metre
+    /// side street travel fifty metres to cover twenty, so the shortest
+    /// sides of a small block all came out as drift, which is the opposite
+    /// mistake and the worse one. How long it took is not noisy: a short
+    /// side takes a quarter of a minute, and a stand inside a shop takes
+    /// minutes.
+    ///
+    /// Without a test of this kind a genuinely short walk — one side of a
+    /// small block, a few tens of metres corner to corner — is
+    /// indistinguishable from drift.
+    private func milledAbout(_ samples: [LocationSample]) -> Bool {
+        guard samples.count >= 3, let first = samples.first, let last = samples.last
+        else { return false }
+        guard last.timestamp - first.timestamp >= configuration.millingFor else { return false }
+        let middle = GeoCoordinate(
+            latitude: samples.reduce(0) { $0 + $1.latitude } / Double(samples.count),
+            longitude: samples.reduce(0) { $0 + $1.longitude } / Double(samples.count))
+        let claimed = samples.map(\.horizontalAccuracy).filter { $0 >= 0 }.sorted()
+        let typical = claimed.isEmpty ? 0 : claimed[claimed.count / 2]
+        let allowed = max(configuration.driftSpread, typical)
+        let spread = samples.map { Geo.distance(middle, $0.coordinate) }.max() ?? 0
+        guard spread <= allowed else { return false }
+        return Geo.distance(first.coordinate, last.coordinate) <= allowed
+    }
+
+    /// The fixes lying under one run rather than under the walk beside it.
+    ///
+    /// Nearness alone picked up the walk as well: two city streets can be
+    /// fifty metres apart, so every fix on the street somebody really
+    /// walked is also "near" the one across the road, and a cluster
+    /// measured over both looks like travel. So a fix counts for this run
+    /// only if this run explains it better than the stretches either side
+    /// of it do.
+    ///
+    /// Only ever asked about the few runs that already look lonely, so the
+    /// scan is cheap: a leg of a thousand runs does this for the two or
+    /// three of them that touch nothing else, against at most two rivals.
+    private func fixesUnder(_ run: Run, rather neighbours: [Int32],
+                            in samples: [LocationSample]) -> [LocationSample] {
+        let reach = configuration.driftSpread * 2
+        return samples.filter { sample in
+            let here = network.closest(on: run.edge, to: sample.coordinate).distance
+            guard here <= reach else { return false }
+            return neighbours.allSatisfy {
+                here <= network.closest(on: $0, to: sample.coordinate).distance
+            }
+        }
     }
 
     /// Drops fixes that say nothing the one before them did not.

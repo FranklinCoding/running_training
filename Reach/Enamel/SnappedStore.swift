@@ -104,6 +104,19 @@ final class SnappedStore: @unchecked Sendable {
     @discardableResult
     func add(_ samples: [LocationSample], since: Date, networkSize: Int,
              fingerprint: Fingerprint? = nil, now: Date = Date()) -> Bool {
+        add(walks: [samples], since: since, networkSize: networkSize,
+            fingerprint: fingerprint, now: now)
+    }
+
+    /// The same, for fixes that arrive already divided into separate walks.
+    ///
+    /// The division matters and cannot be recovered here: a ride between
+    /// two walks leaves no trace in the fixes once the ride's own fixes
+    /// have been taken out, so only the caller can say where one walk ended
+    /// and the next began.
+    @discardableResult
+    func add(walks: [[LocationSample]], since: Date, networkSize: Int,
+             fingerprint: Fingerprint? = nil, now: Date = Date()) -> Bool {
         // Whether the record underneath is a different one, worked out
         // before the new mark is taken down. Comparing an optional
         // argument with the stored one after assigning it is always a
@@ -119,8 +132,10 @@ final class SnappedStore: @unchecked Sendable {
         // settle the tail of a finished walk a second time — which is how
         // one crossing of a lawn became six.
         let floor = max(since.timeIntervalSince1970, upTo)
-        let usable = samples.filter { $0.timestamp > floor }
-            .sorted { $0.timestamp < $1.timestamp }
+        let groups = walks.map { walk in
+            walk.filter { $0.timestamp > floor }.sorted { $0.timestamp < $1.timestamp }
+        }.filter { $0.count >= 2 }
+        let usable = groups.flatMap { $0 }.sorted { $0.timestamp < $1.timestamp }
         guard usable.count >= 2 else { return false }
         // Nothing has happened since last time: the same walk would be
         // matched again, the same shapes built and the same squares
@@ -134,7 +149,7 @@ final class SnappedStore: @unchecked Sendable {
         }
         newestSeen = newest
         let matcher = MapMatcher(network: network)
-        let legs = matcher.match(usable)
+        let legs = matcher.match(walks: groups)
         guard !legs.isEmpty else { return false }
 
         // A leg is over if nothing has been recorded on it for a while, or

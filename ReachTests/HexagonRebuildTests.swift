@@ -56,7 +56,7 @@ final class HexagonRebuildTests: XCTestCase {
     }
 
     @MainActor
-    func testTheRideIsDroppedAndTheWalkIsKept() throws {
+    func testTheRideIsDroppedAndTheWalkIsKept() async throws {
         let store = try store()
         let counts = record(into: store)
 
@@ -83,8 +83,10 @@ final class HexagonRebuildTests: XCTestCase {
         let history = ActivityHistory(store: store)
         let defaults = UserDefaults(suiteName: "rebuild-test")!
         defaults.removePersistentDomain(forName: "rebuild-test")
-        HexagonRebuild(store: store, history: history)
-            .run(now: Date(timeIntervalSince1970: start + 1_000), defaults: defaults)
+        let done = await HexagonRebuild(store: store, history: history)
+            .run(now: Date(timeIntervalSince1970: start + 1_000), defaults: defaults,
+                 oncePerLaunch: false)
+        XCTAssertTrue(done, "the swap reached the disk")
 
         let after = Set(store.allCells())
         XCTAssertFalse(after.isEmpty, "the walk is still there")
@@ -100,23 +102,25 @@ final class HexagonRebuildTests: XCTestCase {
 
     /// It runs once per rules change, not on every launch.
     @MainActor
-    func testItRunsOncePerRulesChange() throws {
+    func testItRunsOncePerRulesChange() async throws {
         let defaults = UserDefaults(suiteName: "rebuild-once")!
         defaults.removePersistentDomain(forName: "rebuild-once")
         XCTAssertTrue(HexagonRebuild.isNeeded(defaults))
         let store = try store()
-        HexagonRebuild(store: store, history: nil).run(defaults: defaults)
+        await HexagonRebuild(store: store, history: nil).run(defaults: defaults,
+                                                             oncePerLaunch: false)
         XCTAssertFalse(HexagonRebuild.isNeeded(defaults), "not again until the rules move")
     }
 
     /// An empty database is not a reason to do anything, and not a reason
     /// to crash either.
     @MainActor
-    func testNoFixesIsNotAProblem() throws {
+    func testNoFixesIsNotAProblem() async throws {
         let store = try store()
         let defaults = UserDefaults(suiteName: "rebuild-empty")!
         defaults.removePersistentDomain(forName: "rebuild-empty")
-        HexagonRebuild(store: store, history: nil).run(defaults: defaults)
+        await HexagonRebuild(store: store, history: nil).run(defaults: defaults,
+                                                             oncePerLaunch: false)
         XCTAssertTrue(store.allCells().isEmpty)
     }
 }
