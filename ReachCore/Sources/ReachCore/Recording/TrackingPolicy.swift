@@ -108,6 +108,13 @@ public enum TrackingAction: Equatable, Sendable {
     case clearGeofence
     /// Don't join the next recorded fix to the previous one.
     case breakTrace
+    /// The trace breaks, but somebody has started walking again after a
+    /// rest, so whatever was held during that rest may be used to join the
+    /// two halves. Only ever emitted when a walk resumes: going to sleep,
+    /// starting a drive and switching recording off all break the trace
+    /// outright, because in none of those cases is there a second half to
+    /// join to.
+    case joinAcrossRest
 }
 
 /// The battery-saving state machine behind recording, kept free of
@@ -341,7 +348,7 @@ public struct TrackingPolicy: Sendable {
                 guard sample.horizontalAccuracy <= configuration.dwellRadius else { return [] }
                 movedAt = sample.timestamp
                 var actions = enterMoving(at: sample.timestamp)
-                actions.append(.breakTrace)
+                actions.append(.joinAcrossRest)
                 return actions
             }
             let away = Geo.distance(anchor, sample.coordinate)
@@ -353,7 +360,7 @@ public struct TrackingPolicy: Sendable {
             guard leavingFor >= configuration.fixesToLeave else { return [] }
             movedAt = sample.timestamp
             var actions = enterMoving(at: sample.timestamp)
-            actions.append(.breakTrace)
+            actions.append(.joinAcrossRest)
             return actions
         }
 
@@ -395,7 +402,10 @@ public struct TrackingPolicy: Sendable {
             // Moving again, so stop resting at once rather than wait for a fix.
             profile = kind == .automotive ? .vehicle : .onFoot
             var actions = enterMoving(at: time)
-            actions.append(.breakTrace)
+            // Only a walk has a second half worth joining to. A rest that
+            // ends with a car door is two separate things either side of a
+            // drive, and the fixes held during the rest belong to neither.
+            actions.append(kind.isRiding ? .breakTrace : .joinAcrossRest)
             return actions
         case .moving:
             let wanted: LocationProfile = kind == .automotive ? .vehicle : .onFoot

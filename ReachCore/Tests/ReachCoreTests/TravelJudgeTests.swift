@@ -12,6 +12,35 @@ final class TravelJudgeTests: XCTestCase {
     }
 
     /// Fixes at one a second from a start time, at a given speed.
+    /// A continuous track through several phases, each with its own speed.
+    ///
+    /// The phases have to join up: building them from separate calls to
+    /// `fixes` would send the walker back to the origin between each one,
+    /// and the distance covered is the whole point of these tests.
+    private func track(_ phases: [(seconds: Double, speed: Double)],
+                       from start: Double = 0,
+                       at origin: GeoCoordinate = GeoCoordinate(latitude: 40.68,
+                                                                longitude: -73.97))
+        -> [LocationSample] {
+        var samples: [LocationSample] = []
+        var metres = 0.0
+        var time = start
+        for phase in phases {
+            var elapsed = 0.0
+            while elapsed < phase.seconds {
+                samples.append(LocationSample(
+                    timestamp: time,
+                    latitude: origin.latitude + metres / StreetNetwork.metresPerDegree,
+                    longitude: origin.longitude,
+                    horizontalAccuracy: 9, speed: phase.speed, course: -1))
+                metres += phase.speed
+                elapsed += 1
+                time += 1
+            }
+        }
+        return samples
+    }
+
     private func fixes(from start: Double, seconds: Double, speed: Double,
                        at origin: GeoCoordinate = GeoCoordinate(latitude: 40.68,
                                                                 longitude: -73.97))
@@ -67,11 +96,15 @@ final class TravelJudgeTests: XCTestCase {
             spell(.walking, at: 600, for: 60),
             spell(.automotive, at: 660, for: 600),
         ]
-        let read = judge.readWhatMotionSaid(spells)
+        // The fixes are what settle it: the car never slowed down, so the
+        // minute Core Motion called walking was the phone's mistake. Asked
+        // without them the answer is "unclear", which is the honest one —
+        // a minute of reported walking is not evidence of a ride either.
+        let samples = fixes(from: 0, seconds: 1_260, speed: 11)
+        let read = judge.readWhatMotionSaid(spells, samples: samples)
         XCTAssertEqual(read.count, 1, "one ride all the way through")
         XCTAssertEqual(read.first?.travel, .riding)
 
-        let samples = fixes(from: 0, seconds: 1_260, speed: 11)
         XCTAssertTrue(judge.walks(in: samples, spells: spells).isEmpty,
                       "nothing of a car journey is walked")
     }
@@ -100,18 +133,69 @@ final class TravelJudgeTests: XCTestCase {
 
     /// Two minutes is a walk worth keeping, which is the case the field
     /// report asked for specifically.
+    /// Two minutes on foot between a bus and a train is a real walk on a
+    /// real street, and it has to reach the map.
     func testATwoMinuteWalkBetweenTwoRidesSurvives() {
         let spells = [
             spell(.automotive, at: 0, for: 400),
             spell(.walking, at: 400, for: 120),
             spell(.automotive, at: 520, for: 400),
         ]
-        let read = judge.readWhatMotionSaid(spells)
-        // 120 s is under the 150 s rule, so Core Motion's own account
-        // folds it into the ride. That is deliberate: a two-minute "walk"
-        // sandwiched in a drive is far more often a long light than a walk.
-        XCTAssertEqual(read.count, 1)
-        XCTAssertEqual(read.first?.travel, .riding)
+        // Somebody covering ground at walking pace for those two minutes.
+        let samples = track([(400, 11), (120, 1.3), (400, 11)])
+        let read = judge.readWhatMotionSaid(spells, samples: samples)
+        XCTAssertEqual(read.filter { $0.travel == .onFoot }.count, 1,
+                       "the walk between the two rides is kept")
+        let walked = judge.walks(in: samples, spells: spells)
+        XCTAssertEqual(walked.count, 1, "and it reaches the map as one walk")
+    }
+
+    /// The same shape, but nobody moved: a long light in slow traffic.
+    func testAFalseWalkAtATrafficLightIsNotAWalk() {
+        let spells = [
+            spell(.automotive, at: 0, for: 400),
+            spell(.walking, at: 400, for: 120),
+            spell(.automotive, at: 520, for: 400),
+        ]
+        let samples = track([(400, 11), (120, 0), (400, 11)])
+        let read = judge.readWhatMotionSaid(spells, samples: samples)
+        XCTAssertTrue(read.filter { $0.travel == .onFoot }.isEmpty,
+                      "standing still in a car is not a walk")
+        XCTAssertTrue(judge.walks(in: samples, spells: spells).isEmpty)
+    }
+
+    /// And where the fixes cannot say either way, nothing is claimed in
+    /// either direction.
+    func testAnUnreadableSpellBetweenRidesIsUnclear() {
+        let spells = [
+            spell(.automotive, at: 0, for: 400),
+            spell(.walking, at: 400, for: 120),
+            spell(.automotive, at: 520, for: 400),
+        ]
+        // Three fixes in the window, drifting a few metres: not a walk's
+        // worth of ground, not a vehicle's speed.
+        // Drifting at 0.2 m/s: 24 m over two minutes, which is neither a
+        // walk's worth of ground nor a vehicle's speed.
+        let samples = track([(400, 11), (120, 0.2), (400, 11)])
+        let read = judge.readWhatMotionSaid(spells, samples: samples)
+        XCTAssertEqual(read.filter { $0.travel == .unclear }.count, 1,
+                       "it is recorded as unclear, not asserted to be a ride")
+        XCTAssertTrue(judge.walks(in: samples, spells: spells).isEmpty,
+                      "and unclear shows nothing")
+    }
+
+    /// The pedometer settles it where the fixes cannot: steps were taken.
+    func testStepsProveAShortWalkBetweenRides() {
+        let spells = [
+            spell(.automotive, at: 0, for: 400),
+            spell(.walking, at: 400, for: 120),
+            spell(.automotive, at: 520, for: 400),
+        ]
+        let samples = track([(400, 11), (120, 0.2), (400, 11)])
+        let steps = [TravelJudge.Steps(start: 400, end: 520, steps: 210)]
+        let read = judge.readWhatMotionSaid(spells, samples: samples, steps: steps)
+        XCTAssertEqual(read.filter { $0.travel == .onFoot }.count, 1,
+                       "210 steps in two minutes is somebody walking")
     }
 
     /// Slow traffic looks exactly like walking by speed alone, so Core

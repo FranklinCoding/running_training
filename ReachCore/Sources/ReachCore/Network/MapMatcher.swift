@@ -49,6 +49,15 @@ public struct MapMatcher: Sendable {
         public var gapSeconds: Double = 45
         /// So does a jump further than this.
         public var gapMetres: Double = 180
+        /// How far apart two legs may be, along the streets, and still be
+        /// joined across the rest between them.
+        public var joinAcrossRestMetres: Double = 260
+        /// A run shorter than this, sitting on a street nothing else in
+        /// the walk touches, is looked at twice before it is believed.
+        public var lonelyRunMetres: Double = 45
+        /// How tightly the fixes behind such a run have to be bunched for
+        /// it to be drift standing still rather than somebody walking.
+        public var driftSpread: Double = 30
         /// A fix this far from every street is off the network.
         public var offNetwork: Double = 32
         /// And a run of them this long is somewhere worth opening up.
@@ -141,6 +150,9 @@ public struct MapMatcher: Sendable {
     /// the app.
     nonisolated(unsafe) public static var cuts = 0
     nonisolated(unsafe) public static var bridged = 0
+    /// Runs dropped as indoor drift, and legs joined across a rest.
+    nonisolated(unsafe) public static var driftDropped = 0
+    nonisolated(unsafe) public static var restsJoined = 0
 
     public var configuration: Configuration
     private let network: StreetNetwork
@@ -186,7 +198,102 @@ public struct MapMatcher: Sendable {
     // MARK: Matching
 
     public func match(_ samples: [LocationSample]) -> [Leg] {
-        legs(of: samples).compactMap { match(leg: thinned($0)) }
+        let pieces = legs(of: samples)
+        var matched = pieces.compactMap { match(leg: thinned($0)) }
+        matched = matched.map { dropDriftRuns(in: $0) }
+        return joinAcrossRests(matched, legs: pieces)
+    }
+
+    /// Joins two legs across the rest that separated them.
+    ///
+    /// A shop stop splits one walk into two legs, and the block between
+    /// where the first ended and the second began is street that was
+    /// walked and is not drawn. That is the side street left unjoined to
+    /// the avenue. The join is made only when the streets themselves
+    /// answer for it: there is a walkable way from one end to the other,
+    /// it is short, and nobody had to move faster than walking to cover
+    /// it. Where any of that fails the two legs stay apart, because a
+    /// drawn line that nobody walked is worse than a gap.
+    ///
+    /// Nothing here can cross a real journey. Legs are cut at every gap in
+    /// time and every jump too far to have been walked, so the far side of
+    /// a train ride is hundreds of metres away along the streets and fails
+    /// the distance test outright.
+    private func joinAcrossRests(_ legs: [Leg], legs pieces: [[LocationSample]]) -> [Leg] {
+        guard legs.count >= 2 else { return legs }
+        var result = [legs[0]]
+        for index in 1..<legs.count {
+            let next = legs[index]
+            var previous = result[result.count - 1]
+            guard let from = previous.runs.last, let to = next.runs.first else {
+                result.append(next)
+                continue
+            }
+            let apart = next.started - previous.ended
+            let joined = routeBetween(from, to, within: configuration.joinAcrossRestMetres)
+            // A rest is time spent not moving, so the walking itself has to
+            // fit in what is left. With no way of telling how much of the
+            // gap was spent walking, the whole gap is allowed — a walk is
+            // only ever joined to the next one when the distance is short.
+            if let joined, apart >= 0,
+               joined.metres <= max(0, apart) * configuration.walkingSpeed {
+                previous.runs.append(contentsOf: joined.runs)
+                previous.ended = next.ended
+                previous.openGround.append(contentsOf: next.openGround)
+                previous.runs.append(contentsOf: next.runs)
+                previous.confidence = min(previous.confidence, next.confidence)
+                result[result.count - 1] = previous
+                Self.restsJoined += 1
+            } else {
+                result.append(next)
+            }
+        }
+        return result
+    }
+
+    /// A short run on a street nothing else in the walk touches, made by
+    /// fixes that never went anywhere, is the building wandering and not a
+    /// walk down that street.
+    ///
+    /// Standing inside a shop, a phone reports positions that drift across
+    /// the road and back. The matcher explains them the only way it can, by
+    /// putting them on the nearest street, and a side street nobody entered
+    /// is lit a block from where its owner was standing. The two things
+    /// that give it away are that the run touches nothing else in the walk
+    /// and that the fixes behind it are a cluster rather than a line.
+    func dropDriftRuns(in leg: Leg) -> Leg {
+        guard leg.runs.count > 1 else { return leg }
+        // Gathered once. Asking "does anything else in this walk touch
+        // this?" per run, by scanning the others, is quadratic, and over a
+        // year of walking that showed up as minutes of matching time.
+        var streets: [Int32: Int] = [:]
+        var nodes: [Int32: Int] = [:]
+        for run in leg.runs {
+            streets[network.street(of: run.edge), default: 0] += 1
+            let e = network.edges[Int(run.edge)]
+            nodes[e.from, default: 0] += 1
+            nodes[e.to, default: 0] += 1
+        }
+
+        var kept: [Run] = []
+        for run in leg.runs {
+            // `from` and `to` are metres along the edge, not fractions.
+            guard abs(run.to - run.from) <= configuration.lonelyRunMetres else {
+                kept.append(run)
+                continue
+            }
+            let e = network.edges[Int(run.edge)]
+            // Its own entries are discounted: one run contributes its street
+            // once and each of its two nodes once.
+            let sharesAStreet = (streets[network.street(of: run.edge)] ?? 0) > 1
+            let sharesANode = (nodes[e.from] ?? 0) > 1 || (nodes[e.to] ?? 0) > 1
+            if sharesAStreet || sharesANode { kept.append(run) }
+        }
+        guard kept.count < leg.runs.count else { return leg }
+        Self.driftDropped += leg.runs.count - kept.count
+        var trimmed = leg
+        trimmed.runs = kept
+        return trimmed
     }
 
     /// Drops fixes that say nothing the one before them did not.
@@ -383,6 +490,54 @@ public struct MapMatcher: Sendable {
         var along: Double
         var distance: Double
         var position: GeoCoordinate
+    }
+
+    /// Where a run's far end sits, as something a route can be grown from.
+    private func endOfRun(_ run: Run, atStart: Bool) -> Candidate {
+        let along = atStart ? run.from : run.to
+        let position = Self.pointAlong(network.points(of: run.edge), metres: along)
+        return Candidate(edge: run.edge, along: along, distance: 0, position: position)
+    }
+
+    /// A point a given number of metres along a line. Positions along an
+    /// edge are metres throughout this file, as `closest(on:to:)` returns
+    /// them, and never fractions.
+    static func pointAlong(_ points: [GeoCoordinate], metres: Double) -> GeoCoordinate {
+        guard let first = points.first, let last = points.last else {
+            return GeoCoordinate(latitude: 0, longitude: 0)
+        }
+        guard points.count > 1 else { return first }
+        var wanted = max(0, metres)
+        for (a, b) in zip(points, points.dropFirst()) {
+            let piece = Geo.distance(a, b)
+            if wanted <= piece {
+                let share = piece > 0 ? wanted / piece : 0
+                return GeoCoordinate(latitude: a.latitude + (b.latitude - a.latitude) * share,
+                                     longitude: a.longitude + (b.longitude - a.longitude) * share)
+            }
+            wanted -= piece
+        }
+        return last
+    }
+
+    /// The walkable way from the end of one leg to the start of the next,
+    /// if there is a short one.
+    private func routeBetween(_ from: Run, _ to: Run,
+                              within limit: Double) -> (metres: Double, runs: [Run])? {
+        let tail = endOfRun(from, atStart: false)
+        let head = endOfRun(to, atStart: true)
+        let crow = Geo.distance(tail.position, head.position)
+        guard crow <= limit else { return nil }
+        let found = paths(from: tail, to: [head], within: limit)
+        guard let first = found.first, let (metres, path) = first.1 else { return nil }
+        guard metres <= limit else { return nil }
+        // A way round several times longer than the straight line is not the
+        // way that was taken: it is two places that happen to be near each
+        // other, and drawing it would paint streets nobody walked.
+        guard metres <= max(80, crow * 2.5) else { return nil }
+        // A bridge across a rest is reasoned from two fixes, not walked
+        // over, and it is drawn as the inference it is.
+        return (metres, stretches(from: tail, to: head, via: path, confidence: 0.6))
     }
 
     /// The cheapest route through every fix's candidates.

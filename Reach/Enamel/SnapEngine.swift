@@ -36,6 +36,9 @@ actor SnapEngine {
     /// Settings, because a map that quietly drops half a day's fixes owes
     /// an explanation.
     private(set) var leftOutAsRiding = 0
+    /// Set when the activity history answers for a time already matched,
+    /// so that time can be judged again. See `walking`.
+    var reconsiderFrom: Date?
 
     nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
         -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate],
@@ -120,6 +123,19 @@ actor SnapEngine {
         let fingerprint = await mark()
         guard generation == releases else { return nil }
         store.reconcile(with: fingerprint, networkSize: size)
+
+        // Evidence that arrives late is about time already passed, and
+        // matching only moves forwards: a walk skipped because nothing
+        // could say whether it was a walk or a bus would stay skipped for
+        // good. Where the phone's history has since answered for a time
+        // already settled, that work is thrown away and done again. The
+        // fixes are untouched — all of this is built back out of them.
+        if let reconsider = reconsiderFrom,
+           reconsider.timeIntervalSince1970 < store.upTo {
+            store.forget()
+            reconsiderFrom = nil
+        }
+
         let since = store.start(networkSize: size)
         let (payloads, unsaved) = await fixes(since)
         guard generation == releases else {

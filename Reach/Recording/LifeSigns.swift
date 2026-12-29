@@ -6,13 +6,11 @@ import MetricKit
 
 /// What the app knows about its own last moments.
 ///
-/// On 28 December it was resting in the evening, was opened and left, and
-/// then logged nothing for nearly three hours until it started fresh. The
-/// log could not say whether it had been killed, had crashed, or had quietly
-/// stopped being scheduled, because nothing was written down about being
-/// alive. A mark is kept now, outside the database, so that whatever
-/// happens next the following launch can say when it was last running and
-/// what it was doing.
+/// An app that stops recording without warning leaves a log that cannot
+/// distinguish being killed, crashing, and quietly never being scheduled
+/// again: all three look like a gap with nothing written in it. A mark is
+/// kept now, outside the database, so that whatever happens the following
+/// launch can say when the app was last running and what it was doing.
 ///
 /// Nothing here guesses. If iOS does not say why the app went away, the
 /// log says that it does not know.
@@ -49,6 +47,13 @@ final class LifeSigns {
 
     /// Writes down that the app is alive, and what it is doing. Cheap
     /// enough to call from the recorder's own clock.
+    /// When the app was last known to be running, as far as anything was
+    /// written down. Nil before the first mark is ever made.
+    var lastAlive: Date? {
+        let at = defaults.double(forKey: Key.at)
+        return at > 0 ? Date(timeIntervalSince1970: at) : nil
+    }
+
     func mark(mode: String, now: Date = Date()) {
         defaults.set(now.timeIntervalSince1970, forKey: Key.at)
         defaults.set(Self.describe(UIApplication.shared.applicationState), forKey: Key.state)

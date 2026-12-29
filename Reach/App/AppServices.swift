@@ -40,6 +40,9 @@ final class AppServices {
         permissions = Permissions()
         recorder = LocationRecorder(store: store, coverage: coverage)
         recorder.history = activity
+        // An unfinished activity only continues for as long as the app was
+        // running to see it continue.
+        activity.lastAlive = { [weak recorder] in recorder?.life.lastAlive }
         gaps.history = activity
         #if DEBUG
         testMode = TestModeController()

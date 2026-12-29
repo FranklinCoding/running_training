@@ -4,11 +4,16 @@ import XCTest
 /// Short walks with shop stops in them — the case the field report showed
 /// coming out as disconnected pieces on the map.
 ///
-/// The cause was not the matcher. Fixes taken while resting were thrown
-/// away, so a stop of three or four minutes left a hole longer than the
-/// tracer's two-minute limit, and one walk became two pieces with a stray
-/// cluster between them. These tests measure how much of such a walk
-/// survives, with the stop bridged and without.
+/// One cause is certain, because it is visible in the code and reproduced
+/// here: fixes taken while resting were thrown away, so a stop of three or
+/// four minutes left a hole longer than the tracer's two-minute limit, and
+/// one walk became two pieces with a stray cluster between them. Whether
+/// anything else also contributes is not established — no data from the
+/// phone has been looked at — so the matcher has its own rules for the two
+/// other ways this picture can arise, and its own tests.
+///
+/// These tests measure how much of such a walk survives, with the stop
+/// bridged and without.
 final class ShortWalkTests: XCTestCase {
     private func network() throws -> StreetNetwork { try BundledNetwork.required() }
 

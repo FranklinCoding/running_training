@@ -334,12 +334,20 @@ final class LocationRecorder: NSObject {
         case .clearGeofence:
             geofence.clearAnchor()
         case .breakTrace:
-            // A rest that is being bridged is not a break. Writing the
-            // sparse bridge first keeps the fixes closer together than the
-            // two minutes that splits a walk, so the two halves stay one
-            // walk — and only because real recorded positions join them,
-            // never because a connection was assumed. With nothing good
-            // enough to bridge with, the break stands.
+            // Nothing to join to. Going to sleep, starting a drive and
+            // switching recording off all arrive here, and in none of them
+            // does the other half of a walk follow — so whatever was held
+            // during the rest is let go of unwritten.
+            restingHeld.removeAll()
+            tracer.breakTrace()
+            thinner.reset()
+        case .joinAcrossRest:
+            // Somebody is walking again. A rest that is being bridged is
+            // not a break: writing the sparse bridge keeps the fixes closer
+            // together than the two minutes that splits a walk, so the two
+            // halves stay one walk — and only because real recorded
+            // positions join them, never because a connection was assumed.
+            // With nothing good enough to bridge with, the break stands.
             let bridged = bridgeTheRest()
             if bridged == 0 {
                 tracer.breakTrace()
@@ -400,6 +408,9 @@ final class LocationRecorder: NSObject {
         // alive instead of shrugging; the heartbeat is what makes a silent
         // stop visible in the log as a hole of a known size.
         life.mark(mode: describeState())
+        // The activity in progress is extended as it is watched, so a stop
+        // mid-walk leaves behind a record of how much of it the app saw.
+        history?.keepAlive()
         if now.timeIntervalSince(lastHeartbeat) >= Self.heartbeatInterval {
             lastHeartbeat = now
             log("alive", describeState(), important: true)

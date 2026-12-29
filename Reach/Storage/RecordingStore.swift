@@ -90,6 +90,36 @@ final class RecordingStore {
         return firstTime
     }
 
+    /// Swaps the whole explored set for a freshly computed one.
+    ///
+    /// One save, so there is no instant where the old cells are gone and
+    /// the new ones are not yet there. The fixes are not involved: this
+    /// only rewrites the summary of them.
+    func replaceCells(with rebuilt: [Int64: (passes: Int, first: Double, last: Double)]) {
+        let existing = (try? context.fetch(FetchDescriptor<ExploredCell>())) ?? []
+        for cell in existing where rebuilt[cell.cellID] == nil {
+            context.delete(cell)
+        }
+        var byID = Dictionary(existing.map { ($0.cellID, $0) }, uniquingKeysWith: { a, _ in a })
+        for (id, made) in rebuilt {
+            let first = Date(timeIntervalSince1970: made.first)
+            let last = Date(timeIntervalSince1970: made.last)
+            if let cell = byID[id] {
+                cell.passes = made.passes
+                cell.firstVisited = first
+                cell.lastVisited = last
+            } else {
+                let cell = ExploredCell(cell: H3Cell(bitPattern: id), date: first)
+                cell.passes = made.passes
+                cell.lastVisited = last
+                context.insert(cell)
+                byID[id] = cell
+            }
+        }
+        cells = nil
+        save()
+    }
+
     private func loadCells() -> [Int64: ExploredCell] {
         if let cells { return cells }
         let all = (try? context.fetch(FetchDescriptor<ExploredCell>())) ?? []

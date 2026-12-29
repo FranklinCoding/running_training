@@ -288,8 +288,56 @@ final class StallTests: XCTestCase {
 
         let actions = policy.handle(.location(sample(210, offset(barclays, east: 300))))
         XCTAssertTrue(actions.contains(.setAccuracy(.best)))
-        XCTAssertTrue(actions.contains(.breakTrace), "a new line after the gap")
+        // Somebody walking away from a rest: the trace breaks, and what was
+        // held during the rest may be used to join the two halves. Going to
+        // sleep or starting a drive breaks it outright instead.
+        XCTAssertTrue(actions.contains(.joinAcrossRest), "a new line after the gap")
         XCTAssertEqual(policy.mode, .moving)
+    }
+
+    /// Only a resumed walk may join across a rest. Sleep, a drive and
+    /// switching off break the trace outright: in none of them is there a
+    /// second half of a walk to join to, so the fixes held during the rest
+    /// belong to nothing.
+    func testOnlyAResumedWalkJoinsAcrossARest() {
+        // Going to sleep.
+        var policy = TrackingPolicy()
+        _ = policy.handle(.start(at: 0))
+        _ = policy.handle(.location(sample(0, barclays)))
+        _ = policy.handle(.tick(at: 200))
+        _ = policy.handle(.motion(.stationary, confident: true, at: 300))
+        let sleeping = policy.handle(.tick(at: 5600))
+        XCTAssertTrue(sleeping.contains(.breakTrace), "sleep breaks the trace")
+        XCTAssertFalse(sleeping.contains(.joinAcrossRest), "and joins nothing")
+
+        // A drive beginning while resting.
+        var driving = TrackingPolicy()
+        _ = driving.handle(.start(at: 0))
+        _ = driving.handle(.location(sample(0, barclays)))
+        _ = driving.handle(.tick(at: 200))
+        XCTAssertTrue(driving.mode.isResting)
+        let drive = driving.handle(.motion(.automotive, confident: true, at: 250))
+        XCTAssertTrue(drive.contains(.breakTrace), "a drive breaks the trace")
+        XCTAssertFalse(drive.contains(.joinAcrossRest),
+                       "the rest before a drive is not half of a walk")
+
+        // A walk beginning while resting.
+        var walking = TrackingPolicy()
+        _ = walking.handle(.start(at: 0))
+        _ = walking.handle(.location(sample(0, barclays)))
+        _ = walking.handle(.tick(at: 200))
+        let walk = walking.handle(.motion(.walking, confident: true, at: 250))
+        XCTAssertTrue(walk.contains(.joinAcrossRest), "a walk may be joined up")
+        XCTAssertFalse(walk.contains(.breakTrace))
+
+        // Switching recording off.
+        var stopping = TrackingPolicy()
+        _ = stopping.handle(.start(at: 0))
+        _ = stopping.handle(.location(sample(0, barclays)))
+        _ = stopping.handle(.tick(at: 200))
+        let off = stopping.handle(.stop)
+        XCTAssertTrue(off.contains(.breakTrace))
+        XCTAssertFalse(off.contains(.joinAcrossRest))
     }
 
     /// Standing still with fixes arriving must not look like a stall.

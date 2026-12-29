@@ -146,8 +146,8 @@ once and goes straight back to full accuracy.
 ## Battery, and what the evidence already says
 
 One day's iOS Battery Usage, from the walk that started this: **5 minutes
-on screen, 19 minutes in background, 2% used**, for a session that ran
-from 4:38 PM to 5:44 PM.
+on screen, 19 minutes in background, 2% used**, over a session of 66
+minutes.
 
 Read that again, because it is the whole diagnosis in three numbers. The
 session lasted **66 minutes** and the app ran for **19** of them. It was
@@ -407,11 +407,21 @@ written down as an absence of activity.
 
 Short walks with shop stops came back as disconnected pieces: a side
 street not joined to the avenue, and a stray circle a block past the end
-of the line. The matcher was not at fault and no fixes were missing from
-the phone. Fixes taken while resting were being discarded, so a stop of
-three or four minutes left a hole longer than the tracer's two-minute
-limit, the walk split in two, and a lone unmatched fix afterwards was
-drawn as open ground — the circle.
+of the line.
+
+One cause is certain, because it is visible in the code and reproducible
+without any real data: fixes taken while resting were discarded, so a
+stop of three or four minutes left a hole longer than the tracer's
+two-minute limit, the walk split in two, and a lone unmatched fix
+afterwards was drawn as open ground — the circle.
+
+That it is the *only* cause is not established, and an earlier version of
+this document said the matcher was not at fault. It should not have. No
+recorded data from the phone has been examined — none ever leaves it —
+so what that claim rested on was a generated reproduction, which shows
+that discarded resting fixes are *sufficient* to produce the symptom, not
+that nothing else contributes. The matcher has since been given rules for
+both remaining ways it can produce exactly this picture.
 
 Resting fixes are now held in memory for fifteen minutes. If walking
 resumes, the accurate ones are written as a sparse bridge: at most one
@@ -427,3 +437,139 @@ five-minute stops, in three boroughs: the streets lit are the same either
 way, at 100% of the true route, but the walk arrives as 16 pieces with
 bridging against 52 without. Fragmentation was the whole of the problem,
 and the coverage figure never showed it.
+
+
+## What the review found, and what it cost
+
+Every item below was a real defect, and most of them removed real walking
+from the map. They are recorded with the mechanism rather than the
+symptom, because the mechanisms repeat.
+
+### A walk is its stops as well as its steps
+
+The judge trimmed twenty-five seconds from both ends of every stretch of
+walking and dropped what was left if under forty-five seconds, while a
+stop at a kerb split one walk into two stretches. Stopping for twenty
+seconds every ninety is ordinary city walking, and it kept **nothing**:
+measured on twenty minutes of it, 0 of 1,200 fixes and 0.0% of the
+distance. The same case now keeps 99.9%, in one piece.
+
+Two rules did it. Standing still with walking either side is part of the
+walk, up to twenty minutes — which also keeps the fixes a rest holds on
+to, since bridging writes them precisely so the halves join and calling
+the middle unclear threw them away again. And only a boundary with a ride
+is uncertain enough to trim: a rest, or the start and end of the
+recording, are moments the fixes describe perfectly well.
+
+### An unfinished activity is the most important one
+
+Core Motion's current activity has no duration until the next one begins,
+and anything with no duration was dropped. That is the walk in progress,
+and the drive the app was killed in the middle of. An end-to-end test of
+a walk still going after a rest recovered 84.6% of it; a ride cut off
+mid-journey lit 253 m of road, because the open "automotive" spell
+vanished and the fragment left was too short for the sustained-speed rule
+to catch. Both are now whole: 100% and nothing, respectively.
+
+An unfinished spell runs as far as the fixes go and not one second
+further. In the stored history it runs only as far as the app was alive
+to watch it, and the heartbeat extends it as it goes, so a stop mid-walk
+leaves a record of how much of that walk was seen.
+
+### Never fill in time nobody watched
+
+Four ways the stored history could claim more than it knew. A record
+written live with no duration kept that duration forever, because
+backfill skipped any id already stored — iOS's own answer, which is the
+better evidence, was thrown away in favour of a live guess. The last
+activity of every batch was discarded for having no successor to end it,
+and the mark was then moved past it, so its real length was never learned.
+Closing an old open record handed it every hour since it was written,
+which for an "automotive" left open at bedtime is the whole night and the
+next morning's walk. And a window was read by which spells *started*
+inside it, so the drive that began before the hour and was still going
+was missing from exactly the hour it mattered in.
+
+Durations are now repaired from iOS's history, the last activity is kept
+open rather than dropped, the mark advances only to time whose end is
+known, an old open record is left open rather than stretched, and reading
+a window returns what overlaps it, clipped, with no two spells ever
+claiming the same seconds.
+
+### A short walk between two rides is a walk
+
+Dropping every brief on-foot spell inside a ride was wrong in both
+directions: it threw away the two minutes between a bus and a train, and
+it offered nothing better than a guess about the false minute a phone
+reports in slow traffic. Length cannot separate them, because they are
+the same length. What separates them is whether anybody moved — a walk
+covers ground at a walking pace and takes steps to do it, a car at a
+light covers nothing, a car in motion covers it far too fast. Where the
+evidence does not say, the answer is unclear, which claims nothing;
+previously it was "riding", which quietly asserted the opposite.
+
+### The hexagons were never rebuilt
+
+The streets are rebuilt from the fixes whenever the rules change. The
+hexagons are written live and never were, so every ride recorded before
+riding was excluded is still in the totals and the percentages on the You
+page — and improving the rules changed none of it. They are now
+recomputed from the saved fixes under the same walking rules. The fixes
+are never touched; everything is worked out in memory first, so a crash
+during the long part changes nothing, and the swap is a single save with
+the version written last, so an interrupted rebuild is never recorded as
+a finished one.
+
+### Evidence arrives after the fact
+
+Matching only moves forwards from the last fix it settled, so a walk
+skipped for want of evidence would stay skipped even once the phone's
+history answered for it. A backfill that adds or repairs anything now
+reports the earliest moment it changed, and where that is earlier than
+the matching has already reached, the settled work is thrown away and
+done again from the fixes.
+
+### Bridging is for walks, not for sleep
+
+The sparse bridge across a rest was written on every break in the trace —
+including going to sleep, starting a drive, and switching recording off,
+none of which have a second half of a walk to join to. The trace now says
+which of the two it is, and only a rest that ends with somebody walking
+bridges.
+
+### Two rules for the matcher
+
+Where a rest leaves two legs, the block between them is street that was
+walked and was not drawn. It is drawn now, but only when the streets
+answer for it: there is a walkable way, it is short, and nobody had to
+move faster than walking to cover it. It is marked as reasoned rather
+than walked. Nothing can cross a real journey, because legs are already
+cut at every jump too far to have been walked.
+
+And a short run on a street that touches nothing else in the walk, with
+nothing else of the walk near it, is the building wandering rather than a
+walk down that street. Standing indoors, a phone reports positions that
+drift across the road; the matcher explains them the only way it can, by
+putting them on the nearest street.
+
+Both rules are tested directly, on input built to contain the situation,
+because neither fires in the field-shaped tests: with resting fixes kept
+the walk arrives in one piece, so there is nothing to join, and the
+generated indoor drift does not happen to land on a neighbouring street.
+A rule that only ever runs on real data is a rule nobody has checked.
+
+### Two measurements that were wrong about the code
+
+Worth recording, because both accused the matcher of things it had not
+done. One strung every lit stretch into a single polyline in dictionary
+order, inventing a segment between each pair of unrelated edges; it
+reported 0 m, 308 m and 488 m wrongly lit across three runs of identical
+seeded data. The other measured each lit edge whole, so a block walked
+for fifty of its three hundred metres reported the other two hundred and
+fifty as a street nobody walked — 111 m of "wrong street" that was an
+artefact of the ruler.
+
+Positions along an edge are metres in this codebase, as
+`closest(on:to:)` returns them, and never fractions. A rule written as
+though they were fractions computed metres squared, which is why the
+drift rule silently never fired.

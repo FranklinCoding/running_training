@@ -115,6 +115,27 @@ struct EnamelApp: View {
                 // A week after a drive there is no way left to know it was
                 // a drive, and a rebuilt map would light the road again.
                 await AppServices.shared.activity.backfill()
+                // With the activity history as good as it is going to get,
+                // the hexagons can be recomputed from the fixes. Only on a
+                // rules change, and only over real recorded data: a test
+                // preset writes its cells deliberately.
+                #if DEBUG
+                let overRealData = !testMode.isOn
+                #else
+                let overRealData = true
+                #endif
+                // Late evidence is about time already judged, so both the
+                // streets and the hexagons have to look at it again.
+                let activity = AppServices.shared.activity
+                let changed = activity.earliestEvidenceChange
+                if let changed {
+                    engine.reconsiderFrom = changed
+                    activity.forgetEvidenceChange()
+                }
+                if overRealData, HexagonRebuild.isNeeded() || changed != nil {
+                    HexagonRebuild(store: AppServices.shared.store,
+                                   history: activity).run()
+                }
                 await AppServices.shared.gaps.keepWhatIsStillRemembered()
                 // Then the slow half: laying the walking onto the streets.
                 // The figures are up before it starts, and the map fills

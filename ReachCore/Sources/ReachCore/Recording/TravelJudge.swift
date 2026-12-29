@@ -33,6 +33,18 @@ public struct TravelJudge: Sendable {
         /// The exact moment of getting out of a car is not knowable from
         /// this evidence, and a guess at it draws a line across a car park.
         public var blurAtTheEdges: Double = 25
+        /// How long somebody may stand still in the middle of a walk and
+        /// still be on that walk. Crossings, shop windows, waiting for
+        /// somebody: all of it is the walk.
+        public var pauseInAWalk: Double = 1200
+        /// The slowest and fastest a person walks, for reading a short
+        /// spell's own fixes.
+        public var walkingPace: ClosedRange<Double> = 0.4...2.6
+        /// How far somebody must actually have moved for a brief spell
+        /// between two rides to be a walk rather than a stop in traffic.
+        public var shortWalkGoesAtLeast: Double = 40
+        /// Steps per second that mean somebody is on their feet.
+        public var walkingCadence: Double = 1.0
         /// A walk has to last this long to be worth drawing at all.
         public var shortestWalk: Double = 45
 
@@ -46,6 +58,19 @@ public struct TravelJudge: Sendable {
     }
 
     /// What a stretch of time was spent doing.
+    /// Steps counted over a window, when the pedometer can say.
+    public struct Steps: Sendable, Equatable {
+        public var start: Double
+        public var end: Double
+        public var steps: Int
+
+        public init(start: Double, end: Double, steps: Int) {
+            self.start = start
+            self.end = end
+            self.steps = steps
+        }
+    }
+
     public enum Travel: String, Sendable, Equatable {
         case onFoot, riding
         /// Not known well enough to say. Nothing is drawn or counted for
@@ -76,14 +101,36 @@ public struct TravelJudge: Sendable {
     /// produces, then join what is left. Doing it the other way round
     /// leaves a stop splitting a ride in two, and then the short walk
     /// between the halves has riding on only one side and survives.
-    public func readWhatMotionSaid(_ spells: [GapWitness.Spell]) -> [Stretch] {
-        let ordered = spells.sorted { $0.start < $1.start }
-            .filter { $0.seconds > 0 }
-            .map { Stretch(travel: travel(of: $0.kind), start: $0.start,
-                           end: $0.start + $0.seconds) }
+    public func readWhatMotionSaid(_ spells: [GapWitness.Spell],
+                                   samples: [LocationSample] = [],
+                                   steps: [Steps] = []) -> [Stretch] {
+        // A spell with no duration is one that had not finished when it
+        // was written down, and the newest of those is still running. It
+        // is the most recent thing the phone knew — usually the walk in
+        // progress, or the drive the app was killed in the middle of — and
+        // dropping it for having no length took exactly that off the map.
+        // It runs as far as the fixes go and not one second further, so
+        // nothing is claimed about time nobody observed.
+        let sorted = spells.sorted { $0.start < $1.start }
+        let lastFix = samples.last?.timestamp
+        var ordered: [Stretch] = []
+        for (index, spell) in sorted.enumerated() {
+            var end = spell.start + spell.seconds
+            if spell.seconds <= 0 {
+                guard index == sorted.count - 1, let lastFix, lastFix > spell.start else { continue }
+                end = lastFix
+            }
+            ordered.append(Stretch(travel: travel(of: spell.kind), start: spell.start, end: end))
+        }
+        // An unfinished spell cannot reach past one that starts after it.
+        for index in ordered.indices.dropLast() where ordered[index].end > ordered[index + 1].start {
+            ordered[index].end = ordered[index + 1].start
+        }
+        ordered = ordered.filter { $0.end > $0.start }
         guard !ordered.isEmpty else { return [] }
         var stretches = foldTrafficStopsIntoRides(ordered)
-        stretches = dropBriefWalksInsideRides(stretches)
+        stretches = foldPausesIntoWalks(stretches)
+        stretches = dropBriefWalksInsideRides(stretches, samples: samples, steps: steps)
         return join(stretches)
     }
 
@@ -109,16 +156,92 @@ public struct TravelJudge: Sendable {
         return result
     }
 
-    private func dropBriefWalksInsideRides(_ stretches: [Stretch]) -> [Stretch] {
+    /// Standing still with walking either side of it is part of the walk.
+    ///
+    /// Without this a walk is only ever the moving seconds of itself. Stop
+    /// for twenty seconds at each crossing and the walk arrives as a row of
+    /// fragments with a hole at every corner, and since each fragment then
+    /// loses its edges to trimming, a walk of ordinary city blocks can be
+    /// erased completely. It is also what keeps the fixes a rest holds on
+    /// to: bridging writes them precisely so the two halves join, and
+    /// calling the middle unclear would throw them away again.
+    private func foldPausesIntoWalks(_ stretches: [Stretch]) -> [Stretch] {
+        var result = stretches
+        for index in 1..<max(1, result.count - 1) where index + 1 < result.count {
+            guard result[index].travel == .unclear,
+                  result[index].seconds <= configuration.pauseInAWalk,
+                  result[index - 1].travel == .onFoot,
+                  result[index + 1].travel == .onFoot else { continue }
+            result[index].travel = .onFoot
+        }
+        return result
+    }
+
+    /// A short spell of walking between two rides, judged on its own
+    /// evidence rather than on its length.
+    ///
+    /// Dropping every brief on-foot spell inside a ride was wrong in both
+    /// directions. It threw away the two minutes between a bus and a train,
+    /// which is a real walk on a real street; and it offered nothing better
+    /// than a guess about the false minute of "walking" that a phone
+    /// reports in slow traffic. Length cannot separate those, because they
+    /// are the same length. What separates them is whether anybody moved:
+    /// a walk covers ground at a walking pace and takes steps to do it,
+    /// while a car at a light covers nothing and a car in motion covers it
+    /// far too fast.
+    ///
+    /// Where the evidence does not say, the answer is `unclear`, which
+    /// shows nothing and claims nothing — not `riding`, which was the old
+    /// behaviour and quietly asserted the opposite.
+    private func dropBriefWalksInsideRides(_ stretches: [Stretch],
+                                           samples: [LocationSample],
+                                           steps: [Steps]) -> [Stretch] {
         var result = stretches
         for index in 1..<max(1, result.count - 1) where index + 1 < result.count {
             guard result[index].travel == .onFoot,
                   result[index].seconds < configuration.shortestOnFootInsideARide,
                   result[index - 1].travel == .riding,
                   result[index + 1].travel == .riding else { continue }
-            result[index].travel = .riding
+            result[index].travel = didSomebodyWalk(result[index], samples: samples, steps: steps)
         }
         return result
+    }
+
+    private func didSomebodyWalk(_ stretch: Stretch, samples: [LocationSample],
+                                 steps: [Steps]) -> Travel {
+        let inside = samples.filter { $0.timestamp >= stretch.start && $0.timestamp <= stretch.end }
+
+        // The pedometer is the plainest evidence there is: it counts the
+        // steps somebody took, and a passenger takes none.
+        let counted = steps.filter { $0.start < stretch.end && $0.end > stretch.start }
+        if !counted.isEmpty {
+            let taken = counted.reduce(0) { $0 + $1.steps }
+            let over = counted.reduce(0.0) { $0 + max(0, min($1.end, stretch.end) - max($1.start, stretch.start)) }
+            if over > 0 {
+                let cadence = Double(taken) / over
+                if cadence >= configuration.walkingCadence { return .onFoot }
+                // Riding is not claimed on a quiet pedometer alone, because
+                // a phone on a table counts nothing either.
+                if cadence < configuration.walkingCadence / 3 { return .unclear }
+            }
+        }
+
+        guard inside.count >= 2 else { return .unclear }
+        var travelled = 0.0
+        for (a, b) in zip(inside, inside.dropFirst()) {
+            travelled += Geo.distance(a.coordinate, b.coordinate)
+        }
+        let seconds = max(1, inside[inside.count - 1].timestamp - inside[0].timestamp)
+        let pace = travelled / seconds
+
+        // Far too fast for feet: a vehicle, whatever the phone called it.
+        if pace >= configuration.ridingSpeed { return .riding }
+        // Walking pace, over enough ground to be somewhere else afterwards.
+        if configuration.walkingPace.contains(pace),
+           travelled >= configuration.shortWalkGoesAtLeast {
+            return .onFoot
+        }
+        return .unclear
     }
 
     private func join(_ stretches: [Stretch]) -> [Stretch] {
@@ -183,9 +306,10 @@ public struct TravelJudge: Sendable {
 
     /// The day, divided into riding, walking, and not knowing.
     public func judge(_ samples: [LocationSample],
-                      spells: [GapWitness.Spell]) -> [Stretch] {
+                      spells: [GapWitness.Spell],
+                      steps: [Steps] = []) -> [Stretch] {
         guard let first = samples.first, let last = samples.last else { return [] }
-        let told = readWhatMotionSaid(spells)
+        let told = readWhatMotionSaid(spells, samples: samples, steps: steps)
         var rides = told.filter { $0.travel == .riding }
         let walks = told.filter { $0.travel == .onFoot }
 
@@ -268,17 +392,33 @@ public struct TravelJudge: Sendable {
     /// decision: show nothing until there is evidence, rather than paint a
     /// street on the strength of not knowing.
     public func walks(in samples: [LocationSample],
-                      spells: [GapWitness.Spell]) -> [[LocationSample]] {
-        let stretches = judge(samples, spells: spells)
+                      spells: [GapWitness.Spell],
+                      steps: [Steps] = []) -> [[LocationSample]] {
+        let stretches = judge(samples, spells: spells, steps: steps)
         guard !stretches.isEmpty else { return [] }
         var outings: [[LocationSample]] = []
-        for stretch in stretches where stretch.travel == .onFoot {
-            // The moment of getting out of a vehicle is not knowable from
-            // this evidence, so the edges are left out rather than guessed
-            // at — otherwise a walk begins with a line across a car park.
-            let from = stretch.start + configuration.blurAtTheEdges
-            let to = stretch.end - configuration.blurAtTheEdges
-            guard to - from >= configuration.shortestWalk else { continue }
+        for (index, stretch) in stretches.enumerated() where stretch.travel == .onFoot {
+            // Only a boundary with a ride is uncertain. The moment of
+            // getting out of a vehicle is not knowable from this evidence,
+            // so those seconds are dropped rather than guessed at —
+            // otherwise a walk begins with a line across a car park.
+            //
+            // Every other boundary is trimmed for no reason, and trimming
+            // it costs real walking: a rest either side, or the start and
+            // end of the recording itself, are moments the fixes describe
+            // perfectly well. Cutting fifty seconds from each of those was
+            // enough to erase short walks outright.
+            let rideBefore = index > 0 && stretches[index - 1].travel == .riding
+            let rideAfter = index + 1 < stretches.count
+                && stretches[index + 1].travel == .riding
+            let from = stretch.start + (rideBefore ? configuration.blurAtTheEdges : 0)
+            let to = stretch.end - (rideAfter ? configuration.blurAtTheEdges : 0)
+            guard to > from else { continue }
+            // A length floor only makes sense where something was cut off.
+            // Elsewhere a short walk is simply a short walk.
+            if rideBefore || rideAfter {
+                guard to - from >= configuration.shortestWalk else { continue }
+            }
             let piece = samples.filter { $0.timestamp >= from && $0.timestamp <= to }
             if piece.count > 1 { outings.append(piece) }
         }
