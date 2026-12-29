@@ -29,6 +29,9 @@ final class GapKeeper {
     @ObservationIgnored private let store: RecordingStore
     @ObservationIgnored private let witness = MotionWitness()
 
+    /// Set once the services are built.
+    weak var history: ActivityHistory?
+
     init(store: RecordingStore) {
         self.store = store
     }
@@ -48,7 +51,12 @@ final class GapKeeper {
         let samples = store.samples(since: since)
         guard samples.count > 1 else { return }
 
-        let gaps = GapFinder.gaps(in: samples).filter { MotionWitness.stillRemembered($0) }
+        // Long gaps are judged by how much of them was spent walking, so a
+        // short walk inside a long stop is found rather than thrown away
+        // for being inside three hours of sitting.
+        let history = spellsAround(samples)
+        let gaps = GapFinder.gaps(in: samples, spells: history)
+            .filter { MotionWitness.stillRemembered($0) }
         guard !gaps.isEmpty else { return }
         let known = Dictionary(existing().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
 
@@ -123,7 +131,8 @@ final class GapKeeper {
     /// ready to be handed to whoever is holding the street network.
     func pending(all: Bool = false) -> [(id: String, gap: Gap, witness: GapWitness)] {
         let samples = store.samples(since: Date(timeIntervalSinceNow: -MotionWitness.remembers))
-        let byID = Dictionary(GapFinder.gaps(in: samples).map { ($0.id, $0) },
+        let byID = Dictionary(GapFinder.gaps(in: samples, spells: spellsAround(samples))
+                                .map { ($0.id, $0) },
                               uniquingKeysWith: { a, _ in a })
         var waiting: [(String, Gap, GapWitness)] = []
         for record in existing() {
@@ -184,6 +193,14 @@ final class GapKeeper {
 
     /// What to say in Settings. Deliberately plain: somebody looking at a
     /// map wants to know how much of it is a guess.
+    /// The stored activity history covering a run of fixes.
+    private func spellsAround(_ samples: [LocationSample]) -> [GapWitness.Spell] {
+        guard let first = samples.first?.timestamp,
+              let last = samples.last?.timestamp else { return [] }
+        return history?.spells(from: Date(timeIntervalSince1970: first),
+                               to: Date(timeIntervalSince1970: last)) ?? []
+    }
+
     /// Decided gaps as stretches the snapping can draw and count.
     ///
     /// Filled ones go in as sure stretches, so they light their streets

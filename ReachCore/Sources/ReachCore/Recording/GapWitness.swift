@@ -110,9 +110,23 @@ public enum GapFinder {
     public struct Limits: Sendable {
         /// Below this, the thinning explains it and nothing is missing.
         public var shortest: Double = 60
-        /// Above this, too much could have happened. An hour of silence is
-        /// not a walk with a gap in it.
+        /// Above this, too much could have happened — unless the phone's
+        /// own history says how much of it was spent walking.
+        ///
+        /// A long stop with a short walk inside it is the case this used
+        /// to throw away: three hours in one place, GPS off, and a walk of
+        /// two blocks somewhere in the middle. By length alone that gap is
+        /// hopeless; by what Core Motion remembers it is eleven minutes of
+        /// walking inside three hours of sitting, and the eleven minutes
+        /// are the part worth looking at.
         public var longest: Double = 2400
+        /// How long a gap may be when the pedometer and the activity
+        /// history can say how much of it was walked. The gap itself is
+        /// no longer the thing being judged; the walking inside it is.
+        public var longestWithEvidence: Double = 6 * 3600
+        /// Of that, this much walking at most. Beyond it the walk is long
+        /// enough to have gone anywhere.
+        public var mostWalking: Double = 2400
         /// Further apart than this and no plausible walk joins them.
         public var furthest: Double = 5000
 
@@ -130,6 +144,43 @@ public enum GapFinder {
             let gap = Gap(before: before, after: after)
             guard gap.seconds >= limits.shortest, gap.seconds <= limits.longest else { continue }
             guard gap.crow <= limits.furthest else { continue }
+            found.append(gap)
+        }
+        return found
+    }
+
+    /// Finds the silences, judging the long ones by how much of them was
+    /// spent walking rather than by how long they are.
+    ///
+    /// The spells come from the stored activity history. Where there are
+    /// none for a long gap it stays rejected, because then there really is
+    /// no way to know what happened in it.
+    public static func gaps(in samples: [LocationSample],
+                            spells: [GapWitness.Spell],
+                            limits: Limits = .init()) -> [Gap] {
+        let ordered = samples.sorted { $0.timestamp < $1.timestamp }
+        var found: [Gap] = []
+        for (before, after) in zip(ordered, ordered.dropFirst()) {
+            let gap = Gap(before: before, after: after)
+            guard gap.seconds >= limits.shortest else { continue }
+            guard gap.crow <= limits.furthest else { continue }
+            if gap.seconds <= limits.longest {
+                found.append(gap)
+                continue
+            }
+            guard gap.seconds <= limits.longestWithEvidence else { continue }
+            // How much of this silence the phone says was spent on foot,
+            // and whether any of it was a ride. A ride inside the gap is
+            // its own matter and is never guessed at.
+            let inside = spells.filter { $0.start + $0.seconds > gap.start
+                                         && $0.start < gap.end }
+            guard !inside.isEmpty else { continue }
+            let walked = inside.filter { $0.kind == .walking || $0.kind == .running }
+                .reduce(0.0) { $0 + $1.seconds }
+            let rode = inside.filter { $0.kind == .automotive || $0.kind == .cycling }
+                .reduce(0.0) { $0 + $1.seconds }
+            guard walked >= limits.shortest, walked <= limits.mostWalking else { continue }
+            guard rode < 20 else { continue }
             found.append(gap)
         }
         return found

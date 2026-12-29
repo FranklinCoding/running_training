@@ -319,3 +319,111 @@ the map. It answers the question the option was added for — what
 hundred-metre accuracy costs per hour — without putting coarse fixes
 into a real history. The log line says so when the trial starts, so a
 reading can never be mistaken for a route.
+
+
+## Silence that means nothing, and silence that means something
+
+A stretch of log with nothing in it used to be unreadable: the app might
+have been resting quietly, or killed, or never scheduled again. Three
+changes make the difference visible.
+
+The log was inserting without saving. SwiftData keeps an insert in memory
+until something saves, so the lines describing the app's last moments
+were precisely the ones still unwritten when it died. Anything important
+is written at once now; ordinary lines within twenty seconds.
+
+Buffered fixes had the same shape of problem, and it was measurable: 120
+fixes or 120 seconds meant up to two minutes of walking held in memory,
+and lost with the app if it was killed — a couple of blocks missing from
+the map with nothing to explain them. Now 60 fixes or 30 seconds, plus a
+write when the app goes to the background.
+
+A heartbeat line every five minutes, and a mark outside the database on
+every tick saying when the app was last alive and what it was doing. A
+launch now opens by saying how long ago that was. Where there is no mark
+it says so rather than inventing one.
+
+Why the app ended comes from MetricKit alone — exit counts, crashes,
+hangs — and nowhere else. In the simulator it reports that it has nothing
+to say.
+
+## Ninety minutes before GPS goes off, not thirty
+
+Thirty minutes is barely longer than a coffee. Any longer stay in one
+place switches GPS off well before the next walk, leaving the geofence
+and the visit monitor to catch a walk of two or three blocks on their
+own, which they do not reliably do. The measured
+cost of waiting is small — 1% of battery over two and a half hours in the
+background — so ninety minutes is the default, with thirty and a hundred
+and eighty available in test mode to compare on real walks.
+
+The geofence is 100 m rather than 150 m, so a two-block walk crosses it.
+The tradeoff runs both ways and is worth stating: iOS does not promise
+much better than a hundred metres on a region, so a tighter circle is
+crossed by GPS wander as well as by walking, and each false crossing
+turns full accuracy on for a few minutes. Below about a hundred metres
+that noise costs more battery than the rest was saving. A false wake
+costs minutes of GPS; a missed one costs the walk.
+
+## Riding does not count
+
+The map is a record of where somebody walked, so a bus down an avenue
+must not light the avenue. Core Motion decides first, and is believed: a
+bus in traffic looks exactly like walking by speed alone. Sustained speed
+— 6 m/s held for a minute — stands in only where Core Motion never
+spoke.
+
+Three rules exist because speed alone gets each case wrong. A stop
+between two stretches of riding is part of the ride, up to seven minutes,
+because traffic and lights are not walks. A spell of "on foot" shorter
+than two and a half minutes with riding either side of it is noise, which
+is what a minute of reported walking in the middle of a drive turned out
+to be. And a single absurd speed is a bad fix, never a reason to erase
+the walk around it.
+
+Two things it refuses to do. It never guesses: a stretch nobody can
+classify contributes nothing to the fog, the streets, the counts or the
+gap filling. And it never throws a fix away — every fix is stored exactly
+as recorded, and what counts is decided again from the original record
+whenever the rules improve.
+
+The one exception to "unclear shows nothing" is worth naming, because it
+decides the fate of every walk recorded so far. "Core Motion said it could
+not tell" and "there is no Core Motion for this time" look identical in
+the data and are not alike at all: the first is a phone reporting doubt,
+and the second is a question nobody asked. Treating the second as doubt
+would take a year of walking off the map, so outside the hours Core
+Motion covers — which is all of them before this build — sustained speed
+takes out the rides and what is left is somebody walking.
+
+Core Motion keeps about a week. The activity history is therefore copied
+to the phone's own database as it arrives, and backfilled at every launch
+from whatever iOS still remembers, because the map is rebuilt from the
+fixes and a rebuild with no activity history cannot tell a drive from a
+walk. A failed read is recorded as a failure and tried again, never
+written down as an absence of activity.
+
+## Walks in pieces, around a rest
+
+Short walks with shop stops came back as disconnected pieces: a side
+street not joined to the avenue, and a stray circle a block past the end
+of the line. The matcher was not at fault and no fixes were missing from
+the phone. Fixes taken while resting were being discarded, so a stop of
+three or four minutes left a hole longer than the tracer's two-minute
+limit, the walk split in two, and a lone unmatched fix afterwards was
+drawn as open ground — the circle.
+
+Resting fixes are now held in memory for fifteen minutes. If walking
+resumes, the accurate ones are written as a sparse bridge: at most one
+every thirty seconds, and nothing worse than 30 m. That is enough to keep
+the fixes closer together than the limit that splits a walk, and far too
+sparse to draw indoor wander as a route. Every point written is a real
+recorded position — nothing invents a connection, it only stops a real
+one being thrown away. Where there is nothing good enough to bridge
+with, the break stands.
+
+Measured on 16 generated trips of two to four blocks with three and
+five-minute stops, in three boroughs: the streets lit are the same either
+way, at 100% of the true route, but the walk arrives as 16 pieces with
+bridging against 52 without. Fragmentation was the whole of the problem,
+and the coverage figure never showed it.

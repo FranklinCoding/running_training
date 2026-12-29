@@ -7,9 +7,18 @@ import os
 @MainActor
 final class RecordingStore {
     private static let logger = Logger(subsystem: "Reach", category: "Store")
-    /// Flush buffered fixes after this many, or this many seconds, whichever comes first.
-    private static let batchSize = 120
-    private static let batchAge: Double = 120
+    /// Flush buffered fixes after this many, or this many seconds,
+    /// whichever comes first.
+    ///
+    /// These bound what a sudden death costs. At a fix a second the old
+    /// pair — 120 fixes or 120 seconds — meant up to two minutes of
+    /// walking held in memory and lost if the app was killed, which is a
+    /// couple of blocks missing from the map with nothing to say why.
+    /// Thirty seconds costs four times the writes while walking and
+    /// nothing at all while still, since a flush with nothing in hand
+    /// does nothing.
+    private static let batchSize = 60
+    private static let batchAge: Double = 30
 
     let context: ModelContext
     private var pending: [LocationSample] = []
@@ -91,9 +100,26 @@ final class RecordingStore {
 
     // MARK: Log
 
-    func log(_ kind: String, _ message: String, battery: Double?) {
+    /// How long an ordinary log line may sit unwritten.
+    private static let logSaveAge: Double = 20
+    private var lastLogSave = Date.distantPast
+
+    /// Writes a line to the log.
+    ///
+    /// Inserting without saving was how the record of the app's last
+    /// moments got lost: the lines that say what was happening just
+    /// before it died are exactly the ones still sitting in memory when
+    /// it does. Anything that matters is saved at once; the rest within
+    /// twenty seconds.
+    func log(_ kind: String, _ message: String, battery: Double?,
+             important: Bool = false) {
         context.insert(RecorderLogEntry(kind: kind, message: message, battery: battery))
         Self.logger.info("\(kind, privacy: .public): \(message, privacy: .public)")
+        let now = Date()
+        if important || now.timeIntervalSince(lastLogSave) >= Self.logSaveAge {
+            lastLogSave = now
+            save()
+        }
     }
 
     func pruneLog(olderThan cutoff: Date) {

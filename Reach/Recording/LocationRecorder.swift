@@ -32,6 +32,17 @@ import UIKit
 final class LocationRecorder: NSObject {
     private static let enabledKey = "recordingEnabled"
     private static let tickInterval: TimeInterval = 30
+    /// How often the log says, in as many words, that the app is still
+    /// running. A gap in these is a gap in the app's life.
+    private static let heartbeatInterval: TimeInterval = 300
+    /// How much of a rest is held in memory against walking resuming.
+    private static let holdRestingFor: TimeInterval = 15 * 60
+    /// At most one bridging fix this often.
+    private static let bridgeEvery: TimeInterval = 30
+    /// And only fixes at least this good.
+    private static let bridgeAccuracy: Double = 30
+    /// How far a held fix may sit from where the rest actually was.
+    private static let bridgeSpread: Double = 25
 
     private(set) var isEnabled: Bool
     private(set) var isRunning = false
@@ -61,6 +72,12 @@ final class LocationRecorder: NSObject {
     @ObservationIgnored private var thinner = FixThinner()
     @ObservationIgnored private var tracer = CoverageTracer()
     @ObservationIgnored private var tickTimer: Timer?
+    @ObservationIgnored private var lastHeartbeat = Date.distantPast
+    @ObservationIgnored private var restingHeld: [LocationSample] = []
+    @ObservationIgnored let life = LifeSigns()
+    /// Set once the services are built; the recorder is made first.
+    @ObservationIgnored weak var history: ActivityHistory?
+    @ObservationIgnored private var exits: ExitReasons?
     /// Apple's declaration that background location use is deliberate.
     /// Held for as long as updates are running, and no longer.
     @ObservationIgnored private var session: CLBackgroundActivitySession?
@@ -99,7 +116,13 @@ final class LocationRecorder: NSObject {
                     // Coming back is when a permission change from Settings
                     // becomes visible, because changing it sent us away.
                     self.checkMotionAvailability()
-                    self.log("app", "\(message) — \(self.describeState())")
+                    self.life.mark(mode: self.describeState())
+                    // Going away is the last chance to write: whatever is
+                    // in hand now is what is lost if iOS never schedules
+                    // this app again.
+                    self.store.flush()
+                    self.log("app", "\(message) — \(self.describeState())",
+                             important: true)
                 }
             }
         }
@@ -137,6 +160,12 @@ final class LocationRecorder: NSObject {
         motion.start { [weak self] kind, confident, date in
             guard let self else { return }
             lastMotion = kind
+            // Written down as it happens, as well as acted on. iOS keeps
+            // its own copy for about a week; this one has to last as long
+            // as the fixes do, because the map is rebuilt from them and a
+            // rebuild with no activity history cannot tell a drive from a
+            // walk.
+            history?.note(kind, confident: confident, at: date)
             handle(.motion(kind, confident: confident, at: date.timeIntervalSince1970))
             // Core Motion stamps its events when the activity began, which
             // can be minutes ago, so the policy gets the time of day as
@@ -170,7 +199,7 @@ final class LocationRecorder: NSObject {
         motion.stop()
         isRunning = false
         health = .off
-        log("stop", "Recording switched off")
+        log("stop", "Recording switched off", important: true)
         store.flush()
     }
 
@@ -182,9 +211,10 @@ final class LocationRecorder: NSObject {
     /// the last few seconds of a walk without changing what is stored.
     var unsaved: [LocationSample] { store.unsaved }
 
-    func log(_ kind: String, _ message: String) {
+    func log(_ kind: String, _ message: String, important: Bool = false) {
         let level = UIDevice.current.batteryLevel
-        store.log(kind, message, battery: level < 0 ? nil : Double(level))
+        store.log(kind, message, battery: level < 0 ? nil : Double(level),
+                  important: important)
     }
 
     /// Visits and significant changes are what wake a suspended or terminated
@@ -237,7 +267,8 @@ final class LocationRecorder: NSObject {
         }
         guard now != health else { return }
         if now == .stalled {
-            log("stalled", "Recording, but no fixes are arriving — \(describeState())")
+            log("stalled", "Recording, but no fixes are arriving — \(describeState())",
+                important: true)
         } else if health == .stalled {
             log("recovered", "Fixes are arriving again")
         }
@@ -277,7 +308,7 @@ final class LocationRecorder: NSObject {
             // and start again: on a real phone that is what brings the
             // updates back, and it costs one line in the log if it does not.
             log("stall", "No fixes for \(Int(policy.configuration.stallTimeout))s while moving"
-                + " — asking again (\(policy.restarts))")
+                + " — asking again (\(policy.restarts))", important: true)
             // The session is deliberately kept across the restart. Letting
             // it go and taking a new one leaves an instant holding none,
             // and that instant is exactly when the app is least safe: it
@@ -303,7 +334,16 @@ final class LocationRecorder: NSObject {
         case .clearGeofence:
             geofence.clearAnchor()
         case .breakTrace:
-            tracer.breakTrace()
+            // A rest that is being bridged is not a break. Writing the
+            // sparse bridge first keeps the fixes closer together than the
+            // two minutes that splits a walk, so the two halves stay one
+            // walk — and only because real recorded positions join them,
+            // never because a connection was assumed. With nothing good
+            // enough to bridge with, the break stands.
+            let bridged = bridgeTheRest()
+            if bridged == 0 {
+                tracer.breakTrace()
+            }
             thinner.reset()
         }
     }
@@ -355,6 +395,15 @@ final class LocationRecorder: NSObject {
     /// background for a 66 minute walk is the bug, stated in one figure.
     private func noteTick() {
         let now = Date()
+        // Written down every tick, and said out loud every five minutes.
+        // The mark is what lets the next launch say when the app was last
+        // alive instead of shrugging; the heartbeat is what makes a silent
+        // stop visible in the log as a hole of a known size.
+        life.mark(mode: describeState())
+        if now.timeIntervalSince(lastHeartbeat) >= Self.heartbeatInterval {
+            lastHeartbeat = now
+            log("alive", describeState(), important: true)
+        }
         defer { trial.lastTick = now }
         guard let last = trial.lastTick else { return }
         let elapsed = now.timeIntervalSince(last)
@@ -364,6 +413,17 @@ final class LocationRecorder: NSObject {
         if elapsed > Self.tickInterval * 1.5 {
             trial.asleep += elapsed - awake
         }
+    }
+
+    /// Says what iOS knows about how the app last ended, and nothing
+    /// more. Called once, at startup.
+    func askWhyItEndedLastTime() {
+        guard exits == nil else { return }
+        let listener = ExitReasons { [weak self] line in
+            self?.log("ended", line, important: true)
+        }
+        exits = listener
+        listener.startListening()
     }
 
     /// Everything a walk is worth measuring by, in one line.
@@ -384,6 +444,18 @@ final class LocationRecorder: NSObject {
         case .best: return false
         case .metres(let m): return m > filter.configuration.maxHorizontalAccuracy
         }
+    }
+
+    /// How long it rests before switching GPS off: thirty minutes, ninety
+    /// or three hours. Ninety is the default; the other two are here to be
+    /// compared on real walks, since the only honest way to choose is to
+    /// walk with each of them.
+    var restBeforeSleeping: Double { policy.configuration.sleepDuration }
+
+    func useRestBeforeSleeping(_ seconds: Double) {
+        policy.useRestBeforeSleeping(seconds)
+        log("trial", String(format: "Resting %.0f min before GPS goes off", seconds / 60),
+            important: true)
     }
 
     /// Permission for Motion & Fitness lives in Settings and people
@@ -451,10 +523,14 @@ final class LocationRecorder: NSObject {
             case .resting:
                 // A hundred-metre fix is worth having as proof the updates
                 // are alive, and as the first sign of moving again. It is
-                // not worth painting a street with, so it is not stored:
-                // resting means nothing is being drawn.
+                // not worth painting a street with, so it is not stored at
+                // the time — but it is held, because a shop stop of three
+                // or four minutes used to leave a hole longer than the
+                // tracer's two-minute limit and split one walk into two
+                // disconnected pieces on the map.
                 lastSample = sample
                 tally.resting += 1
+                holdWhileResting(sample)
                 handle(.location(sample))
             case .stationary:
                 // Continuous updates are off, so this is a significant-change fix.
@@ -506,9 +582,76 @@ final class LocationRecorder: NSObject {
         }
         tally.saved += 1
         store.append(sample)
+
+        // The fix is kept whatever it was. The hexagons are a different
+        // question: they are the count of ground covered on foot, and
+        // they are written here, live, rather than by the snapping — so
+        // without this a bus ride adds hexagons and "new today" the
+        // moment it happens, and nothing downstream can take them back.
+        //
+        // Judged on what Core Motion is saying now, which is the only
+        // thing available at this point in a walk. The stored history
+        // gets a second, better look at the same question when the map is
+        // rebuilt, and may disagree; the fixes are all still here for it.
+        guard !policy.activity.isRiding else {
+            tally.riding += 1
+            return
+        }
         let touches = tracer.add(sample)
         guard !touches.isEmpty else { return }
         coverage.add(store.record(touches))
+    }
+
+    /// Fixes taken while resting, kept in memory in case walking resumes.
+    ///
+    /// Not stored when they arrive: most of them are a phone sitting on a
+    /// table, and writing those down draws a scribble where somebody had
+    /// a coffee. Kept, though, because if walking does resume they are the
+    /// only evidence that the two halves are one walk.
+    private func holdWhileResting(_ sample: LocationSample) {
+        restingHeld.append(sample)
+        let oldest = sample.timestamp - Self.holdRestingFor
+        restingHeld.removeAll { $0.timestamp < oldest }
+    }
+
+    /// Writes a sparse bridge across a rest, when walking resumes.
+    ///
+    /// One fix every half minute at most, and only the accurate ones. That
+    /// is enough to keep the fixes closer together than the two minutes
+    /// that splits a walk, and far too sparse to draw indoor wander as a
+    /// route. Every point written is a real recorded position; nothing
+    /// here invents a connection, it only stops a real one being thrown
+    /// away.
+    @discardableResult
+    private func bridgeTheRest() -> Int {
+        defer { restingHeld.removeAll() }
+        guard !restingHeld.isEmpty else { return 0 }
+        // A rest happened in one place, so a held fix is only believable
+        // if it agrees with where that place was. The middle value in each
+        // direction says that, and a handful of wild indoor fixes cannot
+        // drag it away. Anything further out than `bridgeSpread` is the
+        // building's own wander, not a position, and drawing through it
+        // would put the walk on whichever street the wander landed on.
+        let latitudes = restingHeld.map(\.latitude).sorted()
+        let longitudes = restingHeld.map(\.longitude).sorted()
+        let anchor = GeoCoordinate(latitude: latitudes[latitudes.count / 2],
+                                   longitude: longitudes[longitudes.count / 2])
+
+        var written = 0
+        var last: Double?
+        for sample in restingHeld.sorted(by: { $0.timestamp < $1.timestamp }) {
+            guard sample.horizontalAccuracy > 0,
+                  sample.horizontalAccuracy <= Self.bridgeAccuracy else { continue }
+            guard Geo.distance(sample.coordinate, anchor) <= Self.bridgeSpread else { continue }
+            if let last, sample.timestamp - last < Self.bridgeEvery { continue }
+            last = sample.timestamp
+            store.append(sample)
+            written += 1
+        }
+        if written > 0 {
+            tally.bridged += written
+        }
+        return written
     }
 
     private func reportTallyIfDue(force: Bool = false) {
@@ -590,12 +733,18 @@ private struct FixTally {
     /// Arrived during a coarse-accuracy battery trial, so deliberately
     /// not stored.
     var coarse = 0
+    /// Stored, but not counted as ground covered, because it was a ride.
+    var riding = 0
+    /// Written at the end of a rest, to keep one walk in one piece.
+    var bridged = 0
 
     func summary(over seconds: TimeInterval) -> String {
         var parts = ["\(received) in \(Int(seconds / 60))m", "\(saved) saved"]
         if thinned > 0 { parts.append("\(thinned) too close") }
         if resting > 0 { parts.append("\(resting) while resting") }
         if coarse > 0 { parts.append("\(coarse) in a battery trial, not stored") }
+        if riding > 0 { parts.append("\(riding) while riding, kept but not counted") }
+        if bridged > 0 { parts.append("\(bridged) bridging a rest") }
         if vague > 0 { parts.append("\(vague) vague") }
         if tooSoon > 0 { parts.append("\(tooSoon) too soon") }
         if teleport > 0 { parts.append("\(teleport) teleport") }
@@ -624,7 +773,7 @@ extension LocationRecorder: CLLocationManagerDelegate {
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         MainActor.assumeIsolated {
-            log("permission", "Changed — \(describeState())")
+            log("permission", "Changed — \(describeState())", important: true)
             switch status {
             case .authorizedAlways, .authorizedWhenInUse:
                 startIfAuthorized()
@@ -641,7 +790,7 @@ extension LocationRecorder: CLLocationManagerDelegate {
         MainActor.assumeIsolated {
             // locationUnknown is transient (no fix yet); not worth logging.
             guard code != .locationUnknown else { return }
-            log("error", error.localizedDescription)
+            log("error", error.localizedDescription, important: true)
         }
     }
 }

@@ -39,9 +39,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // significant location changes. Recording has to resume here, before (and
         // often without) any UI.
         let services = AppServices.shared
-        if launchOptions?[.location] != nil {
-            services.recorder.log("launch", "Relaunched in the background for a location event")
-        }
+        // Said once, from what iOS actually reported: whether this was a
+        // relaunch for a location event or somebody opening the app, how
+        // long ago the app was last alive, and what it was doing then.
+        // Guessing at any of that is how a silent stop gets written down
+        // as something that did not happen.
+        services.recorder.log(
+            "launch",
+            services.recorder.life.reportOnLaunch(
+                openedByLocationEvent: launchOptions?[.location] != nil),
+            important: true)
+        services.recorder.askWhyItEndedLastTime()
         services.store.pruneLog(olderThan: Date().addingTimeInterval(-14 * 24 * 3600))
         services.recorder.startIfAuthorized()
         #if DEBUG

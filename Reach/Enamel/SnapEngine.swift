@@ -32,6 +32,11 @@ actor SnapEngine {
     /// given its memory back ends up holding the whole city again. Only
     /// values cross the boundary — the storing happens on the main actor,
     /// where SwiftData is.
+    /// How many of the last run's fixes were left out as riding. Shown in
+    /// Settings, because a map that quietly drops half a day's fixes owes
+    /// an explanation.
+    private(set) var leftOutAsRiding = 0
+
     nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
         -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate],
              runs: [StoredRun])] {
@@ -86,6 +91,7 @@ actor SnapEngine {
     func walking(for dataset: String, name: String,
                  mark: @Sendable () async -> SnappedStore.Fingerprint,
                  fixes: @Sendable (Date) async -> ([Data], [LocationSample]),
+                 activity: @Sendable (Date, Date) async -> [GapWitness.Spell] = { _, _ in [] },
                  guessed: @Sendable () async -> [MapMatcher.Run] = { [] },
                  now: Date = Date()) async -> SnappedWalking? {
         guard let network = CityNetwork.load() else { return nil }
@@ -131,6 +137,31 @@ actor SnapEngine {
         // which is a different record of the same walk depending on
         // whether anybody was watching it.
         samples.append(contentsOf: unsaved)
+
+        // Riding is taken out here, before anything else sees the fixes.
+        // This is the one place every figure on the map comes through —
+        // the fog, the lit streets, the blocks, the percentages, the
+        // mileage, the hexagon count and what is new today all derive
+        // from what `store.add` is given — so filtering once here is what
+        // makes them agree. A bus down an avenue would otherwise light
+        // the avenue, and no amount of correcting the display afterwards
+        // would unpick it from the counts.
+        //
+        // The fixes themselves are untouched on disk. This decides what
+        // counts, not what is kept, and raising the rules version makes
+        // every walk be judged again from the original record.
+        if let earliest = samples.first?.timestamp, let latest = samples.last?.timestamp {
+            let spells = await activity(Date(timeIntervalSince1970: earliest),
+                                        Date(timeIntervalSince1970: latest))
+            guard generation == releases else {
+                release()
+                return nil
+            }
+            let onFoot = TravelJudge().walks(in: samples, spells: spells)
+            let kept = onFoot.flatMap { $0 }
+            leftOutAsRiding = samples.count - kept.count
+            samples = kept
+        }
 
         let changed = store.add(samples, since: since, networkSize: size,
                                 fingerprint: fingerprint, now: now)

@@ -45,6 +45,10 @@ public struct RouteGuesser: Sendable {
         /// A route longer than this multiple of the straight line is a
         /// detour nobody took to get from one fix to the next.
         public var wanderLimit: Double = 2.5
+        /// How well each end of a gap has to be known before a route is
+        /// drawn between them.
+        public var endsKnownTo: Double = 35
+
         /// How many routes to weigh.
         ///
         /// Worth more than it looks. Matching on length only identifies a
@@ -104,6 +108,15 @@ public struct RouteGuesser: Sendable {
         }
         if Double(steps) / max(paced, 1) < configuration.leastStepsPerMetre {
             return .left("too few steps for the distance")
+        }
+
+        // Both ends have to be known well enough to anchor a route. After
+        // a long rest the fix either side of a gap can be a coarse one,
+        // and a route drawn from a hundred-metre fix starts on whichever
+        // street that error happened to land on.
+        let worst = max(gap.before.horizontalAccuracy, gap.after.horizontalAccuracy)
+        guard worst > 0, worst <= configuration.endsKnownTo else {
+            return .left("the ends of the gap are not pinned down well enough")
         }
 
         let (routes, lengths, exhausted) = candidates(for: gap, paced: paced)

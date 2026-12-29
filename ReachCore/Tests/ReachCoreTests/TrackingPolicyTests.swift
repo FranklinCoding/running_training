@@ -34,8 +34,10 @@ final class TrackingPolicyTests: XCTestCase {
         XCTAssertEqual(policy.accuracy, .metres(100), "100 m, not 3 km: it has to stay alive")
     }
 
-    /// And half an hour of that, with Core Motion agreeing, does switch it off.
-    func testHalfAnHourStillSwitchesGPSOff() {
+    /// And ninety minutes of that, with Core Motion agreeing, does switch
+    /// it off. Thirty was long enough to cover a coffee and nothing more:
+    /// an evening in one place put GPS off well before the walk home.
+    func testNinetyMinutesStillSwitchesGPSOff() {
         var policy = TrackingPolicy()
         _ = policy.handle(.start(at: 0))
         _ = policy.handle(.location(sample(0, barclays)))
@@ -44,9 +46,9 @@ final class TrackingPolicyTests: XCTestCase {
 
         // Core Motion is sure nothing has moved, so no round trip is needed.
         _ = policy.handle(.motion(.stationary, confident: true, at: 300))
-        let actions = policy.handle(.tick(at: 1900))
+        let actions = policy.handle(.tick(at: 5600))
         XCTAssertEqual(actions, [.stopContinuousUpdates, .breakTrace,
-                                 .setGeofence(center: barclays, radius: 150)])
+                                 .setGeofence(center: barclays, radius: 100)])
         XCTAssertTrue(policy.mode.isStationary)
     }
 
@@ -57,12 +59,12 @@ final class TrackingPolicyTests: XCTestCase {
         _ = policy.handle(.start(at: 0))
         _ = policy.handle(.location(sample(0, barclays)))
         _ = policy.handle(.tick(at: 200))
-        XCTAssertEqual(policy.handle(.tick(at: 1900)), [.confirmStillness])
+        XCTAssertEqual(policy.handle(.tick(at: 5600)), [.confirmStillness])
         XCTAssertTrue(policy.mode.isResting, "still resting until the answer comes")
-        XCTAssertEqual(policy.handle(.tick(at: 1950)), [], "it does not ask twice")
+        XCTAssertEqual(policy.handle(.tick(at: 5650)), [], "it does not ask twice")
 
         // The history says somebody walked: that was never stillness.
-        XCTAssertEqual(policy.handle(.stillnessChecked(moved: true, at: 1960)), [.setAccuracy(.best)])
+        XCTAssertEqual(policy.handle(.stillnessChecked(moved: true, at: 5660)), [.setAccuracy(.best)])
         XCTAssertTrue(policy.mode.isMoving)
     }
 
@@ -71,8 +73,8 @@ final class TrackingPolicyTests: XCTestCase {
         _ = policy.handle(.start(at: 0))
         _ = policy.handle(.location(sample(0, barclays)))
         _ = policy.handle(.tick(at: 200))
-        _ = policy.handle(.tick(at: 1900))
-        XCTAssertEqual(policy.handle(.stillnessChecked(moved: false, at: 1960)).first, .stopContinuousUpdates)
+        _ = policy.handle(.tick(at: 5600))
+        XCTAssertEqual(policy.handle(.stillnessChecked(moved: false, at: 5660)).first, .stopContinuousUpdates)
         XCTAssertTrue(policy.mode.isStationary)
     }
 
@@ -105,27 +107,27 @@ final class TrackingPolicyTests: XCTestCase {
             _ = policy.handle(.location(sample(0, barclays)))
             _ = policy.handle(.tick(at: 200))
             _ = policy.handle(.motion(.stationary, confident: true, at: 300))
-            _ = policy.handle(.tick(at: 1900))
+            _ = policy.handle(.tick(at: 5600))
             XCTAssertTrue(policy.mode.isStationary)
             return policy
         }
         let wake: [TrackingAction] = [.clearGeofence, .startContinuousUpdates(.onFoot)]
 
         var a = sleeping()
-        XCTAssertEqual(a.handle(.geofenceExit(at: 2500)), wake)
+        XCTAssertEqual(a.handle(.geofenceExit(at: 5700)), wake)
         XCTAssertEqual(a.mode, .moving)
 
         var b = sleeping()
-        XCTAssertEqual(b.handle(.visitDeparture(at: 2500)), wake)
+        XCTAssertEqual(b.handle(.visitDeparture(at: 5700)), wake)
 
         var c = sleeping()
-        XCTAssertEqual(c.handle(.significantChange(sample(2500, offset(barclays, north: 100)))), [],
+        XCTAssertEqual(c.handle(.significantChange(sample(5700, offset(barclays, north: 100)))), [],
                        "too close to be real")
-        XCTAssertEqual(c.handle(.significantChange(sample(2600, offset(barclays, north: 900)))), wake)
+        XCTAssertEqual(c.handle(.significantChange(sample(5800, offset(barclays, north: 900)))), wake)
 
         var d = sleeping()
-        XCTAssertEqual(d.handle(.motion(.stationary, confident: true, at: 2500)), [])
-        XCTAssertEqual(d.handle(.motion(.cycling, confident: true, at: 2510)), wake)
+        XCTAssertEqual(d.handle(.motion(.stationary, confident: true, at: 5700)), [])
+        XCTAssertEqual(d.handle(.motion(.cycling, confident: true, at: 5710)), wake)
     }
 
     /// Without Core Motion there is nothing to ask, so the old timeout has
@@ -137,7 +139,7 @@ final class TrackingPolicyTests: XCTestCase {
         _ = policy.handle(.start(at: 0))
         _ = policy.handle(.tick(at: 200))
         XCTAssertTrue(policy.mode.isResting)
-        XCTAssertEqual(policy.handle(.tick(at: 1900)).first, .stopContinuousUpdates)
+        XCTAssertEqual(policy.handle(.tick(at: 5600)).first, .stopContinuousUpdates)
         XCTAssertTrue(policy.mode.isStationary)
     }
 
@@ -495,7 +497,7 @@ final class MotionAvailabilityTests: XCTestCase {
                                            horizontalAccuracy: 8, speed: 1.3, course: -1)))
         // Long enough to rest and then to sleep.
         _ = policy.handle(.tick(at: 200))
-        let actions = policy.handle(.tick(at: 2_200))
+        let actions = policy.handle(.tick(at: 5_600))
         XCTAssertFalse(actions.contains { if case .confirmStillness = $0 { return true }
                                           return false },
                        "there is nobody to ask, so it must not ask")

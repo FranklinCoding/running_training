@@ -111,6 +111,10 @@ struct EnamelApp: View {
                 // about the gaps. iOS forgets after about a week, so this
                 // is the one piece of work that cannot wait for a better
                 // moment. It needs no network and no map.
+                // The activity history first: it is the part iOS forgets.
+                // A week after a drive there is no way left to know it was
+                // a drive, and a rebuilt map would light the road again.
+                await AppServices.shared.activity.backfill()
                 await AppServices.shared.gaps.keepWhatIsStillRemembered()
                 // Then the slow half: laying the walking onto the streets.
                 // The figures are up before it starts, and the map fills
@@ -344,6 +348,9 @@ struct EnamelApp: View {
                 let unsaved = await Self.unsaved(from: recorder, since: since)
                 return (payloads, unsaved)
             },
+            activity: { from, to in
+                await AppServices.shared.activity.spells(from: from, to: to)
+            },
             guessed: {
                 // Never over test data: a guess about a real walk drawn on
                 // top of a generated one is a picture of neither, and it
@@ -440,6 +447,7 @@ struct EnamelSettingsHost: View {
     @State private var today = TodayStats()
     @State private var log: [EnamelSettingsScreen.Entry] = []
     @State private var showingTrack = false
+    @State private var trackDaysBack = 0
     #if DEBUG
     @State private var showingTestMode = false
     #endif
@@ -462,8 +470,11 @@ struct EnamelSettingsHost: View {
             .task { reload() }
             .sheet(isPresented: $showingTrack) {
                 NavigationStack {
-                    TrackMapView(samples: today.samples)
-                        .navigationTitle("Today's raw track")
+                    RawTrackScreen(daysBack: $trackDaysBack)
+                        .navigationTitle(trackDaysBack == 0
+                                         ? "Today's raw track"
+                                         : "Raw track, \(trackDaysBack) day"
+                                           + (trackDaysBack == 1 ? "" : "s") + " ago")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
@@ -529,6 +540,15 @@ struct EnamelSettingsHost: View {
     /// Best → 10 m → 100 m, and 3 km last because the iOS 16.4 reports
     /// advise 100 m or better for staying alive: it is here to be tested,
     /// not to be chosen.
+    /// Thirty minutes, ninety, three hours, and round again.
+    private static func nextRest(after current: Double) -> Double {
+        switch current {
+        case ..<2_700: return 5_400
+        case ..<9_000: return 10_800
+        default: return 1_800
+        }
+    }
+
     private static func nextAccuracy(after current: LocationAccuracy) -> LocationAccuracy {
         switch current {
         case .best: return .metres(10)
@@ -632,6 +652,12 @@ struct EnamelSettingsHost: View {
             }
             // Real recording, real pavement, one accuracy at a time. The
             // only way to find out what each costs is to walk with it.
+            SettingsRowButton(name: "Rest before GPS off",
+                              value: String(format: "%.0f min",
+                                            recorder.restBeforeSleeping / 60)) {
+                recorder.useRestBeforeSleeping(
+                    Self.nextRest(after: recorder.restBeforeSleeping))
+            }
             SettingsRowButton(name: "Walking accuracy",
                               value: recorder.walkingAccuracy.describedBriefly) {
                 recorder.useWalkingAccuracy(Self.nextAccuracy(after: recorder.walkingAccuracy))

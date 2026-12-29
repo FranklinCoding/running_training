@@ -22,6 +22,15 @@ public enum MotionKind: String, Codable, Sendable, CaseIterable {
         case .stationary, .unknown: return false
         }
     }
+
+    /// Travelling, but not under your own feet. The map is a record of
+    /// where somebody walked, so these cover ground without earning it.
+    public var isRiding: Bool {
+        switch self {
+        case .cycling, .automotive: return true
+        case .walking, .running, .stationary, .unknown: return false
+        }
+    }
 }
 
 /// How the continuous location updates are tuned.
@@ -121,7 +130,16 @@ public struct TrackingPolicy: Sendable {
         /// Still this long: reduce accuracy, keep the updates running.
         public var restDuration: Double = 180
         /// Still this long: switch GPS off and wait to be woken.
-        public var sleepDuration: Double = 1800
+        ///
+        /// Ninety minutes rather than thirty. Thirty is long enough to
+        /// cover a coffee and nothing more: an evening in one place puts
+        /// GPS off well before the walk home, and the geofence and the
+        /// visit monitor then have to catch a walk that may be only two or
+        /// three blocks — which the field report shows they did not. The
+        /// cost of waiting is now known to be small: a measured 1% of
+        /// battery over two and a half hours in the background, so another
+        /// hour of resting is worth a short walk recorded.
+        public var sleepDuration: Double = 5400
         /// Silence longer than this, while we think we are moving, is a
         /// fault rather than a quiet moment.
         public var stallTimeout: Double = 45
@@ -132,7 +150,18 @@ public struct TrackingPolicy: Sendable {
         /// movement from stillness, silence this long has to be allowed to
         /// end a walk or the phone would search indoors all night.
         public var noFixTimeout: Double = 360
-        public var geofenceRadius: Double = 150
+        /// How far from the anchor the geofence sits.
+        ///
+        /// A hundred metres rather than a hundred and fifty, so a walk of
+        /// two or three blocks crosses it. The tradeoff is real and runs
+        /// both ways: iOS does not promise much better than a hundred
+        /// metres on a region, so a tighter circle is crossed by GPS
+        /// wander as well as by walking, and each false crossing turns
+        /// full accuracy on for a few minutes. Below about a hundred
+        /// metres that noise starts to cost more battery than the rest
+        /// was saving, which is why this does not go lower. A false wake
+        /// costs minutes of GPS; a missed one costs the walk.
+        public var geofenceRadius: Double = 100
         /// A significant-change fix closer than this to the anchor is just noise.
         public var wakeDistance: Double = 250
         /// Whether Core Motion can be asked at all: the hardware is there
@@ -206,6 +235,12 @@ public struct TrackingPolicy: Sendable {
     /// permission is in Settings and people change it.
     public mutating func motionBecame(available: Bool) {
         configuration.motionAvailable = available
+    }
+
+    /// How long to rest before switching GPS off, changed mid-run so the
+    /// three settings can be compared on real walks.
+    public mutating func useRestBeforeSleeping(_ seconds: Double) {
+        configuration.sleepDuration = seconds
     }
 
     /// Change how hard the phone works for a walk, mid-walk. Debug only in

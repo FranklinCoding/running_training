@@ -24,7 +24,10 @@ final class SnappedStore: @unchecked Sendable {
     /// Bumped whenever the snapping would produce a different answer. The
     /// bundled network's own size is part of it, so rebuilding the map data
     /// rebuilds everybody's walks without anyone having to remember to.
-    static let rulesVersion = 5
+    /// Raised to 6 when riding stopped counting. Every walk is matched
+    /// again from the stored fixes, so a street that was only ever driven
+    /// goes dark while a street also walked stays lit.
+    static let rulesVersion = 6
 
     /// How long after its last fix a walk counts as over.
     ///

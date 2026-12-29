@@ -152,3 +152,58 @@ final class GapRecord {
         decidedAt = nil
     }
 }
+
+
+/// What Core Motion said somebody was doing, kept so that it outlives
+/// iOS's own memory of it.
+///
+/// Core Motion keeps about a week and then the answer is gone for good.
+/// The map is rebuilt from the fixes whenever the rules change, and a
+/// rebuild that cannot tell a drive from a walk lights the motorway
+/// again — so the evidence has to be here, not borrowed from iOS each
+/// time. Written once, never revised: a spell is a measurement.
+@Model
+final class MotionSpellRecord {
+    /// Start time and kind together, so the same spell is never stored
+    /// twice when the history is read again.
+    @Attribute(.unique) var id: String
+    var start: Date
+    var seconds: Double
+    var kind: String
+    /// How sure Core Motion was, as it reported it. Low-confidence spells
+    /// are kept but are not acted on.
+    var confident: Bool
+
+    init(start: Date, seconds: Double, kind: MotionKind, confident: Bool) {
+        self.id = "\(Int(start.timeIntervalSince1970.rounded()))-\(kind.rawValue)"
+        self.start = start
+        self.seconds = seconds
+        self.kind = kind.rawValue
+        self.confident = confident
+    }
+
+    var spell: GapWitness.Spell? {
+        guard let motion = MotionKind(rawValue: kind) else { return nil }
+        return GapWitness.Spell(kind: motion,
+                                start: start.timeIntervalSince1970,
+                                seconds: seconds)
+    }
+}
+
+/// How far the activity history has been read, so a back-fill does not
+/// start from scratch every launch.
+@Model
+final class MotionHistoryMark {
+    @Attribute(.unique) var id: String
+    /// The earliest moment asked about, and the latest.
+    var earliest: Date
+    var latest: Date
+    /// When a read last failed, so it can be tried again.
+    var lastFailure: Date?
+
+    init(earliest: Date, latest: Date) {
+        self.id = "motion-history"
+        self.earliest = earliest
+        self.latest = latest
+    }
+}
