@@ -179,9 +179,9 @@ actually walked:
 | one turn | 265 | 34 | 107 | 124 | 32/34 (94.1%) | 99.3% | 99.4% |
 | detour | 272 | 22 | 85 | 165 | 19/22 (86.4%) | 91.8% | 96.1% |
 | loop | 278 | 28 | 95 | 155 | 25/28 (89.3%) | 96.7% | 97.8% |
-| parallel avenues | 265 | 34 | 98 | 133 | 32/34 (94.1%) | 95.6% | 95.2% |
+| parallel avenues | 265 | 33 | 99 | 133 | 31/33 (93.9%) | 95.4% | 95.1% |
 | **straight** | 258 | 34 | 118 | 106 | **33/34 (97.1%)** | 99.6% | 99.2% |
-| **turning** | 1,080 | 118 | 385 | 577 | **108/118 (91.5%)** | 96.2% | 97.2% |
+| **turning** | 1,080 | 117 | 386 | 577 | **107/117 (91.5%)** | 96.2% | 97.2% |
 | **all** | 1,338 | 151 | 504 | 683 | **140/151 (92.7%)** | 96.9% | 97.7% |
 
 Where it refuses, and why:
@@ -189,12 +189,29 @@ Where it refuses, and why:
 | reason | count |
 |---|---|
 | several routes are all the right length | 434 |
-| no route matches the distance walked | 328 |
+| no route matches the distance walked | 329 |
 | several routes are the right length | 316 |
-| another route is nearly as good a fit | 37 |
-| the only fit leaves the street grid | 32 |
-| no route fits what the pedometer says | 24 |
+| only one route is the right length, but not enough is known | 151 |
+| another route is nearly as good a fit | 36 |
+| the only fit leaves the street grid | 34 |
+| no route fits what the pedometer says | 23 |
 | no walkable route joins the two ends | 15 |
+
+Every figure above is from two consecutive runs that agreed exactly. An
+earlier version of this table did not: its parallel-avenues row said 34
+filled and 32 correct, which came from a run made before the last of the
+ordering fixes, while the totals row came from after. The rows did not
+add up to the totals, and the totals were the ones to believe.
+
+One difference between runs survives, and it is worth naming rather than
+hiding, because the point of the determinism work was that there should
+be none. The verdicts are identical — the same 151 filled, the same 140
+correct, the same route drawn for each. But two of the refusals swap
+which reason they record: "several routes are all the right length" and
+"the only fit leaves the street grid" trade two cases between them. Both
+are refusals and the outcome is the same either way; what varies is only
+which check happens to fire first on a tie. The decision is reproducible;
+the sentence explaining two of 1,187 refusals is not yet.
 
 ## Only named streets may be claimed
 
