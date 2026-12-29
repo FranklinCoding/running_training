@@ -123,6 +123,18 @@ public struct MapMatcher: Sendable {
         /// guessing at it, and a default of nought would have had the map
         /// quietly treat every one of those as a guess.
         public var confidence: Double = 1
+
+        /// Written out rather than left to the compiler, because an
+        /// empty-argument initialiser is needed too and declaring one of
+        /// them takes the free memberwise one away.
+        public init(runs: [Run] = [], openGround: [[GeoCoordinate]] = [],
+                    started: Double = 0, ended: Double = 0, confidence: Double = 1) {
+            self.runs = runs
+            self.openGround = openGround
+            self.started = started
+            self.ended = ended
+            self.confidence = confidence
+        }
     }
 
     /// Counters for the tests that ask where the route went. Not used by

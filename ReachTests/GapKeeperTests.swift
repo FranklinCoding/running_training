@@ -94,9 +94,12 @@ final class GapKeeperTests: XCTestCase {
         XCTAssertEqual(keeper.filled, 1)
         XCTAssertEqual(keeper.unsure, 1)
         XCTAssertEqual(keeper.leftAlone, 1)
-        // 500 m guessed against 4500 m walked is a tenth of the map.
-        XCTAssertTrue(keeper.describedBriefly(walkedMetres: 4500).hasPrefix("10.0% of the map"),
-                      "got: \(keeper.describedBriefly(walkedMetres: 4500))")
+        // 500 m guessed against 5000 m of street on the map is a tenth of
+        // it. The figure is a share of everything the map shows as
+        // walked, which already includes the filled-in gaps, rather than
+        // a share of one day's recording.
+        XCTAssertTrue(keeper.describedBriefly(walkedMetres: 5000).hasPrefix("10.0% of the map"),
+                      "got: \(keeper.describedBriefly(walkedMetres: 5000))")
     }
 
     private func sample(_ t: Double, _ lat: Double, _ lon: Double) -> LocationSample {
@@ -168,5 +171,83 @@ final class WitnessFailureTests: XCTestCase {
         if !GapDrawing.isOn {
             XCTAssertTrue(lines.filled.isEmpty && lines.unsure.isEmpty)
         }
+    }
+}
+
+/// Evidence is irreplaceable and an opinion is not. Nothing may overwrite
+/// the first with the absence of the second.
+final class EvidenceSurvivalTests: XCTestCase {
+    @MainActor
+    private func store() throws -> RecordingStore {
+        let container = try ModelContainer(
+            for: PointBatch.self, ExploredCell.self, RecorderLogEntry.self, GapRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        return RecordingStore(context: ModelContext(container))
+    }
+
+    @MainActor
+    private func record(_ store: RecordingStore, steps: Int?,
+                        answered: Bool) throws -> GapRecord {
+        let witness = GapWitness(start: 1_000, end: 1_300, steps: steps,
+                                 metres: steps.map { Double($0) / 1.38 },
+                                 spells: steps == nil ? [] : [
+                                    .init(kind: .walking, start: 1_000, seconds: 300)],
+                                 asked: answered)
+        let record = GapRecord(id: "1000-1300",
+                               start: Date(timeIntervalSince1970: 1_000),
+                               end: Date(timeIntervalSince1970: 1_300),
+                               witness: try JSONEncoder().encode(witness))
+        record.answered = answered
+        store.context.insert(record)
+        store.save()
+        return record
+    }
+
+    /// The case that matters: a record written before `answered` existed
+    /// holds real evidence and says false, because false is what the
+    /// field defaults to. Asking again is how the only copy of a walk
+    /// gets thrown away — the retry fails precisely when the gap has aged
+    /// past the week iOS keeps, which is when the stored copy is all
+    /// there is.
+    @MainActor func testEvidenceFromAnOlderVersionIsNotRetried() throws {
+        let store = try store()
+        let record = try record(store, steps: 412, answered: false)
+        XCTAssertFalse(record.answered, "as an older version left it")
+        XCTAssertTrue(record.holdsEvidence,
+                      "but it plainly holds evidence, so it must be left alone")
+    }
+
+    /// An empty record really is worth asking about again.
+    @MainActor func testAnEmptyRecordIsStillWorthRetrying() throws {
+        let store = try store()
+        let record = try record(store, steps: nil, answered: false)
+        XCTAssertFalse(record.holdsEvidence, "nothing in it to lose")
+    }
+
+    /// Steps of zero is a finding, not an absence: it says the phone was
+    /// still, which is worth keeping.
+    @MainActor func testZeroStepsCountsAsEvidence() throws {
+        let store = try store()
+        let record = try record(store, steps: 0, answered: false)
+        XCTAssertTrue(record.holdsEvidence,
+                      "a measured zero is a measurement")
+    }
+
+    /// The source rule, read directly: a failed query may not write.
+    func testAFailedQueryNeverWritesOverTheWitness() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Reach/Recording/GapKeeper.swift")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let update = try XCTUnwrap(text.range(of: "if let record {"))
+        let after = text[update.upperBound...]
+        let guardAt = try XCTUnwrap(after.range(of: "guard answered else"))
+        let writeAt = try XCTUnwrap(after.range(of: "record.witness = data"))
+        XCTAssertLessThan(guardAt.lowerBound, writeAt.lowerBound,
+                          "the guard against a failed query comes first")
+        // And nothing between the two writes anything either.
+        let between = after[guardAt.upperBound..<writeAt.lowerBound]
+        XCTAssertFalse(between.contains("record.witness"),
+                       "nothing writes the witness before the guard has passed")
     }
 }

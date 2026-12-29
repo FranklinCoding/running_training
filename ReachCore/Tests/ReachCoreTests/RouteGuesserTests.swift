@@ -121,6 +121,7 @@ final class RouteGuesserTests: XCTestCase {
         let guesser = RouteGuesser(network: network)
         var filled = 0, correctEnough = 0, refused = 0, unsure = 0
         var scores: [Double] = []
+        var reasons: [String: Int] = [:]
         var worst: (name: String, minutes: Double, right: Double)?
 
         let names = ["Round the block", "A park path", "Over the bridge",
@@ -131,6 +132,11 @@ final class RouteGuesserTests: XCTestCase {
                 for minutes in [1.0, 2.0, 3.0, 5.0, 8.0, 10.0] {
                     guard let piece = cut(scenario, minutes: minutes) else { continue }
                     let guess = guesser.guess(piece.gap, witness: piece.witness)
+                    // Group the reasons, with the numbers taken out, so
+                    // the shape of the refusals is visible.
+                    let grouped = guess.reason.replacingOccurrences(
+                        of: "[0-9]+", with: "N", options: .regularExpression)
+                    reasons[grouped, default: 0] += 1
                     switch guess.verdict {
                     case .left:
                         refused += 1
@@ -146,7 +152,7 @@ final class RouteGuesserTests: XCTestCase {
                             worst = (name, minutes, right)
                         }
                         if right < 0.8 {
-                            let (_, lengths) = guesser.candidates(for: piece.gap,
+                            let (_, lengths, _) = guesser.candidates(for: piece.gap,
                                                                   paced: piece.witness.metres ?? 0)
                             print(String(format: "GUESS BAD %@ %.0f min seed %x: %.0f%% right, "
                                          + "paced %.0f, routes %@, %@",
@@ -158,6 +164,9 @@ final class RouteGuesserTests: XCTestCase {
                     }
                 }
             }
+        }
+        for (reason, count) in reasons.sorted(by: { $0.value > $1.value }) {
+            print("GUESS why: \(count) × \(reason)")
         }
         let cuts = filled + unsure + refused
         print("GUESS \(cuts) cuts: \(filled) filled, \(unsure) unsure, \(refused) left alone")
@@ -340,7 +349,8 @@ final class StraightAvenueTests: XCTestCase {
             let e = network.edges[Int(edge)]
             return e.parent < 0 || e.parent == edge
         }
-        for candidate in network.edges(near: seed, radius: 120) where isRoadway(candidate) {
+        for candidate in network.edges(near: seed, radius: 120).sorted()
+            where isRoadway(candidate) {
             guard network.name(of: candidate) != nil else { continue }
             let street = network.street(of: candidate)
             var run = [candidate]
@@ -348,7 +358,7 @@ final class StraightAvenueTests: XCTestCase {
             var guard_ = 0
             while run.count < blocks, guard_ < 200 {
                 guard_ += 1
-                let next = network.outgoing(node).first {
+                let next = network.outgoing(node).sorted().first {
                     isRoadway($0) && network.street(of: $0) == street && !run.contains($0)
                 }
                 guard let next else { break }
@@ -424,7 +434,7 @@ final class StraightAvenueTests: XCTestCase {
                 switch guess.verdict {
                 case .left:
                     refused += 1
-                    let (_, lengths) = guesser.candidates(for: gap, paced: measured)
+                    let (_, lengths, _) = guesser.candidates(for: gap, paced: measured)
                     print(String(format: "AVENUE %@ %d blocks: left alone (%@) paced %.0f, routes %@",
                                  place, blocks, guess.reason, measured,
                                  lengths.map { String(format: "%.0f", $0) }.joined(separator: "/")))

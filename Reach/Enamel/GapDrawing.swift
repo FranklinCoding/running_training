@@ -3,23 +3,31 @@ import Foundation
 /// Whether guessed routes are drawn on the map at all.
 ///
 /// The decision was: draw them, but only once at least 95% of the routes
-/// the guesser chooses to fill in are right. On the larger test — 147 cuts
-/// of 1 to 10 minutes across five walks and six seeds, plus 18 straight
-/// avenue gaps of 3 to 8 blocks — it fills 23 and gets 20 of them mostly
-/// right. That is 87%, and the average route is 94.7% on the right ground.
-/// Close, and not 95%, so this stays off.
+/// the guesser chooses to fill in are right.
 ///
-/// Everything behind it is built and tested: the verdicts are worked out,
-/// the chosen line is stored ready to draw, and Settings reports what
-/// share of the map it would account for. Turning it on is this one
-/// value, once the guesser earns it. All three bad fills were park paths,
-/// where the network offers parallel ways round and the pedometer cannot
-/// tell them apart; that is the thing to fix, rather than this flag.
+/// Judged on fresh ground — 1,338 cuts across all five boroughs, on seeds
+/// and shapes never used to tune anything, in `GapFillingFieldTests`. It
+/// fills 151 of them and 140 are correct, counting correct as at least
+/// 95% of the drawn line lying on the street actually walked. That is
+/// 92.7%, so this stays off.
+///
+/// The shape of the result is worth keeping in view. Routes that never
+/// turn clear the bar nearly on their own, at 33 of 34, and a single turn
+/// manages 32 of 34. Detours are the worst at 19 of 22. A rule of "fill
+/// nothing that turns a corner" would pass, and is the next thing to try,
+/// but it has not been measured on ground of its own and so it is not in.
+///
+/// Everything behind this switch is built and tested: verdicts are worked
+/// out, the stretches are stored trimmed to the gap, filled ones go into
+/// the fog and the counting through the same door as walked streets while
+/// unsure ones are drawn soft and counted towards nothing.
 enum GapDrawing {
     static let isOn = false
 
     /// What the test measured, so the number and the switch cannot drift
     /// apart silently.
-    static let measuredAccuracy = 0.87
+    static let measuredAccuracy = 0.927
     static let required = 0.95
+    /// How many filled routes the figure is drawn from.
+    static let measuredOn = 151
 }

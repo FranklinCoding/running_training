@@ -161,28 +161,110 @@ the same gravel can share no identity at all and score zero. One fill
 that looked like a complete miss by name turned out to be 63% right on
 the ground.
 
-## Drawing is off, at 87%
+## A fresh trial, on ground the rules were not tuned against
 
-The decision was to draw filled routes as ordinary walking and unsure
-ones as soft areas that count towards nothing, on condition that at
-least 95% of filled routes are correct on the larger test. 20 of 23 is
-87%, so drawing is off. The switch is `GapDrawing.isOn`, with the
-measured figure beside it and a test asserting the two agree.
+The 147 cuts above were used to *find* the rules, so they cannot also
+judge them: every change was made knowing what they contained.
+`GapFillingFieldTests` is a separate trial on new seeds in all five
+boroughs, with five shapes — straight runs, single turns, detours, loops
+and parallel avenues — at three lengths each.
 
-Everything behind the switch is built: verdicts are worked out, the line
-to draw is stored as plain coordinates when the verdict is decided — so
-the map never has to open the street network — and Settings reports what
-share of the map it would account for. Nothing guessed ever becomes a
-stored fix, so percentages, mileage and blocks cannot see it whether the
-switch is on or off.
+1,338 cuts. 151 filled, 504 unsure, 683 left alone. Counting a fill as
+correct only when at least 95% of the drawn line is on the street
+actually walked:
 
-All three bad fills are park paths, where the network offers parallel
-ways round and steps and distance cannot separate them. In two of them
-the true route was not even among the candidates, so a wrong route of
-about the right length won unopposed. That is the thing to fix, and
-raising the candidate limit from 6 to 14 did not fix it: the search
-exhausts itself at three or four routes because there are only so many
-streets in the best route to shut.
+| shape | cuts | filled | unsure | left | correct | on street | of walk covered |
+|---|---|---|---|---|---|---|---|
+| straight | 258 | 34 | 118 | 106 | 33/34 (97.1%) | 99.6% | 99.2% |
+| one turn | 265 | 34 | 107 | 124 | 32/34 (94.1%) | 99.3% | 99.4% |
+| detour | 272 | 22 | 85 | 165 | 19/22 (86.4%) | 91.8% | 96.1% |
+| loop | 278 | 28 | 95 | 155 | 25/28 (89.3%) | 96.7% | 97.8% |
+| parallel avenues | 265 | 34 | 98 | 133 | 32/34 (94.1%) | 95.6% | 95.2% |
+| **straight** | 258 | 34 | 118 | 106 | **33/34 (97.1%)** | 99.6% | 99.2% |
+| **turning** | 1,080 | 118 | 385 | 577 | **108/118 (91.5%)** | 96.2% | 97.2% |
+| **all** | 1,338 | 151 | 504 | 683 | **140/151 (92.7%)** | 96.9% | 97.7% |
+
+Where it refuses, and why:
+
+| reason | count |
+|---|---|
+| several routes are all the right length | 434 |
+| no route matches the distance walked | 328 |
+| several routes are the right length | 316 |
+| another route is nearly as good a fit | 37 |
+| the only fit leaves the street grid | 32 |
+| no route fits what the pedometer says | 24 |
+| no walkable route joins the two ends | 15 |
+
+## Only named streets may be claimed
+
+A route that uses a park path, steps, a plaza or an unnamed track can be
+drawn soft at best. That rule refused 32 fills in the trial. It exists
+because every bad fill in the earlier work was a park path: a park
+offers several ways round of much the same length, and steps and
+distance cannot separate them, so a wrong route of the right length wins
+unopposed. A street grid at least constrains the answer.
+
+## Looking for real alternatives, not variants of one route
+
+Three versions of the search, each wrong in its own way:
+
+1. **Shut one street of the shortest route and ask again.** Keeps
+   returning versions of the same journey. It filled gaps confidently
+   because it had not looked at the competition.
+2. **Yen's k-shortest paths, stopping at the fourteen shortest.** Finds
+   genuinely different routes — but a walk that took a detour is longer
+   than all fourteen, so the route actually walked was never a candidate
+   and the gap was refused for "matching no route" when the truth was
+   that nobody had looked. 328 of the refusals above are still this, and
+   they are honest ones now.
+3. **Yen's, run until the next route would be longer than the pedometer
+   allows.** What is wanted is not the shortest routes but the routes of
+   about the right length. Then "only one route fits" is a claim about
+   every route there is, which is what filling a gap in asserts.
+
+If the search stops at its own budget rather than passing the top of the
+band, the gap is downgraded to unsure, whatever it found. A claim of
+uniqueness is worthless if the search was truncated.
+
+## Two kinds of nondeterminism, both found by the trial
+
+The counts moved between identical runs, which should not happen and
+made every figure unquotable.
+
+The guesser returned its candidates out of a dictionary, so two routes
+of equal score came back in a different order each run, and the same gap
+was filled on one run and left alone on the next. Swift's sort is not
+stable either, and in a grid equal lengths are everywhere — along then
+across is exactly as far as across then along. Both orders are total
+now, down to comparing the street sequences themselves, and there is a
+test that judges one gap seven times and insists on the same answer.
+
+The trial's own walk generator took its first edge from an unordered
+lookup, so each run invented different walks. Sorted.
+
+## Drawing is off, at 92.7%
+
+140 of 151 is 92.7%, against a bar of 95%, so drawing is off. The switch
+is `GapDrawing.isOn`, with the measured figure beside it and a test that
+fails if the two ever disagree.
+
+Everything behind the switch is built and tested. Verdicts are worked
+out; the stretches are stored trimmed to the gap's real ends rather than
+lighting whole blocks; filled ones go into the fog and the counting
+through the same door as walked streets, so a street drawn as walked is
+a street the numbers know about; unsure ones go in as doubtful
+stretches, which the explored network already draws soft and counts
+towards nothing. Guesses go into a copy of the explored network and
+never into the saved snapshot, so they stay rebuildable and can never be
+mistaken for a street somebody actually walked down.
+
+What is missing is turning routes: 108 of 118, or 91.5%. Straight runs
+are 33 of 34 and a single turn 32 of 34; detours are 19 of 22. A rule of
+"fill nothing that turns a corner" would clear the bar, and is the
+obvious next thing to try — but tuning it on this trial would spend the
+one independent measurement there is, so it needs fresh ground of its
+own.
 
 ## What is not built yet
 

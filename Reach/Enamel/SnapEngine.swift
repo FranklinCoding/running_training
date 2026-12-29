@@ -33,7 +33,8 @@ actor SnapEngine {
     /// values cross the boundary — the storing happens on the main actor,
     /// where SwiftData is.
     nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
-        -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate])] {
+        -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate],
+             runs: [StoredRun])] {
         guard !pending.isEmpty, let network = CityNetwork.load() else { return [] }
         let guesser = RouteGuesser(network: network)
         return pending.map { item in
@@ -49,7 +50,30 @@ actor SnapEngine {
                     }
                 }
             }
-            return (item.id, guess, metres, shape)
+            // The stretches are worked out now, while the network is
+            // open and the gap's own ends are known, and stored. Drawing
+            // them later then needs neither — and the ends are trimmed to
+            // the gap rather than lighting whole blocks.
+            var runs: [StoredRun] = []
+            if let best = guess.routes.first, guess.verdict != .left {
+                runs = guesser.runs(for: best, gap: item.gap,
+                                    confident: guess.verdict == .filled)
+                    .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
+                                     confidence: $0.confidence) }
+            }
+            return (item.id, guess, metres, shape, runs)
+        }
+    }
+
+    /// A stretch of guessed route as it is kept on disk.
+    struct StoredRun: Codable, Sendable {
+        var edge: Int32
+        var from: Double
+        var to: Double
+        var confidence: Double
+
+        var run: MapMatcher.Run {
+            MapMatcher.Run(edge: edge, from: from, to: to, confidence: confidence)
         }
     }
 
@@ -62,6 +86,7 @@ actor SnapEngine {
     func walking(for dataset: String, name: String,
                  mark: @Sendable () async -> SnappedStore.Fingerprint,
                  fixes: @Sendable (Date) async -> ([Data], [LocationSample]),
+                 guessed: @Sendable () async -> [MapMatcher.Run] = { [] },
                  now: Date = Date()) async -> SnappedWalking? {
         guard let network = CityNetwork.load() else { return nil }
         // Which generation of the engine this run belongs to. Reading the
@@ -116,16 +141,39 @@ actor SnapEngine {
         // The percentages come from the same squares as the area figure:
         // one measurement, shared out between the places the squares fall
         // in, so the map and the numbers cannot disagree.
-        let squares = store.explored.openedCells()
+        // Guessed routes go in through the same door as walked ones, so
+        // the map and the numbers cannot disagree about them: a filled gap
+        // lights its streets and counts, an unsure one is drawn soft and
+        // counts towards nothing. That rule already exists for stretches
+        // the matcher was unsure of, and this reuses it rather than
+        // inventing a second kind of soft.
+        let guesses = await guessed()
+        guard generation == releases else {
+            release()
+            return nil
+        }
+        // Into a copy, never into the saved store. A guess is an opinion
+        // that must stay rebuildable: written into Snapped.bin it would
+        // outlive the rule that produced it, survive the switch being
+        // turned off, and be indistinguishable from a street somebody
+        // actually walked down.
+        var shownGround = store.explored
+        if !guesses.isEmpty {
+            var leg = MapMatcher.Leg()
+            leg.runs = guesses
+            shownGround.add(leg)
+        }
+
+        let squares = shownGround.openedCells()
         var progress: MapProgress?
         if let geography = CityGeography.shared, let openable = CityOpenable.shared {
             progress = MapProgress.measure(opened: squares, geography: geography,
                                            openable: openable)
         }
-        let result = SnappedWalking(clearing: Clearing(openings: store.explored.openings()),
-                                    squareMetres: store.explored.squareMetres,
-                                    metresWalked: store.explored.metresWalked,
-                                    blocksFilled: store.explored.blocksFilled,
+        let result = SnappedWalking(clearing: Clearing(openings: shownGround.openings()),
+                                    squareMetres: shownGround.squareMetres,
+                                    metresWalked: shownGround.metresWalked,
+                                    blocksFilled: shownGround.blocksFilled,
                                     progress: progress)
         guard generation == releases else {
             release()

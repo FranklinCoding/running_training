@@ -58,7 +58,13 @@ final class GapKeeper {
             // Already answered: leave it alone forever. Only a gap nobody
             // could answer about is worth asking again, and only while
             // iOS still has the history to answer from.
-            if let record, record.answered { continue }
+            // Already answered, or holding evidence from a version that
+            // had no way to say so: leave it alone. Records written
+            // before `answered` existed default to false, so without this
+            // every one of them is asked about again — and a retry fails
+            // exactly when the gap has aged past the week iOS keeps,
+            // which is when the stored evidence is the only copy left.
+            if let record, record.answered || record.holdsEvidence { continue }
             let answer = await witness.witness(for: gap)
             let reading: GapWitness
             let answered: Bool
@@ -73,10 +79,18 @@ final class GapKeeper {
             }
             guard let data = try? JSONEncoder().encode(reading) else { continue }
             if let record {
+                // A failed query never overwrites what is already stored.
+                // Nothing is learned by it, and an empty witness written
+                // over a real one cannot be undone: iOS will not have the
+                // history a second time.
+                guard answered else {
+                    record.attempts += 1
+                    continue
+                }
                 record.witness = data
-                record.answered = answered
+                record.answered = true
                 record.attempts += 1
-                if answered { retried += 1 }
+                retried += 1
             } else {
                 let fresh = GapRecord(id: gap.id,
                                       start: Date(timeIntervalSince1970: gap.start),
@@ -123,7 +137,7 @@ final class GapKeeper {
 
     /// Writes down what was decided. The evidence is not touched.
     func record(_ decisions: [(id: String, guess: RouteGuess, metres: Double,
-                               shape: [GeoCoordinate])]) {
+                               shape: [GeoCoordinate], runs: [SnapEngine.StoredRun])]) {
         guard !decisions.isEmpty else { return }
         let byID = Dictionary(existing().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for decision in decisions {
@@ -141,6 +155,9 @@ final class GapKeeper {
             // the soft areas too without re-running every guess.
             if !decision.shape.isEmpty, decision.guess.verdict != .left {
                 record.shape = try? JSONEncoder().encode(decision.shape)
+            }
+            if !decision.runs.isEmpty {
+                record.stretches = try? JSONEncoder().encode(decision.runs)
             }
         }
         store.save()
@@ -167,6 +184,23 @@ final class GapKeeper {
 
     /// What to say in Settings. Deliberately plain: somebody looking at a
     /// map wants to know how much of it is a guess.
+    /// Decided gaps as stretches the snapping can draw and count.
+    ///
+    /// Filled ones go in as sure stretches, so they light their streets
+    /// and count towards the percentages, the mileage and the blocks —
+    /// which is the point: a street drawn as walked that the numbers do
+    /// not know about is a map arguing with itself. Unsure ones go in as
+    /// doubtful stretches, which the explored network already knows to
+    /// draw soft and count towards nothing.
+    func decidedStretches() -> [MapMatcher.Run] {
+        guard GapDrawing.isOn else { return [] }
+        return existing().flatMap { record -> [MapMatcher.Run] in
+            guard let verdict = record.verdict,
+                  verdict != RouteGuess.Verdict.left.rawValue else { return [] }
+            return record.drawnStretches().map(\.run)
+        }
+    }
+
     /// The lines to draw: filled ones to paint like any other walking,
     /// unsure ones to show soft. Nothing here is counted — a guessed route
     /// never becomes a stored fix, so percentages, mileage and blocks
@@ -189,7 +223,13 @@ final class GapKeeper {
     func describedBriefly(walkedMetres: Double) -> String {
         guard kept > 0 else { return "None" }
         guard filled > 0 else { return "\(kept) gaps, none filled in" }
-        let share = walkedMetres > 0 ? inferredMetres / (walkedMetres + inferredMetres) : 0
+        // Measured against every street ever walked, not against today's
+        // distance. Against one day's walking a few hundred guessed metres
+        // read as a third of the map, which is not what anybody looking at
+        // the figure wants to know. The snapped total already excludes the
+        // unsure stretches, so this is filled-in ground as a share of all
+        // the ground the map shows.
+        let share = walkedMetres > 0 ? inferredMetres / walkedMetres : 0
         return String(format: "%.1f%% of the map (%d filled, %d unsure, %d left alone)",
                       share * 100, filled, unsure, leftAlone)
     }

@@ -111,6 +111,26 @@ final class GapRecord {
         try? JSONDecoder().decode(GapWitness.self, from: witness)
     }
 
+    /// The guessed route as stretches of street, trimmed to the gap and
+    /// ready to be drawn and counted. Worked out when the verdict is, so
+    /// that drawing needs no street network.
+    var stretches: Data?
+
+    /// Whether this record holds evidence worth keeping, whatever the
+    /// `answered` flag says. Records written before that flag existed
+    /// default to false and must not be mistaken for failures: what they
+    /// actually contain is the only thing that can be trusted.
+    var holdsEvidence: Bool {
+        guard let reading = reading() else { return false }
+        return reading.steps != nil || reading.metres != nil || !reading.spells.isEmpty
+    }
+
+    /// The stretches to draw and count, if there are any.
+    func drawnStretches() -> [SnapEngine.StoredRun] {
+        guard let stretches else { return [] }
+        return (try? JSONDecoder().decode([SnapEngine.StoredRun].self, from: stretches)) ?? []
+    }
+
     /// The line to draw, if there is one.
     func drawnShape() -> [GeoCoordinate]? {
         guard let shape else { return nil }

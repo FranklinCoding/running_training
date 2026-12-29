@@ -92,6 +92,7 @@ struct EnamelApp: View {
                 // next. Today's rows stay real either way: they are about
                 // the recorder, which never stops.
                 EnamelSettingsHost(hexagons: summary.hexagons,
+                                   walkedMetres: snapped.metresWalked,
                                    close: { showingSettings = false })
             }
             // Recounted whenever new ground is reached. Counting is one
@@ -210,6 +211,14 @@ struct EnamelApp: View {
         #endif
     }
 
+    /// The gaps that have been decided, as routes ready to draw and count.
+    /// Empty unless drawing is switched on and this is the real history.
+    @MainActor
+    static func guessedStretches(realData: Bool) async -> [MapMatcher.Run] {
+        guard realData, GapDrawing.isOn else { return [] }
+        return AppServices.shared.gaps.decidedStretches()
+    }
+
     /// Counting is one pass over the stored cells, which is cheap next to
     /// drawing them, and it keeps the figures honest without a second copy
     /// of the truth to keep in step.
@@ -308,6 +317,11 @@ struct EnamelApp: View {
         guard scenePhase == .active else { return }
         let runningFor = dataset
         guard queue.begin(dataset: runningFor) else { return }
+        #if DEBUG
+        let isLive = !testMode.isOn
+        #else
+        let isLive = true
+        #endif
 
         #if DEBUG
         let context = testMode.isOn ? testMode.store.context : self.context
@@ -329,6 +343,12 @@ struct EnamelApp: View {
                 let payloads = await Self.payloads(from: context, since: since)
                 let unsaved = await Self.unsaved(from: recorder, since: since)
                 return (payloads, unsaved)
+            },
+            guessed: {
+                // Never over test data: a guess about a real walk drawn on
+                // top of a generated one is a picture of neither, and it
+                // would be counted into the test figures as well.
+                await Self.guessedStretches(realData: isLive)
             })
 
         // If the data changed underneath — test mode switched on or off, a
@@ -412,6 +432,9 @@ struct EnamelSettingsHost: View {
     @State private var codeWasWrong = false
     #endif
     let hexagons: Int
+    /// Every metre of street the map shows as walked, so the guessed
+    /// share is measured against all of it rather than against today.
+    let walkedMetres: Double
     let close: () -> Void
 
     @State private var today = TodayStats()
@@ -591,7 +614,8 @@ struct EnamelSettingsHost: View {
         guard gaps.kept > 0 else { return nil }
         return AnyView(VStack(spacing: 0) {
             SettingsRowButton(name: "Guessed",
-                              value: gaps.describedBriefly(walkedMetres: today.metres)) {}
+                              value: gaps.describedBriefly(
+                                walkedMetres: walkedMetres)) {}
                 .disabled(true)
             SettingsRowButton(name: "Work them out again", value: "rebuild") {
                 Task { await Self.decideTheGaps(all: true) }
