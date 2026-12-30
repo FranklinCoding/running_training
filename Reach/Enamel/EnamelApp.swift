@@ -100,7 +100,7 @@ struct EnamelApp: View {
             }
             .sheet(isPresented: $showingFixGaps) {
                 EnamelFixGapsScreen(
-                    model: FixGapsModel(gaps: AppServices.shared.gaps),
+                    model: FixGapsModel(gaps: gapsNow),
                     close: {
                         showingFixGaps = false
                         // An answer counts, so the map and the figures have
@@ -310,11 +310,29 @@ struct EnamelApp: View {
         #endif
     }
 
+    /// The gap keeper for whichever history is on screen.
+    ///
+    /// In test mode that is the test store's, so the questions can be seen
+    /// and answered over generated walks rather than only over a real one.
+    @MainActor
+    private var gapsNow: GapKeeper {
+        #if DEBUG
+        if testMode.isOn { return testMode.gaps }
+        #endif
+        return AppServices.shared.gaps
+    }
+
     /// The gaps that have been decided, as routes ready to draw and count.
-    /// Empty unless drawing is switched on and this is the real history.
+    ///
+    /// Not gated on `GapDrawing.isOn` here. That switch governs automatic
+    /// guessing, which is off; a route somebody confirmed or drew is not a
+    /// guess and counts whatever the switch says. `decidedStretches` draws
+    /// that line per record, and gating the call as well meant an answer
+    /// could be given and then quietly ignored — the one thing the feature
+    /// promises not to do.
     @MainActor
     static func guessedStretches(realData: Bool) async -> [MapMatcher.Run] {
-        guard realData, GapDrawing.isOn else { return [] }
+        guard realData else { return [] }
         return AppServices.shared.gaps.decidedStretches()
     }
 

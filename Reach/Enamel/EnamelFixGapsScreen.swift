@@ -110,8 +110,12 @@ struct EnamelFixGapsScreen: View {
     @State var model: FixGapsModel
     var close: () -> Void
 
+    /// Debug only: opens the first walk on launch, so a picture can be
+    /// taken of the question itself without a Simulator to tap in.
+    @State private var opened: [Int] = []
+
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $opened) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     preamble
@@ -120,10 +124,9 @@ struct EnamelFixGapsScreen: View {
                     } else if model.walks.isEmpty {
                         nothingToFix
                     } else {
-                        ForEach(model.walks) { walk in
-                            NavigationLink {
-                                FixOneWalkView(walk: walk, model: model)
-                            } label: {
+                        ForEach(Array(model.walks.enumerated()), id: \.element.id) {
+                            index, walk in
+                            NavigationLink(value: index) {
                                 walkPlate(walk)
                             }
                             .buttonStyle(SignPress())
@@ -134,8 +137,21 @@ struct EnamelFixGapsScreen: View {
                 .padding(.bottom, 32)
             }
             .background(palette.canvas)
+            .navigationDestination(for: Int.self) { index in
+                if index < model.walks.count {
+                    FixOneWalkView(walk: model.walks[index], model: model)
+                }
+            }
             .navigationTitle("Fix gaps")
             .navigationBarTitleDisplayMode(.inline)
+            #if DEBUG
+            .task(id: model.walks.count) {
+                guard UserDefaults.standard.bool(forKey: "openFirstGap"),
+                      !model.walks.isEmpty, opened.isEmpty else { return }
+                try? await Task.sleep(for: .seconds(1))
+                opened = [0]
+            }
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done", action: close)
@@ -279,6 +295,16 @@ struct FixOneWalkView: View {
             }
         }
         .background(palette.canvas)
+        #if DEBUG
+        // Debug only: so a picture can be taken of the drawing step without
+        // a Simulator to tap in.
+        .task {
+            guard UserDefaults.standard.bool(forKey: "openDrawing"),
+                  let question = walk.questions.first else { return }
+            try? await Task.sleep(for: .seconds(1))
+            startDrawing(question)
+        }
+        #endif
         .navigationTitle(drawing ? "Draw it yourself" : "Did you walk this way?")
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -424,7 +450,11 @@ struct FixOneWalkView: View {
                 Text(title)
                     .font(ReachFont.label(direction, size: 12))
                     .tracking(1.6)
-                    .foregroundStyle(strong ? palette.signature : palette.inkOnSurface)
+                    // `signature` is the plate's own green, so a strong
+                    // label written in it disappeared into the sign: the
+                    // YES button read as an empty plate. The accent yellow
+                    // is what carries emphasis everywhere else here.
+                    .foregroundStyle(strong ? palette.support : palette.inkOnSurface)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 14)
             }
@@ -607,9 +637,12 @@ struct GapMapView: UIViewRepresentable {
             } else {
                 renderer.strokeColor = polyline.mine
                     ? UIColor(palette.support) : UIColor(palette.signature)
-                renderer.lineWidth = 5
-                renderer.lineDashPattern = [2, 7]
-                renderer.lineCap = .round
+                // Thinner than a walked street and plainly dashed. Five
+                // points with round caps and a two-point dash drew a row of
+                // fat blobs that read as paint rather than as a question.
+                renderer.lineWidth = 3.5
+                renderer.lineDashPattern = [7, 7]
+                renderer.lineCap = .butt
             }
             return renderer
         }

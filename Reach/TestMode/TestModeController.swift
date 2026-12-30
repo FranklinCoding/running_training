@@ -38,6 +38,9 @@ final class TestModeController {
 
     @ObservationIgnored private(set) var container: ModelContainer
     @ObservationIgnored private(set) var store: RecordingStore
+    /// The gap keeper over the test store, so the gap questions can be seen
+    /// over generated walks.
+    @ObservationIgnored private(set) lazy var gaps = GapKeeper(store: store)
     @ObservationIgnored private var job: Task<Void, Never>?
 
     /// Where the test database lives. A separate file in Application Support,
@@ -50,7 +53,15 @@ final class TestModeController {
         // A broken or unreadable test store must never stop the app launching,
         // and must never be papered over by falling back to the real one.
         // Memory is the safe fallback: test data is disposable by definition.
-        let models: [any PersistentModel.Type] = [PointBatch.self, ExploredCell.self, RecorderLogEntry.self]
+        // The same models the real store holds. Test mode exists to run the
+        // real code paths against known data, and a store missing a model
+        // cannot do that: gap records had nowhere to be written, so the gap
+        // questions could never appear over generated walks however the
+        // data was built.
+        let models: [any PersistentModel.Type] = [
+            PointBatch.self, ExploredCell.self, RecorderLogEntry.self,
+            GapRecord.self, MotionSpellRecord.self, MotionHistoryMark.self,
+        ]
         let schema = Schema(models)
         if let onDisk = try? ModelContainer(for: schema,
                                             configurations: ModelConfiguration("TestMode", schema: schema,
@@ -208,25 +219,33 @@ final class TestModeController {
             }
 
             await ingest(kept, pacing: .instant, report: report)
-            writeGapRecords(cuts)
+            writeGapRecords()
         }
     }
 
-    /// Writes the evidence for each cut, as `GapKeeper` would have.
-    private func writeGapRecords(_ cuts: [(start: Double, end: Double, metres: Double)]) {
+    /// Writes the evidence for each gap now in the store, as `GapKeeper`
+    /// would have had it from the phone.
+    ///
+    /// Read back rather than predicted. The fixes either side of a cut go
+    /// through the same filter every other fix does, and one of them being
+    /// dropped moves the gap by a second — enough for a name worked out
+    /// beforehand to point at nothing.
+    private func writeGapRecords() {
+        let samples = store.samples(since: Date(timeIntervalSinceNow: -MotionWitness.remembers))
         let encoder = JSONEncoder()
-        for cut in cuts {
+        for gap in GapFinder.gaps(in: samples) {
+            // What a pedometer would have counted over ground of this size,
+            // allowing for the fact that nobody walks the straight line.
+            let metres = gap.crow * 1.2
             let witness = GapWitness(
-                start: cut.start, end: cut.end,
-                steps: Int(cut.metres * 1.38), metres: cut.metres,
-                spells: [.init(kind: .walking, start: cut.start,
-                               seconds: cut.end - cut.start)])
+                start: gap.start, end: gap.end,
+                steps: Int(metres * 1.38), metres: metres,
+                spells: [.init(kind: .walking, start: gap.start,
+                               seconds: gap.seconds)])
             guard let data = try? encoder.encode(witness) else { continue }
-            // The same name `GapFinder` will give this gap when it reads the
-            // fixes back, so the record and the gap find each other.
-            let record = GapRecord(id: "\(Int(cut.start.rounded()))-\(Int(cut.end.rounded()))",
-                                   start: Date(timeIntervalSince1970: cut.start),
-                                   end: Date(timeIntervalSince1970: cut.end),
+            let record = GapRecord(id: gap.id,
+                                   start: Date(timeIntervalSince1970: gap.start),
+                                   end: Date(timeIntervalSince1970: gap.end),
                                    witness: data)
             record.answered = true
             store.context.insert(record)
