@@ -113,6 +113,85 @@ actor SnapEngine {
         return answers
     }
 
+    // MARK: Offering routes to be confirmed
+
+    /// One gap's worth of offers, with the lines already taken off the
+    /// network so the question can be drawn without opening it again.
+    struct Offer: Sendable {
+        var id: String
+        var routes: [[Int32]]
+        var shapes: [[GeoCoordinate]]
+        var lengths: [Double]
+        var runs: [[StoredRun]]
+        var reason: String
+        var mayDraw: Bool
+        var pacedMetres: Double?
+    }
+
+    /// Up to three routes for each gap, for somebody to say yes or no to.
+    ///
+    /// Everything the question needs is taken while the network is open —
+    /// the lines, the lengths, and the stretches that would be counted if
+    /// the answer is yes — because the alternative is holding the city in
+    /// memory for as long as somebody is looking at a question, and the
+    /// whole of the last two rounds was about not doing that.
+    nonisolated static func offers(for pending: [(id: String, gap: Gap, witness: GapWitness)],
+                                   rides: [TravelJudge.Stretch]) -> [Offer] {
+        guard !pending.isEmpty, !Task.isCancelled,
+              let network = CityNetwork.load() else { return [] }
+        let guesser = RouteGuesser(network: network)
+        var offers: [Offer] = []
+        for item in pending {
+            guard !Task.isCancelled else { return [] }
+            let suggestion = guesser.suggest(item.gap, witness: item.witness, rides: rides)
+            var shapes: [[GeoCoordinate]] = []
+            var runs: [[StoredRun]] = []
+            for route in suggestion.routes {
+                shapes.append(line(of: route, in: network))
+                runs.append(guesser.runs(for: route, gap: item.gap, confident: true)
+                    .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
+                                     confidence: $0.confidence) })
+            }
+            offers.append(Offer(id: item.id, routes: suggestion.routes, shapes: shapes,
+                                lengths: suggestion.lengths, runs: runs,
+                                reason: suggestion.reason, mayDraw: suggestion.mayDraw,
+                                pacedMetres: suggestion.pacedMetres))
+        }
+        return offers
+    }
+
+    /// Turns a line somebody drew with a finger into a route along real
+    /// streets, with everything needed to keep it.
+    nonisolated static func drawn(through taps: [GeoCoordinate])
+        -> (route: [Int32], shape: [GeoCoordinate], metres: Double, runs: [StoredRun])? {
+        guard taps.count >= 2, let network = CityNetwork.load() else { return nil }
+        let guesser = RouteGuesser(network: network)
+        guard let drawn = guesser.draw(through: taps) else { return nil }
+        let runs = guesser.runs(forDrawn: drawn.route)
+            .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
+                             confidence: $0.confidence) }
+        return (drawn.route, drawn.shape, drawn.metres, runs)
+    }
+
+    /// The streets near a point, as lines, so a drawing screen can show
+    /// what there is to tap on without holding the network open.
+    nonisolated static func streetsAround(_ centre: GeoCoordinate, radius: Double)
+        -> [[GeoCoordinate]] {
+        guard let network = CityNetwork.load() else { return [] }
+        return network.edges(near: centre, radius: radius).map { network.points(of: $0) }
+    }
+
+    private nonisolated static func line(of route: [Int32],
+                                         in network: StreetNetwork) -> [GeoCoordinate] {
+        var shape: [GeoCoordinate] = []
+        for edge in route {
+            for point in network.points(of: edge) where shape.last != point {
+                shape.append(point)
+            }
+        }
+        return shape
+    }
+
     /// One gap, worked out while the network is open.
     private nonisolated static func guess(
         _ item: (id: String, gap: Gap, witness: GapWitness),

@@ -71,7 +71,8 @@ public struct RouteGuesser: Sendable {
     }
 
     public let configuration: Configuration
-    private let network: StreetNetwork
+    /// Not private: drawing a route by hand reads the same streets.
+    let network: StreetNetwork
 
     public init(network: StreetNetwork, configuration: Configuration = .init()) {
         self.network = network
@@ -232,7 +233,10 @@ public struct RouteGuesser: Sendable {
         return named
     }
 
-    private func score(_ route: [Int32], walked length: Double, gap: Gap, paced: Double,
+    /// Not private, because suggesting routes to be confirmed scores them
+    /// the same way as guessing them outright; only what is done with the
+    /// order afterwards differs.
+    func score(_ route: [Int32], walked length: Double, gap: Gap, paced: Double,
                        steps: Int, witness: GapWitness) -> Double {
         guard length > 0 else { return 0 }
 
@@ -602,7 +606,9 @@ public struct RouteGuesser: Sendable {
                       partial: max(0, length - best.along))
     }
 
-    private func shortest(from: Int32, to: Int32, ceiling: Double,
+    /// Not private: drawing a route by hand joins the junctions somebody
+    /// tapped by the same shortest walkable way.
+    func shortest(from: Int32, to: Int32, ceiling: Double,
                           bannedEdges: Set<Int32> = [],
                           bannedNodes: Set<Int32> = []) -> [Int32]? {
         guard from != to else { return nil }

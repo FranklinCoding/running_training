@@ -97,6 +97,10 @@ struct TestModeScreen: View {
                     testMode.apply(preset)
                     confirmingPreset = nil
                 }
+                Button("Build it with gaps") {
+                    testMode.applyWithGaps(preset)
+                    confirmingPreset = nil
+                }
             }
             Button("Cancel", role: .cancel) { confirmingPreset = nil }
         } message: {

@@ -144,12 +144,57 @@ final class GapRecord {
 
     /// Throws the opinion away and keeps the evidence, so it can be
     /// decided again by a better guesser.
+    ///
+    /// An answer somebody gave is not an opinion and is not thrown away.
+    /// The guesser can be rebuilt a hundred times; what the person who
+    /// walked there told us stands.
     func forgetTheVerdict() {
         verdict = nil
         reason = nil
         routes = nil
         metres = nil
         decidedAt = nil
+    }
+
+    // MARK: What you said about it
+
+    /// A route you confirmed or drew, as JSON `[Int32]` of streets.
+    ///
+    /// Separate from `routes`, which is what the guesser offered. This is
+    /// the answer, and it is the only thing here that counts towards
+    /// anything.
+    var chosen: Data?
+    /// When you answered. Nil means you have not.
+    var confirmedAt: Date?
+    /// Whether you drew it rather than picked one of the offers.
+    var drawnByHand: Bool = false
+    /// You said you did not walk this, so stop asking.
+    var dismissed: Bool = false
+    /// You said not now. Asked again, but after everything unanswered.
+    var postponedAt: Date?
+
+    /// Whether this gap is yours rather than the guesser's.
+    var isYours: Bool { confirmedAt != nil }
+
+    /// Whether this gap is still worth putting in front of you.
+    var isWaitingOnYou: Bool { confirmedAt == nil && !dismissed }
+
+    var chosenRoute: [Int32] {
+        guard let chosen else { return [] }
+        return (try? JSONDecoder().decode([Int32].self, from: chosen)) ?? []
+    }
+
+    /// Takes the answer back, leaving the question. The evidence and the
+    /// offers are untouched, so it can be asked again at once.
+    func undoYourAnswer() {
+        chosen = nil
+        confirmedAt = nil
+        drawnByHand = false
+        dismissed = false
+        postponedAt = nil
+        shape = nil
+        stretches = nil
+        metres = nil
     }
 }
 

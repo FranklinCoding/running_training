@@ -23,6 +23,9 @@ struct EnamelYouScreen: View {
     var progress: MapProgress?
     /// Tapping a borough opens its page.
     var openBorough: ((String) -> Void)?
+    /// Opens the gap questions. Quiet: it is a line on this page and
+    /// nothing anywhere else — no notification, no prompt, no badge.
+    var openFixGaps: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var typeSize
     @ScaledMetric(relativeTo: .body) private var valueColumn: CGFloat = 96
     @State private var cardImage: Image?
@@ -30,6 +33,7 @@ struct EnamelYouScreen: View {
     private var hasWalked: Bool { summary.hasWalked }
 
     var body: some View {
+        ScrollViewReader { scroller in
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 card
@@ -41,11 +45,23 @@ struct EnamelYouScreen: View {
                 }  else {
                     invitation
                 }
+                if hasWalked { fixGapsPlate }
                 settingsPlate
+                Color.clear.frame(height: 1).id("bottom")
             }
             .padding(.bottom, 28)
         }
         .background(palette.canvas)
+        #if DEBUG
+        // Lets a screenshot taken without a Simulator to swipe reach the
+        // plates at the foot of the page.
+        .task {
+            guard UserDefaults.standard.bool(forKey: "youAtBottom") else { return }
+            try? await Task.sleep(for: .seconds(1))
+            scroller.scrollTo("bottom", anchor: .bottom)
+        }
+        #endif
+        }
         .safeAreaInset(edge: .bottom) {
             HStack {
                 Spacer()
@@ -421,6 +437,36 @@ struct EnamelYouScreen: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, 26)
+    }
+
+    /// The quiet door to the gap questions.
+    private var fixGapsPlate: some View {
+        Button {
+            openFixGaps?()
+        } label: {
+            EnamelPlate {
+                HStack {
+                    Text("FIX GAPS")
+                        .font(ReachFont.label(direction, size: 13))
+                        .tracking(2.0)
+                        .foregroundStyle(palette.inkOnSurface)
+                    Spacer()
+                    Text("ROUTES ACROSS OLD GAPS")
+                        .font(ReachFont.label(direction, size: 9))
+                        .tracking(1.0)
+                        .foregroundStyle(palette.inkOnSurfaceDim)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+            }
+            .modifier(SinkOnPress())
+        }
+        .buttonStyle(SignPress())
+        .padding(.horizontal, 16)
+        .padding(.top, 28)
+        .accessibilityLabel("Fix gaps. Routes across old gaps")
     }
 
     private var settingsPlate: some View {

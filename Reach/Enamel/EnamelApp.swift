@@ -28,6 +28,9 @@ struct EnamelApp: View {
 
     @State private var section = EnamelSection.map
     @State private var showingSettings = false
+    /// The quiet door to the gap questions. No notification, no prompt and
+    /// no badge: it waits in the page about you to be opened.
+    @State private var showingFixGaps = false
     @State private var summary = ExploredSummary()
     /// Where you have been, against the city's own boundaries.
     ///
@@ -94,6 +97,17 @@ struct EnamelApp: View {
                 EnamelSettingsHost(hexagons: summary.hexagons,
                                    walkedMetres: snapped.metresWalked,
                                    close: { showingSettings = false })
+            }
+            .sheet(isPresented: $showingFixGaps) {
+                EnamelFixGapsScreen(
+                    model: FixGapsModel(gaps: AppServices.shared.gaps),
+                    close: {
+                        showingFixGaps = false
+                        // An answer counts, so the map and the figures have
+                        // to be told. Nothing here touches the stored
+                        // fixes, so this is a redraw rather than a rebuild.
+                        Task { await reconsiderAfterAnswers() }
+                    })
             }
             // Recounted whenever new ground is reached. Counting is one
             // pass over the stored cells, which is cheap next to drawing
@@ -266,6 +280,9 @@ struct EnamelApp: View {
                         chosenBorough = named
                     }
                 case "settings": showingSettings = true
+                case "fixGaps":
+                    section = .you
+                    showingFixGaps = true
                 default: break
                 }
             }
@@ -304,6 +321,19 @@ struct EnamelApp: View {
     /// Counting is one pass over the stored cells, which is cheap next to
     /// drawing them, and it keeps the figures honest without a second copy
     /// of the truth to keep in step.
+    /// After you have answered some gaps, put what you said on the map.
+    ///
+    /// A redraw, not a rebuild. Your answers live beside the fixes and are
+    /// never written into them, so there is nothing to re-read: the
+    /// snapping is asked to take the stretches again and the figures are
+    /// counted from the result.
+    @MainActor
+    private func reconsiderAfterAnswers() async {
+        await routes.reload()
+        await engine.reconsider(from: .distantPast)
+        recount()
+    }
+
     private func recount() {
         let geography = CityGeography.shared
         #if DEBUG
@@ -357,7 +387,8 @@ struct EnamelApp: View {
                             summary: summary,
                             openSettings: { showingSettings = true },
                             progress: snapped.progress,
-                            openBorough: { chosenBorough = $0; section = .boroughs })
+                            openBorough: { chosenBorough = $0; section = .boroughs },
+                            openFixGaps: { showingFixGaps = true })
         }
     }
 

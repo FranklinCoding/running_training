@@ -193,6 +193,14 @@ final class GapKeeper {
 
     /// What to say in Settings. Deliberately plain: somebody looking at a
     /// map wants to know how much of it is a guess.
+    /// The fixes and the history behind them, for whoever needs to judge
+    /// the day afresh — asking about a gap has to know which stretches
+    /// were rides, and only the judge can say.
+    func samplesAndSpells() -> (samples: [LocationSample], spells: [GapWitness.Spell]) {
+        let samples = store.samples(since: Date(timeIntervalSinceNow: -MotionWitness.remembers))
+        return (samples, spellsAround(samples))
+    }
+
     /// The stored activity history covering a run of fixes.
     private func spellsAround(_ samples: [LocationSample]) -> [GapWitness.Spell] {
         guard let first = samples.first?.timestamp,
@@ -210,8 +218,13 @@ final class GapKeeper {
     /// doubtful stretches, which the explored network already knows to
     /// draw soft and count towards nothing.
     func decidedStretches() -> [MapMatcher.Run] {
-        guard GapDrawing.isOn else { return [] }
-        return existing().flatMap { record -> [MapMatcher.Run] in
+        existing().flatMap { record -> [MapMatcher.Run] in
+            // A route you confirmed or drew counts, always. Automatic
+            // guessing stays off because it is right 92.7% of the time and
+            // nobody checks it; this was checked by the person who walked
+            // there, which is a different kind of evidence altogether.
+            if record.isYours { return record.drawnStretches().map(\.run) }
+            guard GapDrawing.isOn else { return [] }
             guard let verdict = record.verdict,
                   verdict != RouteGuess.Verdict.left.rawValue else { return [] }
             return record.drawnStretches().map(\.run)
@@ -224,10 +237,16 @@ final class GapKeeper {
     /// cannot see it at all. That is the whole reason it is kept over
     /// here instead of being written into the track.
     func linesToDraw() -> (filled: [[GeoCoordinate]], unsure: [[GeoCoordinate]]) {
-        guard GapDrawing.isOn else { return ([], []) }
         var filled: [[GeoCoordinate]] = [], unsure: [[GeoCoordinate]] = []
         for record in existing() {
             guard let shape = record.drawnShape(), shape.count > 1 else { continue }
+            if record.isYours {
+                // Drawn like ordinary walking, because that is what it is:
+                // somebody saying where they went.
+                filled.append(shape)
+                continue
+            }
+            guard GapDrawing.isOn else { continue }
             switch record.verdict {
             case RouteGuess.Verdict.filled.rawValue: filled.append(shape)
             case RouteGuess.Verdict.unsure.rawValue: unsure.append(shape)
@@ -235,6 +254,130 @@ final class GapKeeper {
             }
         }
         return (filled, unsure)
+    }
+
+    // MARK: Asking you about the gaps
+
+    /// One gap, with whatever there is to say about it.
+    struct Question: Identifiable {
+        var id: String
+        var start: Date
+        var end: Date
+        var gap: Gap
+        var witness: GapWitness
+        /// Where the fixes stop and start again, for the map to centre on.
+        var from: GeoCoordinate
+        var to: GeoCoordinate
+    }
+
+    /// A run of gaps that belong to one walk, asked about together.
+    ///
+    /// So that a long walk with four holes in it is one conversation and
+    /// not four. Gaps are of the same walk when there is no more than an
+    /// hour between the end of one and the start of the next, which is the
+    /// same rest a walk is allowed elsewhere.
+    struct Walk: Identifiable {
+        var id: String { questions.first?.id ?? "none" }
+        var questions: [Question]
+        var start: Date { questions.first?.start ?? .distantPast }
+        var end: Date { questions.last?.end ?? .distantPast }
+    }
+
+    /// Longest break between two gaps that still makes them one walk.
+    static let sameWalkWithin: TimeInterval = 3_600
+
+    /// The gaps still waiting on an answer, grouped by walk, oldest first.
+    ///
+    /// Postponed ones go last: saying "not now" should move a question out
+    /// of the way, not delete it.
+    func walksToFix() -> [Walk] {
+        let samples = store.samples(since: Date(timeIntervalSinceNow: -MotionWitness.remembers))
+        let byID = Dictionary(GapFinder.gaps(in: samples, spells: spellsAround(samples))
+                                .map { ($0.id, $0) },
+                              uniquingKeysWith: { a, _ in a })
+        var questions: [Question] = []
+        for record in existing() where record.isWaitingOnYou {
+            guard let gap = byID[record.id], let reading = record.reading() else { continue }
+            questions.append(Question(id: record.id, start: record.start, end: record.end,
+                                      gap: gap, witness: reading,
+                                      from: gap.before.coordinate, to: gap.after.coordinate))
+        }
+        let postponed = Set(existing().filter { $0.postponedAt != nil }.map(\.id))
+        let waiting = questions.filter { !postponed.contains($0.id) }
+        let later = questions.filter { postponed.contains($0.id) }
+        return group(waiting) + group(later)
+    }
+
+    private func group(_ questions: [Question]) -> [Walk] {
+        var walks: [Walk] = []
+        for question in questions.sorted(by: { $0.start < $1.start }) {
+            if var last = walks.last,
+               question.start.timeIntervalSince(last.end) <= Self.sameWalkWithin {
+                last.questions.append(question)
+                walks[walks.count - 1] = last
+            } else {
+                walks.append(Walk(questions: [question]))
+            }
+        }
+        return walks
+    }
+
+    /// Writes down the route you chose for a gap.
+    ///
+    /// Kept apart from the recorded fixes, which are never added to: the
+    /// track is a measurement and this is testimony, and the two must stay
+    /// told apart or a rebuild cannot tell which is which.
+    func keepYourAnswer(id: String, route: [Int32], shape: [GeoCoordinate],
+                        metres: Double, runs: [SnapEngine.StoredRun], drawn: Bool) {
+        guard let record = existing().first(where: { $0.id == id }) else { return }
+        record.chosen = try? JSONEncoder().encode(route)
+        record.confirmedAt = .now
+        record.drawnByHand = drawn
+        record.dismissed = false
+        record.postponedAt = nil
+        record.shape = try? JSONEncoder().encode(shape)
+        record.stretches = try? JSONEncoder().encode(runs)
+        record.metres = metres
+        store.save()
+        store.log("gaps", drawn ? "You drew a route across a gap"
+                                : "You confirmed a route across a gap", battery: nil)
+        refreshCounts()
+    }
+
+    /// You said you did not walk it.
+    func keepNo(id: String) {
+        guard let record = existing().first(where: { $0.id == id }) else { return }
+        record.undoYourAnswer()
+        record.dismissed = true
+        store.save()
+        refreshCounts()
+    }
+
+    /// You said not now.
+    func keepNotNow(id: String) {
+        guard let record = existing().first(where: { $0.id == id }) else { return }
+        record.postponedAt = .now
+        store.save()
+    }
+
+    /// Takes your answer back.
+    func undo(id: String) {
+        guard let record = existing().first(where: { $0.id == id }) else { return }
+        record.undoYourAnswer()
+        store.save()
+        store.log("gaps", "You took back a route across a gap", battery: nil)
+        refreshCounts()
+    }
+
+    /// The gaps you have answered, newest first, for undoing.
+    func yourAnswers() -> [GapRecord] {
+        existing().filter { $0.isYours }.sorted { ($0.confirmedAt ?? .distantPast)
+            > ($1.confirmedAt ?? .distantPast) }
+    }
+
+    /// How much walking you have added by hand, in metres.
+    var yourMetres: Double {
+        existing().filter { $0.isYours }.compactMap(\.metres).reduce(0, +)
     }
 
     func describedBriefly(walkedMetres: Double) -> String {

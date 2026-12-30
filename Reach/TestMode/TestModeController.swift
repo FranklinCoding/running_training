@@ -115,7 +115,11 @@ final class TestModeController {
               let preset = TestPreset(rawValue: name) else { return }
         isOn = true
         UserDefaults.standard.set(true, forKey: Self.onKey)
-        apply(preset)
+        if UserDefaults.standard.bool(forKey: "buildWithGaps") {
+            applyWithGaps(preset)
+        } else {
+            apply(preset)
+        }
     }
 
     /// Replaces the test history with a preset. Real data is untouched.
@@ -133,6 +137,101 @@ final class TestModeController {
             guard !outings.isEmpty else { return }
             await ingest(outings, report: report)
         }
+    }
+
+    /// Builds a preset with gaps cut into some of its walks, and a record
+    /// of each gap as the phone would have remembered it.
+    ///
+    /// For looking at the gap questions, which otherwise cannot be seen
+    /// without waiting for a real walk to lose its signal. The fixes are
+    /// dropped from the middle of a walk and a witness is written from what
+    /// was dropped — the steps and the distance a pedometer would have
+    /// counted over that stretch, which is exactly the evidence iOS keeps
+    /// and this app copies while it still can.
+    ///
+    /// Test store only, like everything else here. Real recording never
+    /// reaches this code and real fixes are never removed.
+    func applyWithGaps(_ preset: TestPreset) {
+        run(label: "Building \(preset.title.lowercased()) with gaps") { [self] report in
+            clearStoreContents()
+            let network = await Task.detached(priority: .userInitiated) {
+                CityNetwork.load()
+            }.value
+            let outings = preset.outings(endingOn: Date(), network: network)
+            guard !outings.isEmpty else { return }
+
+            // Cut four minutes out of the middle of the most recent walks,
+            // which are the ones whose activity history would still be
+            // within reach on a real phone.
+            var kept: [LocationSample] = []
+            var cuts: [(start: Double, end: Double, metres: Double)] = []
+            let ordered = outings.flatMap(\.samples).sorted { $0.timestamp < $1.timestamp }
+            let reachable = Date().timeIntervalSince1970 - MotionWitness.remembers
+            let firstRecent = ordered.firstIndex { $0.timestamp > reachable } ?? ordered.count
+            // Four cut points spread across the recent slice, rather than
+            // every so many fixes: how many fixes a preset leaves inside the
+            // week iOS remembers depends on the preset, and a stride that
+            // suits one of them makes no cuts at all in another.
+            let recent = ordered.count - firstRecent
+            var wanted = Set<Int>()
+            if recent > 40 {
+                for which in 1...4 {
+                    wanted.insert(firstRecent + recent * which / 5)
+                }
+            }
+            var index = 0
+            while index < ordered.count {
+                let sample = ordered[index]
+                guard wanted.contains(index) else {
+                    kept.append(sample)
+                    index += 1
+                    continue
+                }
+                // Drop everything for four minutes, measuring the ground it
+                // covered on the way past.
+                let from = sample.timestamp
+                var metres = 0.0
+                var previous = sample
+                var at = index
+                while at < ordered.count, ordered[at].timestamp - from < 240 {
+                    metres += Geo.distance(previous.coordinate, ordered[at].coordinate)
+                    previous = ordered[at]
+                    at += 1
+                }
+                guard at < ordered.count, metres > 80 else {
+                    kept.append(sample)
+                    index += 1
+                    continue
+                }
+                cuts.append((from, ordered[at].timestamp, metres))
+                index = at
+            }
+
+            await ingest(kept, pacing: .instant, report: report)
+            writeGapRecords(cuts)
+        }
+    }
+
+    /// Writes the evidence for each cut, as `GapKeeper` would have.
+    private func writeGapRecords(_ cuts: [(start: Double, end: Double, metres: Double)]) {
+        let encoder = JSONEncoder()
+        for cut in cuts {
+            let witness = GapWitness(
+                start: cut.start, end: cut.end,
+                steps: Int(cut.metres * 1.38), metres: cut.metres,
+                spells: [.init(kind: .walking, start: cut.start,
+                               seconds: cut.end - cut.start)])
+            guard let data = try? encoder.encode(witness) else { continue }
+            // The same name `GapFinder` will give this gap when it reads the
+            // fixes back, so the record and the gap find each other.
+            let record = GapRecord(id: "\(Int(cut.start.rounded()))-\(Int(cut.end.rounded()))",
+                                   start: Date(timeIntervalSince1970: cut.start),
+                                   end: Date(timeIntervalSince1970: cut.end),
+                                   witness: data)
+            record.answered = true
+            store.context.insert(record)
+        }
+        try? store.context.save()
     }
 
     /// Plays a drawn path. `speed` is how fast to feed fixes in: the fix
@@ -234,6 +333,10 @@ final class TestModeController {
             try context.delete(model: PointBatch.self)
             try context.delete(model: ExploredCell.self)
             try context.delete(model: RecorderLogEntry.self)
+            // Gap records belong to the fixes they sit between, so they go
+            // with them: a question about a walk that no longer exists has
+            // nothing left to answer.
+            try context.delete(model: GapRecord.self)
             try context.save()
         } catch {
             Self.logger.error("Clearing test data failed: \(error.localizedDescription, privacy: .public)")
