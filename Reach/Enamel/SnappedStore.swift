@@ -30,7 +30,7 @@ final class SnappedStore: @unchecked Sendable {
     /// 7: the subway. A phone that already ran the judge without it has
     /// stations drawn as circles of street, and those are in the saved
     /// file, so the file goes and every walk is matched again.
-    static let rulesVersion = 7
+    static let rulesVersion = 8
 
     /// How long after its last fix a walk counts as over.
     ///

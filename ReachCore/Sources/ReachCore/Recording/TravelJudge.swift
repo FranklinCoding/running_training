@@ -101,6 +101,40 @@ public struct TravelJudge: Sendable {
         /// metres a second, so an elevated train in plain sight of the sky
         /// is a ride whatever the phone calls it.
         public var impossiblePace: Double = 8
+        /// How short a group of fixes against a ride has to be before it is
+        /// asked to prove somebody walked.
+        ///
+        /// Seven minutes: long enough for a change of platform or a wait on
+        /// one, short enough that a real walk out of a station is well past
+        /// it and never questioned.
+        public var spotPassedThrough: Double = 420
+        /// What counts as a long silence on the far side of such a group.
+        public var longSilence: Double = 600
+        /// The shortest piece of a ride the pedometer may take back.
+        public var stepsTakeBackAtLeast: Double = 10
+        /// How far past its stated accuracy a fix is still allowed to be.
+        ///
+        /// `horizontalAccuracy` is a sixty-eight per cent radius, so about
+        /// a third of fixes land outside it even when it is honest, and
+        /// underground it is not honest: the phone has nothing but a
+        /// station's worth of wifi to go on and reports confidently from a
+        /// hundred metres out. Taking it at face value made a platform's
+        /// scatter look like somebody walking.
+        ///
+        /// Widening it cannot bring back a real walk, because what keeps a
+        /// walk is `progressShows` — its shape — and no allowance here
+        /// changes that.
+        public var accuracyIsOptimistic: Double = 1.6
+        /// How straight a short group's fixes have to run before they are
+        /// progress rather than scatter.
+        ///
+        /// This is the measure that works where the others do not. On a
+        /// platform the phone reports from a hundred metres out and the
+        /// fixes bounce around one point, so they cover a mile between them
+        /// and end up where they started; walking a block from one platform
+        /// to another, the same wobble runs along a line. Neither distance
+        /// nor accuracy separates those, and the shape of them does.
+        public var progressShows: Double = 0.5
         /// Standing in about the same place, allowing for accuracy on top.
         public var sameSpot: Double = 60
         /// How long a still spell against the start or end of a ride is
@@ -537,9 +571,11 @@ public struct TravelJudge: Sendable {
             // of the ride that wait is a walk that went nowhere, drawn as a
             // circle of street by every station. Only the still part is
             // taken, so the walk to the station is left alone.
-            ride.start = stoodStill(before: head.from, in: groups[head.before])
+            ride.start = stoodStill(before: head.from, in: groups[head.before],
+                                    steps: steps)
             if tail.before + 1 < groups.count {
-                ride.end = stoodStill(after: tail.to, in: groups[tail.before + 1])
+                ride.end = stoodStill(after: tail.to, in: groups[tail.before + 1],
+                                      steps: steps)
             }
             rides.append(ride)
         }
@@ -626,15 +662,24 @@ public struct TravelJudge: Sendable {
     /// Walks backwards from the last fix for as long as the fixes stay in
     /// about the same place, so that a wait on the platform joins the ride
     /// while the walk to the station does not.
-    private func stoodStill(before last: LocationSample, in group: [LocationSample]) -> Double {
+    private func stoodStill(before last: LocationSample, in group: [LocationSample],
+                            steps: [Steps]) -> Double {
         var at = last.timestamp
+        var travelled = 0.0
+        var previous = last
         for sample in group.reversed() {
+            travelled += Geo.distance(previous.coordinate, sample.coordinate)
+            previous = sample
             let span = last.timestamp - sample.timestamp
             guard span <= configuration.platformWait else { break }
             // Too short to tell standing from a slow step; the trim either
             // side of a ride covers that much on its own.
             guard span >= configuration.quietFor else { continue }
-            guard stillOver(span, moved: Geo.distance(sample.coordinate, last.coordinate))
+            guard !walked(from: sample.timestamp, to: last.timestamp, steps: steps),
+                  stillOver(span, moved: Geo.distance(sample.coordinate, last.coordinate),
+                            doubt: max(0, last.horizontalAccuracy)
+                                + max(0, sample.horizontalAccuracy),
+                            travelled: travelled)
             else { break }
             at = sample.timestamp
         }
@@ -642,22 +687,139 @@ public struct TravelJudge: Sendable {
     }
 
     /// Where a still spell against the start of a group of fixes ended.
-    private func stoodStill(after first: LocationSample, in group: [LocationSample]) -> Double {
+    private func stoodStill(after first: LocationSample, in group: [LocationSample],
+                            steps: [Steps]) -> Double {
         var at = first.timestamp
+        var travelled = 0.0
+        var previous = first
         for sample in group {
+            travelled += Geo.distance(previous.coordinate, sample.coordinate)
+            previous = sample
             let span = sample.timestamp - first.timestamp
             guard span <= configuration.platformWait else { break }
             guard span >= configuration.quietFor else { continue }
-            guard stillOver(span, moved: Geo.distance(sample.coordinate, first.coordinate))
+            guard !walked(from: first.timestamp, to: sample.timestamp, steps: steps),
+                  stillOver(span, moved: Geo.distance(sample.coordinate, first.coordinate),
+                            doubt: max(0, first.horizontalAccuracy)
+                                + max(0, sample.horizontalAccuracy),
+                            travelled: travelled)
             else { break }
             at = sample.timestamp
         }
         return at
     }
 
-    private func stillOver(_ span: Double, moved: Double) -> Bool {
+    /// Whether the pedometer and the fixes together account for a span as
+    /// walking, with nothing left to doubt about it.
+    private func vouched(_ from: Double, _ to: Double,
+                         samples: [LocationSample], steps: [Steps]) -> Bool {
+        walked(from: from, to: to, steps: steps)
+            && wentSomewhere(from: from, to: to, samples: samples)
+    }
+
+    /// The parts of a ride somebody walked, given back to them.
+    ///
+    /// A ride is laid down over whole chains of hops, and that is right:
+    /// changing trains does not end a journey, and a chain broken at every
+    /// transfer left stations lit all down the line. But the ground between
+    /// two platforms is ground somebody covered on their feet, and the
+    /// decision on it is plain — a transfer stays on the map, however
+    /// short, as long as they actually walked it.
+    ///
+    /// So the pedometer is allowed to take back what it saw. It is the only
+    /// witness that can: underground the fixes are a cloud in roughly one
+    /// place either way, and the difference between crossing a platform and
+    /// standing on one is a hundred and fifty steps. The fixes still have to
+    /// agree that the cloud moved, and at a pace somebody walks, so that a
+    /// train counting its own vibration as footsteps cannot carve up the
+    /// ride it is in the middle of.
+    private func giveBackWhatTheStepsShow(_ stretches: [Stretch],
+                                          samples: [LocationSample],
+                                          steps: [Steps]) -> [Stretch] {
+        guard !steps.isEmpty else { return stretches }
+        let windows = steps.sorted { $0.start < $1.start }
+        var result: [Stretch] = []
+        for stretch in stretches {
+            guard stretch.travel == .riding else {
+                result.append(stretch)
+                continue
+            }
+            var at = stretch.start
+            for window in windows
+            where window.start < stretch.end && window.end > stretch.start {
+                let from = max(window.start, at)
+                let to = min(window.end, stretch.end)
+                guard to - from >= configuration.stepsTakeBackAtLeast else { continue }
+                let over = window.end - window.start
+                guard over > 0,
+                      Double(window.steps) / over >= configuration.walkingCadence
+                else { continue }
+                guard wentSomewhere(from: from, to: to, samples: samples) else { continue }
+                if from > at {
+                    result.append(Stretch(travel: .riding, start: at, end: from))
+                }
+                result.append(Stretch(travel: .onFoot, start: from, end: to))
+                at = to
+            }
+            if at < stretch.end {
+                result.append(Stretch(travel: .riding, start: at, end: stretch.end))
+            }
+        }
+        return result
+    }
+
+    /// Whether the fixes over a span moved, at a pace somebody walks.
+    private func wentSomewhere(from: Double, to: Double,
+                               samples: [LocationSample]) -> Bool {
+        let inside = samples.filter { $0.timestamp >= from && $0.timestamp <= to }
+        guard let a = inside.first, let b = inside.last, inside.count >= 2 else { return false }
+        let seconds = max(1, b.timestamp - a.timestamp)
+        let net = Geo.distance(a.coordinate, b.coordinate)
+        return configuration.walkingPace.contains(net / seconds)
+    }
+
+    /// Whether the pedometer says somebody was walking over a span.
+    ///
+    /// The plainest evidence there is, and the thing that keeps a transfer
+    /// on the map: changing platforms takes a hundred and fifty steps and
+    /// waiting on one takes none. Without it the fixes alone cannot tell
+    /// the two apart — underground both are a cloud of bad positions in
+    /// roughly one place, and the walking one is only a hundred metres
+    /// wide.
+    ///
+    /// Silence from the pedometer is not evidence of standing still: it
+    /// answers false, and the fixes decide.
+    private func walked(from: Double, to: Double, steps: [Steps]) -> Bool {
+        let counted = steps.filter { $0.start < to && $0.end > from }
+        guard !counted.isEmpty else { return false }
+        let taken = counted.reduce(0) { $0 + $1.steps }
+        let over = counted.reduce(0.0) {
+            $0 + max(0, min($1.end, to) - max($1.start, from))
+        }
+        guard over > 0 else { return false }
+        return Double(taken) / over >= configuration.walkingCadence
+    }
+
+    private func stillOver(_ span: Double, moved: Double, doubt: Double = 0,
+                           travelled: Double = 0) -> Bool {
         guard span > 0 else { return false }
-        return moved <= configuration.sameSpot && moved / span <= configuration.stillPace
+        if moved <= configuration.sameSpot, moved / span <= configuration.stillPace {
+            return true
+        }
+        // Or further than that, but no further than the fixes' own error can
+        // account for, and scattered about one point rather than running
+        // along a line.
+        //
+        // This is the platform. Underground the phone reports from a
+        // hundred metres out, so it shows a hundred metres of movement with
+        // nobody taking a step, and a sixty-metre allowance is crossed by
+        // the first fix. Those fixes bounce back and forth, covering a mile
+        // between them and ending where they started. Walking away from the
+        // station shows the same wobble, but in a line — so the shape of
+        // them separates the two where neither distance nor accuracy can.
+        guard moved <= doubt * configuration.accuracyIsOptimistic,
+              travelled > 0 else { return false }
+        return moved / travelled < configuration.progressShows
     }
 
     /// Two fixes in about the same place, allowing for what each of them
@@ -724,6 +886,10 @@ public struct TravelJudge: Sendable {
         }
         if at < finish { result.append(Stretch(travel: .unclear, start: at, end: finish)) }
 
+        // Before anything else is marked: the parts of a ride the pedometer
+        // says were walked, handed back.
+        result = giveBackWhatTheStepsShow(result, samples: samples, steps: steps)
+
         // Anything Core Motion called walking, inside a stretch nobody has
         // claimed, is walking.
         result = mark(walks, as: .onFoot, in: result)
@@ -770,7 +936,107 @@ public struct TravelJudge: Sendable {
             known.travel = .onFoot
             return known
         }
+        // And last: a short group of fixes against a ride, which only
+        // counts as walking if it shows somebody actually walking.
+        result = dropSpotsPassedThrough(result, samples: samples, steps: steps)
         return join(result.filter { $0.seconds > 0 })
+    }
+
+    /// A place somebody only passed through lights nothing.
+    ///
+    /// The last thing left on a real map after the subway was recognised:
+    /// one small lit circle at a station the train merely stopped at. The
+    /// ride either side of it was read correctly; what was left over was
+    /// the minute or two of fixes from the platform itself, and those were
+    /// treated as walking because nothing else had a claim on them.
+    ///
+    /// So a short group of fixes with a ride on one side, and a ride or a
+    /// long silence on the other, has to show that somebody was on their
+    /// feet. Not that they were somewhere — a platform is somewhere — but
+    /// that they moved: steps at a walking cadence, or a line of fixes that
+    /// goes from one place to another rather than scattering about one.
+    ///
+    /// Where it cannot tell, it keeps the walking. A transfer on foot is a
+    /// real walk through a real place and belongs on the map; only staying
+    /// put does not.
+    private func dropSpotsPassedThrough(_ stretches: [Stretch],
+                                        samples: [LocationSample],
+                                        steps: [Steps]) -> [Stretch] {
+        var result = stretches
+        let usable = samples.filter { $0.horizontalAccuracy >= 0 }
+        for index in result.indices where result[index].travel == .onFoot {
+            guard result[index].seconds <= configuration.spotPassedThrough else { continue }
+            let rideBefore = index > 0 && result[index - 1].travel == .riding
+            let rideAfter = index + 1 < result.count && result[index + 1].travel == .riding
+            guard rideBefore || rideAfter else { continue }
+            // The far side has to be a ride as well, or a long silence, or
+            // the end of what was recorded. A group with ordinary walking
+            // running on from it is part of that walk and is left alone.
+            if !(rideBefore && rideAfter) {
+                let quiet = rideBefore
+                    ? silenceAfter(result[index], in: usable)
+                    : silenceBefore(result[index], in: usable)
+                guard quiet >= configuration.longSilence else { continue }
+            }
+            guard !movedOnFoot(result[index], samples: usable, steps: steps) else { continue }
+            result[index].travel = .unclear
+        }
+        return result
+    }
+
+    /// Whether a short group of fixes shows somebody on their feet.
+    private func movedOnFoot(_ stretch: Stretch, samples: [LocationSample],
+                             steps: [Steps]) -> Bool {
+        let inside = samples.filter { $0.timestamp >= stretch.start && $0.timestamp <= stretch.end }
+        // Nothing to read is not evidence of standing still.
+        guard let first = inside.first, let last = inside.last, inside.count >= 3 else {
+            return true
+        }
+
+        // The pedometer settles it where it can, and it is the plainest
+        // evidence there is: somebody changing platforms takes steps and
+        // somebody waiting on one does not.
+        let counted = steps.filter { $0.start < stretch.end && $0.end > stretch.start }
+        if !counted.isEmpty {
+            let taken = counted.reduce(0) { $0 + $1.steps }
+            let over = counted.reduce(0.0) {
+                $0 + max(0, min($1.end, stretch.end) - max($1.start, stretch.start))
+            }
+            if over > 0, Double(taken) / over >= configuration.walkingCadence { return true }
+        }
+
+        let net = Geo.distance(first.coordinate, last.coordinate)
+        // Clearly further than the error it could be made of: somewhere else.
+        let doubt = max(0, first.horizontalAccuracy) + max(0, last.horizontalAccuracy)
+        if net > doubt { return true }
+
+        // Or a line rather than a scatter, at a pace somebody walks.
+        var travelled = 0.0
+        for (a, b) in zip(inside, inside.dropFirst()) {
+            travelled += Geo.distance(a.coordinate, b.coordinate)
+        }
+        guard travelled > 0 else { return false }
+        let seconds = max(1, last.timestamp - first.timestamp)
+        let pace = net / seconds
+        return net / travelled >= configuration.progressShows
+            && net >= configuration.shortWalkGoesAtLeast
+            && configuration.walkingPace.contains(pace)
+    }
+
+    /// How long the fixes stop for after a stretch. Infinite at the end of
+    /// the record, because nothing came after it at all.
+    private func silenceAfter(_ stretch: Stretch, in samples: [LocationSample]) -> Double {
+        let inside = samples.last { $0.timestamp <= stretch.end }
+        guard let inside, let next = samples.first(where: { $0.timestamp > stretch.end })
+        else { return .infinity }
+        return next.timestamp - inside.timestamp
+    }
+
+    private func silenceBefore(_ stretch: Stretch, in samples: [LocationSample]) -> Double {
+        let inside = samples.first { $0.timestamp >= stretch.start }
+        guard let inside, let previous = samples.last(where: { $0.timestamp < stretch.start })
+        else { return .infinity }
+        return inside.timestamp - previous.timestamp
     }
 
     private func mark(_ known: [Stretch], as travel: Travel,
@@ -824,8 +1090,21 @@ public struct TravelJudge: Sendable {
             let rideBefore = index > 0 && stretches[index - 1].travel == .riding
             let rideAfter = index + 1 < stretches.count
                 && stretches[index + 1].travel == .riding
-            let from = stretch.start + (rideBefore ? configuration.blurAtTheEdges : 0)
-            let to = stretch.end - (rideAfter ? configuration.blurAtTheEdges : 0)
+            // Unless the pedometer can vouch for those seconds. The blur is
+            // there because getting out of a vehicle is not knowable from
+            // fixes alone — but it is knowable from steps, and where they
+            // are counted at a walking cadence over ground that moved at a
+            // walking pace, there is nothing uncertain left to trim. On a
+            // short walk between two rides the blur was taking a seventh of
+            // it from each end.
+            let blurIn = rideBefore && !vouched(stretch.start,
+                                                stretch.start + configuration.blurAtTheEdges,
+                                                samples: samples, steps: steps)
+            let blurOut = rideAfter && !vouched(stretch.end - configuration.blurAtTheEdges,
+                                                stretch.end,
+                                                samples: samples, steps: steps)
+            let from = stretch.start + (blurIn ? configuration.blurAtTheEdges : 0)
+            let to = stretch.end - (blurOut ? configuration.blurAtTheEdges : 0)
             guard to > from else { continue }
             // A length floor only makes sense where something was cut off.
             // Elsewhere a short walk is simply a short walk.
