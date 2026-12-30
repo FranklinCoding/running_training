@@ -44,14 +44,32 @@ final class WholePathTests: XCTestCase {
         case unseen(seconds: Double, blocks: Int, motionSaysWalking: Bool = false)
         /// Time passes where it stands, with nothing recorded.
         case asleep(seconds: Double)
+        /// Underground. Fixes stop arriving for most of each hop between
+        /// stations and come back briefly when the train is at one.
+        ///
+        /// `motion` is what Core Motion is reporting throughout, which on a
+        /// real ride was never a confident `automotive` and was sometimes
+        /// `walking`. Both readings have to end with the ride off the map.
+        case subway(stations: Int, metresBetween: Double = 800,
+                    quietFor: Double = 45, atStation: Double = 15,
+                    motion: [MotionKind] = [.stationary, .unknown])
     }
 
     struct Journey {
         var samples: [LocationSample] = []
         var spells: [GapWitness.Spell] = []
         var steps: [TravelJudge.Steps] = []
-        /// The ground actually covered on foot.
-        var walked: [GeoCoordinate] = []
+        /// The ground actually covered on foot, one entry per walk.
+        ///
+        /// Kept apart rather than strung together. Concatenated, the
+        /// straight line between the end of one walk and the start of the
+        /// next counts as ground that was walked — and on a journey with a
+        /// train in the middle that line is a mile long, so the share
+        /// recovered came out at six per cent of a walk that was entirely
+        /// on the map.
+        var walks: [[GeoCoordinate]] = []
+        /// All of it together, for asking whether a point is near any of it.
+        var walked: [GeoCoordinate] { walks.flatMap { $0 } }
         /// The ground covered in a vehicle.
         var ridden: [GeoCoordinate] = []
     }
@@ -151,7 +169,7 @@ final class WholePathTests: XCTestCase {
                 let before = time
                 travel(path, speed: 1.35, accuracy: 9, kind: .walking,
                        stopEvery: stopEvery, stopFor: stopFor)
-                for point in path where made.walked.last != point { made.walked.append(point) }
+                made.walks.append(path)
                 // Roughly two steps a second while actually moving.
                 made.steps.append(TravelJudge.Steps(start: before, end: time,
                                                    steps: Int((time - before) * 1.8)))
@@ -181,6 +199,37 @@ final class WholePathTests: XCTestCase {
                 }
             case .asleep(let seconds):
                 time += seconds
+            case .subway(let stations, let metresBetween, let quiet, let atStation,
+                         let motion):
+                let began = time
+                var line = [at]
+                for stop in 0..<stations {
+                    // The hop: nothing recorded at all.
+                    time += quiet
+                    at = GeoCoordinate(
+                        latitude: at.latitude + metresBetween / StreetNetwork.metresPerDegree,
+                        longitude: at.longitude)
+                    line.append(at)
+                    // At the station: a handful of fixes, standing still,
+                    // reported with the doubt of a phone that has just come
+                    // up out of the ground.
+                    var waited = 0.0
+                    while waited < atStation {
+                        waited += 5
+                        time += 5
+                        made.samples.append(fix(time, at, 45, 0, spread: 2))
+                    }
+                    // Core Motion's account of the ride, as it really came:
+                    // never a confident vehicle, and whatever it did say
+                    // covering the whole of it.
+                    let kind = motion[stop % motion.count]
+                    made.spells.append(GapWitness.Spell(
+                        kind: kind, start: time - quiet - atStation,
+                        seconds: quiet + atStation))
+                }
+                _ = began
+                for point in Scenarios.densify(line, everyMetres: 20)
+                where made.ridden.last != point { made.ridden.append(point) }
             case .drift(let seconds, let metres, let accuracy):
                 // Indoors: the position wanders across the road and back.
                 let from = time
@@ -291,13 +340,15 @@ final class WholePathTests: XCTestCase {
         }
 
         var covered = 0.0, total = 0.0
-        for (a, b) in zip(made.walked, made.walked.dropFirst()) {
-            let piece = Geo.distance(a, b)
-            guard piece > 0 else { continue }
-            total += piece
-            let middle = GeoCoordinate(latitude: (a.latitude + b.latitude) / 2,
-                                       longitude: (a.longitude + b.longitude) / 2)
-            if near(middle, drawn) { covered += piece }
+        for walk in made.walks {
+            for (a, b) in zip(walk, walk.dropFirst()) {
+                let piece = Geo.distance(a, b)
+                guard piece > 0 else { continue }
+                total += piece
+                let middle = GeoCoordinate(latitude: (a.latitude + b.latitude) / 2,
+                                           longitude: (a.longitude + b.longitude) / 2)
+                if near(middle, drawn) { covered += piece }
+            }
         }
         return Result(recovered: total > 0 ? covered / total : 0,
                       missedMetres: total - covered,
@@ -385,7 +436,7 @@ final class WholePathTests: XCTestCase {
         let half = midWalk.samples.count / 2
         let cutAt = midWalk.samples[half].timestamp
         midWalk.samples = Array(midWalk.samples[0..<half])
-        midWalk.walked = Array(midWalk.walked[0..<(midWalk.walked.count / 2)])
+        midWalk.walks = midWalk.walks.map { Array($0[0..<($0.count / 2)]) }
         midWalk.spells = midWalk.spells.map {
             var spell = $0
             if spell.start + spell.seconds > cutAt { spell.seconds = max(0, cutAt - spell.start) }
@@ -445,6 +496,89 @@ final class WholePathTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(r.recovered, 0.9,
                                         "and the walk either side of it survives")
         }
+    }
+
+    // MARK: The subway
+
+    /// A real ride, read from a real log: thirty-odd minutes underground,
+    /// Core Motion never confident about a vehicle, fixes gone for most of
+    /// each hop and back for a few seconds at each station.
+    ///
+    /// This is the case that matters most, because nothing else in the
+    /// judge could see it. Core Motion offered no `automotive` to believe,
+    /// and what it did offer — stationary, unknown, and sometimes walking —
+    /// is believed over speed, on the good reason that a bus in traffic
+    /// looks exactly like walking by speed alone. There is no speed to read
+    /// either: underground there are no fixes. What there is is a mile
+    /// between one group of fixes and the next, inside a minute.
+    ///
+    /// Both readings of the ride are tried, including the one where the
+    /// phone is positively wrong about it.
+    func testASubwayRideIsNotWalked() throws {
+        let network = try network()
+        for (name, motion) in [("saying stationary and unknown",
+                                [MotionKind.stationary, .unknown]),
+                               ("falsely saying walking", [MotionKind.walking])] {
+            let made = try journey([.walk(blocks: 3),
+                                    .subway(stations: 8, motion: motion),
+                                    .walk(blocks: 4)],
+                                   from: seed, in: network)
+            let r = lit(made, in: network)
+            report("subway, Core Motion \(name)", r)
+            XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1,
+                           "no street along the line may be lit")
+            XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
+                           "and nothing at the stations either")
+            // The plainest symptom, and the one a person would notice: a
+            // scrap of lit street at every station the train called at.
+            // Without the rule this is nine pieces for eight stations and
+            // two walks; with it, one piece per walk.
+            XCTAssertEqual(r.pieces, made.walks.count,
+                           "the map shows the two walks and nothing else")
+        }
+    }
+
+    /// And the walk that follows the ride is still a walk.
+    ///
+    /// This is the other half of it, and the half a blunt rule would break:
+    /// anything that threw away the fixes around a ride would throw away the
+    /// five minutes of walking at the end of it, which is the part of the
+    /// journey that was actually walked.
+    func testTheWalkAfterTheSubwaySurvives() throws {
+        let network = try network()
+        for motion in [[MotionKind.stationary, .unknown], [MotionKind.walking]] {
+            // Five minutes at walking pace is about four hundred metres.
+            let made = try journey([.subway(stations: 6, motion: motion),
+                                    .walk(blocks: 5)],
+                                  from: seed, in: network)
+            let r = lit(made, in: network)
+            report("the walk after the subway (\(motion.map(\.rawValue).joined(separator: "/")))",
+                   r)
+            XCTAssertGreaterThanOrEqual(r.recovered, 0.9,
+                                        "the walk off the train is on the map")
+            XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1)
+            XCTAssertEqual(r.wrongMetres, 0, accuracy: 1)
+        }
+    }
+
+    /// A gap in the fixes is not by itself a ride.
+    ///
+    /// The app goes to sleep, or loses the sky for a few minutes, and comes
+    /// back where it was or a little way on. That must stay walking: the
+    /// rule is about a distance nobody could have walked, not about a
+    /// silence.
+    func testASilenceThatGoesNowhereIsNotARide() throws {
+        let network = try network()
+        let made = try journey([.walk(blocks: 3), .asleep(seconds: 600),
+                                .walk(blocks: 3)],
+                               from: seed, in: network)
+        let judged = TravelJudge().readImpossibleJumps(made.samples)
+        XCTAssertTrue(judged.isEmpty,
+                      "ten minutes that went a block is not a train")
+        let r = lit(made, in: network)
+        report("a ten-minute silence that went nowhere", r)
+        XCTAssertGreaterThanOrEqual(r.recovered, 0.9, "both walks survive")
+        XCTAssertEqual(r.wrongMetres, 0, accuracy: 1)
     }
 
     // MARK: What must never be joined

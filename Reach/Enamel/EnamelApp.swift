@@ -184,16 +184,53 @@ struct EnamelApp: View {
             // it is read back or worked out again in a few seconds.
             .task(id: scenePhase == .background) {
                 guard scenePhase == .background else { return }
+                // Written down before anything is torn down, and again when
+                // the teardown is over. Twice the app has been left and then
+                // ended, and the log could not say whether leaving it had
+                // finished: there was no line for it at all, so the last
+                // thing on record was whatever the launch had got to. These
+                // two lines bracket the one piece of work that happens on
+                // the way out, so the next time it ends here the log says
+                // how far it reached and how long it had taken.
+                let leftAt = Date()
+                // First, and without waiting for anything: tell the engine
+                // to stop. This does not enter the actor, so it cannot
+                // queue behind the run it is trying to stop — which is what
+                // made leaving the app take seconds.
+                SnapEngine.standDown()
+                AppServices.shared.store.log(
+                    "left", "Left the app; letting the map go", battery: nil,
+                    important: true)
                 clearing = Clearing(openings: [])
                 snapped = .nothing
                 shownDataset = nil
                 shownCells = []
-                await engine.release()
-                // The boundaries and the openable figures are only wanted
-                // while there is a screen showing them. Recording needs
-                // neither, so an app in the background holds neither.
+                // The boundaries and the openable figures go before the
+                // engine, because they can go at once. Giving back what can
+                // be given back immediately should not wait on whatever
+                // the engine is in the middle of.
                 CityGeography.unload()
                 CityOpenable.unload()
+                AppServices.shared.store.log(
+                    "left", String(format: "Boundaries let go in %.1f s",
+                                   Date().timeIntervalSince(leftAt)),
+                    battery: nil, important: true)
+                // And the engine when it can be. Waiting for it here is
+                // what made leaving the app slow: entering the actor means
+                // queueing behind whatever it is doing, and matching a walk
+                // is a long piece of straight synchronous work with no
+                // moment in it to be interrupted. It has been told to stand
+                // down and it will let go when it reaches a point where it
+                // can; how long that took is written down, because that is
+                // the number worth knowing the next time the app is ended
+                // on the way out.
+                Task { @MainActor in
+                    await engine.release()
+                    AppServices.shared.store.log(
+                        "left", String(format: "Snapping let go %.1f s after leaving",
+                                       Date().timeIntervalSince(leftAt)),
+                        battery: nil, important: true)
+                }
             }
             #if DEBUG
             .task(id: "\(fogStrength)-\(showsRawTrack)") {
@@ -657,7 +694,19 @@ struct EnamelSettingsHost: View {
         let waiting = gaps.pending(all: all)
         guard !waiting.isEmpty else { return }
         // Off the main actor: it maps the street network and walks it.
-        let decided = await Task.detached { SnapEngine.guesses(for: waiting) }.value
+        //
+        // A detached task does not inherit cancellation, so leaving the app
+        // used to leave this running — and it reads the whole street
+        // network, which is exactly what going to the background is
+        // supposed to give back. The handle is held and cancelled with the
+        // task that started it.
+        let work = Task.detached { SnapEngine.guesses(for: waiting) }
+        let decided = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        guard !Task.isCancelled, !decided.isEmpty else { return }
         gaps.record(decided)
     }
 

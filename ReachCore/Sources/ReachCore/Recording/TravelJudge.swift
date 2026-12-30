@@ -29,6 +29,21 @@ public struct TravelJudge: Sendable {
         /// How long that speed has to hold. One fix reporting 20 m/s is a
         /// bad fix, and acting on it would erase a walk.
         public var sustainedFor: Double = 60
+        /// A silence this long ends one group of fixes and starts the next.
+        ///
+        /// Underground there are no fixes at all. What there is instead is a
+        /// group of them at one station and another group at the next, and
+        /// the ride is the silence between.
+        public var quietFor: Double = 25
+        /// The shortest move between two groups worth calling travel.
+        ///
+        /// A wild fix can land a couple of hundred metres away without
+        /// anybody going anywhere, so a jump has to be bigger than the
+        /// error it could be made of before it means anything.
+        public var jumpAtLeast: Double = 300
+        /// How long the fixes may come back for between two such moves and
+        /// still be a station rather than a stop.
+        public var stationStop: Double = 180
         /// Dropped either side of a change between riding and walking.
         /// The exact moment of getting out of a car is not knowable from
         /// this evidence, and a guess at it draws a line across a car park.
@@ -325,6 +340,85 @@ public struct TravelJudge: Sendable {
         return fast
     }
 
+    // MARK: Travel the fixes prove, whatever the phone called it
+
+    /// Rides read from where the fixes went, not from what the phone said
+    /// somebody was doing.
+    ///
+    /// This is the subway, and nothing else in here could see it. On a
+    /// thirty-four minute ride Core Motion never settled on anything
+    /// confident — the phone stayed in its walking profile the whole way —
+    /// and when it did speak it said walking, which `judge` believes over
+    /// speed because a bus in traffic looks exactly like walking by speed
+    /// alone. Underground there is no speed to read either: there are no
+    /// fixes at all, only a group of them at one station and another group
+    /// at the next.
+    ///
+    /// So the evidence is the move between the groups. Nobody walks eight
+    /// hundred metres in a minute. That is not an opinion about what
+    /// somebody was doing, which is what Core Motion offers; it is a
+    /// distance and a time, and it rules walking out. Three things keep it
+    /// honest: the move has to be further than the error it could be made
+    /// of, faster than anybody walks, and bigger than the accuracy the
+    /// phone claimed at both ends.
+    public func readImpossibleJumps(_ samples: [LocationSample]) -> [Stretch] {
+        let usable = samples.filter { $0.horizontalAccuracy >= 0 }
+            .sorted { $0.timestamp < $1.timestamp }
+        guard usable.count > 1 else { return [] }
+
+        // Group the fixes, splitting wherever they stopped arriving.
+        var groups: [[LocationSample]] = []
+        var current: [LocationSample] = [usable[0]]
+        for sample in usable.dropFirst() {
+            if sample.timestamp - (current.last?.timestamp ?? sample.timestamp)
+                >= configuration.quietFor {
+                groups.append(current)
+                current = []
+            }
+            current.append(sample)
+        }
+        groups.append(current)
+        guard groups.count > 1 else { return [] }
+
+        var rides: [Stretch] = []
+        for (before, after) in zip(groups, groups.dropFirst()) {
+            guard let from = before.last, let to = after.first else { continue }
+            let seconds = to.timestamp - from.timestamp
+            guard seconds > 0 else { continue }
+            let metres = Geo.distance(from.coordinate, to.coordinate)
+            guard metres >= configuration.jumpAtLeast else { continue }
+            guard metres / seconds > configuration.ridingSpeed else { continue }
+            // A five-hundred-metre move between two fixes that each claimed
+            // a hundred metres of doubt is a move; between two that claimed
+            // three hundred it is the doubt.
+            guard metres > (from.horizontalAccuracy + to.horizontalAccuracy) * 2 else { continue }
+            rides.append(Stretch(travel: .riding, start: from.timestamp, end: to.timestamp))
+        }
+        guard !rides.isEmpty else { return [] }
+
+        // The fixes that came back at the station in between belong to the
+        // ride, not to a walk. Left out, the platform is drawn — and on a
+        // ride of several stops it is drawn at every one of them.
+        var joined = [rides[0]]
+        for ride in rides.dropFirst() {
+            var last = joined[joined.count - 1]
+            let between = ride.start - last.end
+            let group = usable.filter { $0.timestamp >= last.end && $0.timestamp <= ride.start }
+            var moved = 0.0
+            for (a, b) in zip(group, group.dropFirst()) {
+                moved += Geo.distance(a.coordinate, b.coordinate)
+            }
+            if between <= configuration.stationStop,
+               moved <= configuration.shortestOnFootInsideARide {
+                last.end = ride.end
+                joined[joined.count - 1] = last
+            } else {
+                joined.append(ride)
+            }
+        }
+        return joined
+    }
+
     /// The speed to judge by: the phone's own if it gave one, otherwise
     /// worked out from the distance covered. A reported speed of -1 means
     /// it does not know, which is not the same as standing still.
@@ -354,6 +448,12 @@ public struct TravelJudge: Sendable {
             let covered = told.contains { $0.start < fast.end && $0.end > fast.start }
             if !covered { rides.append(fast) }
         }
+        // A move nobody could have walked is not an opinion to be weighed
+        // against Core Motion's, so this one is added whatever the phone
+        // said. On the subway the phone says walking, or says nothing
+        // confidently for half an hour, and either way the fixes show a
+        // mile covered between one group and the next.
+        rides.append(contentsOf: readImpossibleJumps(samples))
         rides.sort { $0.start < $1.start }
 
         var result: [Stretch] = []

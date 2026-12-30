@@ -40,6 +40,30 @@ actor SnapEngine {
     /// so that time can be judged again. See `walking`.
     private var reconsiderFrom: Date?
 
+    /// Asked to stop, from outside the actor.
+    ///
+    /// `release()` already tells a run in flight to abandon its work, by
+    /// bumping the generation it checks against. The trouble was that
+    /// saying so meant entering the actor — and the run that needs telling
+    /// is the one occupying it. Matching a walk is a long piece of straight
+    /// synchronous work, so leaving the app queued behind it: measured in
+    /// the simulator, giving the map back took between half a second and
+    /// nine, all of it waiting to get a word in, when the whole purpose of
+    /// that code is to hand forty-three megabytes back before iOS goes
+    /// looking for something to close.
+    ///
+    /// This flag is set without entering the actor, so it arrives at once,
+    /// and the run reads it at every point it already checks the
+    /// generation. A plain lock, because it is read a handful of times a
+    /// run and written once when somebody leaves the app.
+    private static let gate = NSLock()
+    nonisolated(unsafe) private static var standingDown = false
+
+    /// Tells whatever is running to stop. Returns immediately.
+    nonisolated static func standDown() { gate.withLock { standingDown = true } }
+    nonisolated static var isStandingDown: Bool { gate.withLock { standingDown } }
+    private nonisolated static func carryOn() { gate.withLock { standingDown = false } }
+
     /// Asks for a stretch of already-settled time to be judged again.
     ///
     /// An actor's own method, not a property anybody may reach in and set.
@@ -54,34 +78,56 @@ actor SnapEngine {
     nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
         -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate],
              runs: [StoredRun])] {
-        guard !pending.isEmpty, let network = CityNetwork.load() else { return [] }
+        // Leaving the app stops this. It is the one piece of work that maps
+        // the whole street network from outside the engine, and it used to
+        // run on regardless: the app would go to the background, the
+        // teardown would give the forty-three megabytes back, and this
+        // would read them straight in again — so an app that is meant to be
+        // holding nothing sat on the city while iOS looked for something to
+        // close. Checked before the map is read and again at every gap,
+        // because a hundred gaps is a hundred searches.
+        guard !pending.isEmpty, !Task.isCancelled,
+              let network = CityNetwork.load() else { return [] }
         let guesser = RouteGuesser(network: network)
-        return pending.map { item in
-            let guess = guesser.guess(item.gap, witness: item.witness)
-            let metres = guess.routes.first.map { guesser.length(of: $0) } ?? 0
-            // The line is taken now, while the network is open, so that
-            // drawing it later needs nothing but the stored coordinates.
-            var shape: [GeoCoordinate] = []
-            if let best = guess.routes.first {
-                for edge in best {
-                    for point in network.points(of: edge) where shape.last != point {
-                        shape.append(point)
-                    }
+        var answers: [(id: String, guess: RouteGuess, metres: Double,
+                       shape: [GeoCoordinate], runs: [StoredRun])] = []
+        for item in pending {
+            guard !Task.isCancelled else { return [] }
+            answers.append(guess(item, with: guesser, in: network))
+        }
+        return answers
+    }
+
+    /// One gap, worked out while the network is open.
+    private nonisolated static func guess(
+        _ item: (id: String, gap: Gap, witness: GapWitness),
+        with guesser: RouteGuesser, in network: StreetNetwork
+    ) -> (id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate],
+          runs: [StoredRun]) {
+        let guess = guesser.guess(item.gap, witness: item.witness)
+        let metres = guess.routes.first.map { guesser.length(of: $0) } ?? 0
+        // The line is taken now, while the network is open, so that
+        // drawing it later needs nothing but the stored coordinates.
+        var shape: [GeoCoordinate] = []
+        if let best = guess.routes.first {
+            for edge in best {
+                for point in network.points(of: edge) where shape.last != point {
+                    shape.append(point)
                 }
             }
-            // The stretches are worked out now, while the network is
-            // open and the gap's own ends are known, and stored. Drawing
-            // them later then needs neither — and the ends are trimmed to
-            // the gap rather than lighting whole blocks.
-            var runs: [StoredRun] = []
-            if let best = guess.routes.first, guess.verdict != .left {
-                runs = guesser.runs(for: best, gap: item.gap,
-                                    confident: guess.verdict == .filled)
-                    .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
-                                     confidence: $0.confidence) }
-            }
-            return (item.id, guess, metres, shape, runs)
         }
+        // The stretches are worked out now, while the network is
+        // open and the gap's own ends are known, and stored. Drawing
+        // them later then needs neither — and the ends are trimmed to
+        // the gap rather than lighting whole blocks.
+        var runs: [StoredRun] = []
+        if let best = guess.routes.first, guess.verdict != .left {
+            runs = guesser.runs(for: best, gap: item.gap,
+                                confident: guess.verdict == .filled)
+                .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
+                                 confidence: $0.confidence) }
+        }
+        return (item.id, guess, metres, shape, runs)
     }
 
     /// A stretch of guessed route as it is kept on disk.
@@ -109,6 +155,8 @@ actor SnapEngine {
                  steps: @Sendable (Date, Date) async -> [TravelJudge.Steps] = { _, _ in [] },
                  guessed: @Sendable () async -> [MapMatcher.Run] = { [] },
                  now: Date = Date()) async -> SnappedWalking? {
+        // Starting at all means the app is in front again.
+        Self.carryOn()
         guard let network = CityNetwork.load() else { return nil }
         // Which generation of the engine this run belongs to. Reading the
         // record and the fixes happens on the main actor, and an actor
@@ -133,7 +181,7 @@ actor SnapEngine {
         guard let store else { return nil }
 
         let fingerprint = await mark()
-        guard generation == releases else { return nil }
+        guard generation == releases, !Self.isStandingDown else { return nil }
         store.reconcile(with: fingerprint, networkSize: size)
 
         // Evidence that arrives late is about time already passed, and
@@ -150,7 +198,7 @@ actor SnapEngine {
 
         let since = store.start(networkSize: size)
         let (payloads, unsaved) = await fixes(since)
-        guard generation == releases else {
+        guard generation == releases, !Self.isStandingDown else {
             // Let go of whatever was loaded on the way here.
             release()
             return nil
@@ -188,7 +236,7 @@ actor SnapEngine {
             let from = Date(timeIntervalSince1970: earliest)
             let to = Date(timeIntervalSince1970: latest)
             let spells = await activity(from, to)
-            guard generation == releases else {
+            guard generation == releases, !Self.isStandingDown else {
                 release()
                 return nil
             }
@@ -198,7 +246,7 @@ actor SnapEngine {
             // always been able to use them; until now nothing but a test
             // ever handed it any.
             let counted = await steps(from, to)
-            guard generation == releases else {
+            guard generation == releases, !Self.isStandingDown else {
                 release()
                 return nil
             }
@@ -225,7 +273,7 @@ actor SnapEngine {
         // the matcher was unsure of, and this reuses it rather than
         // inventing a second kind of soft.
         let guesses = await guessed()
-        guard generation == releases else {
+        guard generation == releases, !Self.isStandingDown else {
             release()
             return nil
         }
