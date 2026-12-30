@@ -220,9 +220,17 @@ final class NetworkLoadingTests: XCTestCase {
                       "snapping must not start when the app is not on screen")
         XCTAssertTrue(body.contains("engine.walking("),
                       "and the network is only reached through the engine, after that check")
-        // And going off screen gives it all back.
-        XCTAssertTrue(text.contains("await engine.release()"),
+        // And going off screen gives it all back. Asked for rather than
+        // waited for: waiting meant queueing behind a match, which was
+        // measured at up to ten seconds. So the release carries the number
+        // of the departure that asked for it, and a departure that has been
+        // returned from does not get one.
+        XCTAssertTrue(text.contains("SnapEngine.standDown()"),
+                      "the engine must be told at once, without entering the actor")
+        XCTAssertTrue(text.contains("await engine.release(onExit: exit)"),
                       "everything the map needed must be freed when the app leaves the screen")
+        XCTAssertTrue(text.contains("SnapEngine.cameBack()"),
+                      "and coming back must call off a release that has not happened yet")
     }
 }
 

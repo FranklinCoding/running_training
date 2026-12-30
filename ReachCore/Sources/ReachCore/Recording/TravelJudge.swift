@@ -43,7 +43,77 @@ public struct TravelJudge: Sendable {
         public var jumpAtLeast: Double = 300
         /// How long the fixes may come back for between two such moves and
         /// still be a station rather than a stop.
-        public var stationStop: Double = 180
+        ///
+        /// A quarter of an hour, because trains are held: at a station, in
+        /// a tunnel, behind another train. A held train looks exactly like
+        /// the end of a ride, and cutting the ride there leaves the second
+        /// half to be judged on its own, where a hop or two is not enough
+        /// evidence — which drew the station the train was held at as a
+        /// stretch of walked street. Ten minutes was not enough: a train
+        /// held ten minutes stands with the doors open rather longer, and
+        /// what is measured here is the whole time the fixes came back for.
+        public var stationStop: Double = 900
+        /// How far somebody may end up from where the fixes picked up, and
+        /// still have been at a station rather than out walking.
+        ///
+        /// This is metres, and it is measured as where they ended up rather
+        /// than how far the fixes wandered getting there. It used to borrow
+        /// `shortestOnFootInsideARide`, which is a number of seconds, so the
+        /// comparison was nonsense that happened to be in the right range.
+        public var stationMove: Double = 200
+        /// Hops in a chain before the chain may be judged as a whole.
+        ///
+        /// One silence is a lost signal. Three in a row, each ending
+        /// several hundred metres further on, is a train stopping at
+        /// stations.
+        public var stopsInAChain: Int = 3
+        /// Metres a chain of hops has to cover before its overall speed is
+        /// worth reading.
+        public var rideGoesAtLeast: Double = 1000
+        /// Metres a second, averaged over a whole chain, that nobody keeps
+        /// up on foot.
+        ///
+        /// Below the single-hop bar on purpose. Stations are often only
+        /// three hundred metres apart and the gaps between fixes run to two
+        /// minutes, so hop by hop a real ride can look like a brisk walk;
+        /// over ten stops it cannot.
+        public var chainPace: Double = 2.8
+        /// How straight a chain has to be: the distance from one end of it
+        /// to the other, against the distance covered getting there.
+        ///
+        /// A line bends, and some of them bend a great deal, so this is a
+        /// low bar meant only to rule out going nowhere in particular. Half
+        /// an hour of losing and finding the signal while moving about one
+        /// neighbourhood comes out near zero; six stops up a line, however
+        /// the line wanders, does not.
+        public var straightEnough: Double = 0.5
+        /// How much of a chain's time must have no fixes in it at all.
+        ///
+        /// This is what tells a train from a runner under trees. A train
+        /// gives fixes at the stations and nowhere else; a runner loses the
+        /// sky now and then and has it back the rest of the time.
+        public var silentShare: Double = 0.6
+        /// Metres a second, held for `sustainedFor`, that no human sustains.
+        ///
+        /// Below this, Core Motion is believed over speed, because a bus in
+        /// traffic and a runner are the same speed. Above it there is
+        /// nothing to weigh: the fastest mile ever run averages under seven
+        /// metres a second, so an elevated train in plain sight of the sky
+        /// is a ride whatever the phone calls it.
+        public var impossiblePace: Double = 8
+        /// Standing in about the same place, allowing for accuracy on top.
+        public var sameSpot: Double = 60
+        /// How long a still spell against the start or end of a ride is
+        /// taken to be the platform rather than the walk to the station.
+        public var platformWait: Double = 600
+        /// Metres a second of actual progress that still counts as standing.
+        ///
+        /// What separates waiting for a train from walking to the train is
+        /// not how far the fixes are scattered — underground they scatter
+        /// either way — but whether they get anywhere. Somebody walking to
+        /// the station is making a steady metre and a bit a second; somebody
+        /// standing on the platform is making none of it.
+        public var stillPace: Double = 0.25
         /// Dropped either side of a change between riding and walking.
         /// The exact moment of getting out of a car is not knowable from
         /// this evidence, and a guess at it draws a line across a car park.
@@ -158,7 +228,7 @@ public struct TravelJudge: Sendable {
         // rides with a third between them, so the blocks are run together
         // again before the next fold reads the sides of anything.
         stretches = mergeNeighbours(stretches)
-        stretches = foldPausesIntoWalks(stretches)
+        stretches = foldPausesIntoWalks(stretches, samples: samples)
         stretches = mergeNeighbours(stretches)
         stretches = dropBriefWalksInsideRides(stretches, samples: samples, steps: steps)
         return join(stretches)
@@ -214,16 +284,44 @@ public struct TravelJudge: Sendable {
     /// erased completely. It is also what keeps the fixes a rest holds on
     /// to: bridging writes them precisely so the two halves join, and
     /// calling the middle unclear would throw them away again.
-    private func foldPausesIntoWalks(_ stretches: [Stretch]) -> [Stretch] {
+    ///
+    /// Folding on the shape of the day alone was too generous. Walking,
+    /// twenty minutes of something unnamed, walking again is a crossing
+    /// only if nobody went anywhere in the middle; otherwise it is a bus
+    /// ride between two walks, or a lift, and calling it part of the walk
+    /// draws a line down whatever route it took. So the fixes have to agree
+    /// that the stop was a stop: the one before it, the ones inside it and
+    /// the one after it all in about the same place, with each fix's own
+    /// claimed accuracy allowed on top, because standing in a shop doorway
+    /// is reported from a hundred metres away and still means standing.
+    private func foldPausesIntoWalks(_ stretches: [Stretch],
+                                     samples: [LocationSample]) -> [Stretch] {
         var result = stretches
         for index in 1..<max(1, result.count - 1) where index + 1 < result.count {
             guard result[index].travel == .unclear,
                   result[index].seconds <= configuration.pauseInAWalk,
                   result[index - 1].travel == .onFoot,
                   result[index + 1].travel == .onFoot else { continue }
+            guard stayedPut(result[index], samples: samples) else { continue }
             result[index].travel = .onFoot
         }
         return result
+    }
+
+    /// Whether the fixes around a stop say nobody moved.
+    ///
+    /// With no fixes anywhere near it there is nothing to go on, and the
+    /// shape of the day is all the evidence there is — which is where this
+    /// started, and is still the right answer for a walk recorded before
+    /// any of this was kept.
+    private func stayedPut(_ stretch: Stretch, samples: [LocationSample]) -> Bool {
+        let usable = samples.filter { $0.horizontalAccuracy >= 0 }
+        let before = usable.last { $0.timestamp <= stretch.start }
+        let after = usable.first { $0.timestamp >= stretch.end }
+        let inside = usable.filter { $0.timestamp > stretch.start && $0.timestamp < stretch.end }
+        let around = ([before] + inside.map { Optional($0) } + [after]).compactMap { $0 }
+        guard let anchor = around.first, around.count > 1 else { return true }
+        return around.allSatisfy { sameSpot($0, anchor) }
     }
 
     /// A short spell of walking between two rides, judged on its own
@@ -315,27 +413,38 @@ public struct TravelJudge: Sendable {
     /// the activity history was kept, or a phone with the permission
     /// refused. Speed from GPS is noisy, so it has to hold for a minute
     /// before it counts for anything.
-    public func readSustainedSpeed(_ samples: [LocationSample]) -> [Stretch] {
+    public func readSustainedSpeed(_ samples: [LocationSample],
+                                   over bar: Double? = nil) -> [Stretch] {
         guard samples.count > 1 else { return [] }
+        let bar = bar ?? configuration.ridingSpeed
         var fast: [Stretch] = []
         var runStart: Double?
+        var lastFast: Double?
         var previous: LocationSample?
 
         for sample in samples {
             let speed = speedAt(sample, after: previous)
             previous = sample
-            if let speed, speed >= configuration.ridingSpeed {
+            if let speed, speed >= bar {
                 if runStart == nil { runStart = sample.timestamp }
-            } else if let began = runStart {
-                if sample.timestamp - began >= configuration.sustainedFor {
-                    fast.append(Stretch(travel: .riding, start: began, end: sample.timestamp))
+                lastFast = sample.timestamp
+            } else if let began = runStart, let until = lastFast {
+                // Ends at the last fix that was actually fast, not at the
+                // first one that was not. Those are the same instant while
+                // the fixes keep coming, and nothing alike when they stop:
+                // a short drive followed by a silence and then a walk used
+                // to come out as one ride lasting the whole silence, and it
+                // took the walk at the far end of it with it.
+                if until - began >= configuration.sustainedFor {
+                    fast.append(Stretch(travel: .riding, start: began, end: until))
                 }
                 runStart = nil
+                lastFast = nil
             }
         }
-        if let began = runStart, let last = samples.last,
-           last.timestamp - began >= configuration.sustainedFor {
-            fast.append(Stretch(travel: .riding, start: began, end: last.timestamp))
+        if let began = runStart, let until = lastFast,
+           until - began >= configuration.sustainedFor {
+            fast.append(Stretch(travel: .riding, start: began, end: until))
         }
         return fast
     }
@@ -361,7 +470,8 @@ public struct TravelJudge: Sendable {
     /// honest: the move has to be further than the error it could be made
     /// of, faster than anybody walks, and bigger than the accuracy the
     /// phone claimed at both ends.
-    public func readImpossibleJumps(_ samples: [LocationSample]) -> [Stretch] {
+    public func readImpossibleJumps(_ samples: [LocationSample],
+                                    steps: [Steps] = []) -> [Stretch] {
         let usable = samples.filter { $0.horizontalAccuracy >= 0 }
             .sorted { $0.timestamp < $1.timestamp }
         guard usable.count > 1 else { return [] }
@@ -380,43 +490,182 @@ public struct TravelJudge: Sendable {
         groups.append(current)
         guard groups.count > 1 else { return [] }
 
-        var rides: [Stretch] = []
-        for (before, after) in zip(groups, groups.dropFirst()) {
-            guard let from = before.last, let to = after.first else { continue }
+        // Every silence, with where it started and where it ended up.
+        var hops: [Hop] = []
+        for (index, pair) in zip(groups, groups.dropFirst()).enumerated() {
+            guard let from = pair.0.last, let to = pair.1.first else { continue }
             let seconds = to.timestamp - from.timestamp
             guard seconds > 0 else { continue }
             let metres = Geo.distance(from.coordinate, to.coordinate)
-            guard metres >= configuration.jumpAtLeast else { continue }
-            guard metres / seconds > configuration.ridingSpeed else { continue }
-            // A five-hundred-metre move between two fixes that each claimed
-            // a hundred metres of doubt is a move; between two that claimed
-            // three hundred it is the doubt.
-            guard metres > (from.horizontalAccuracy + to.horizontalAccuracy) * 2 else { continue }
-            rides.append(Stretch(travel: .riding, start: from.timestamp, end: to.timestamp))
+            // A move has to be bigger than the error it could be made of.
+            let doubt = (from.horizontalAccuracy + to.horizontalAccuracy) * 2
+            let real = metres > doubt
+            hops.append(Hop(
+                before: index, from: from, to: to, metres: metres, seconds: seconds,
+                // Conclusive on its own: far enough, fast enough, and not
+                // made of doubt. Nobody walks eight hundred metres in a
+                // minute, and that is a distance and a time rather than an
+                // opinion about what somebody was doing.
+                conclusive: real
+                    && metres >= configuration.jumpAtLeast
+                    && metres / seconds > configuration.ridingSpeed,
+                real: real))
         }
-        guard !rides.isEmpty else { return [] }
+        guard !hops.isEmpty else { return [] }
 
-        // The fixes that came back at the station in between belong to the
-        // ride, not to a walk. Left out, the platform is drawn — and on a
-        // ride of several stops it is drawn at every one of them.
-        var joined = [rides[0]]
-        for ride in rides.dropFirst() {
-            var last = joined[joined.count - 1]
-            let between = ride.start - last.end
-            let group = usable.filter { $0.timestamp >= last.end && $0.timestamp <= ride.start }
-            var moved = 0.0
-            for (a, b) in zip(group, group.dropFirst()) {
-                moved += Geo.distance(a.coordinate, b.coordinate)
-            }
-            if between <= configuration.stationStop,
-               moved <= configuration.shortestOnFootInsideARide {
-                last.end = ride.end
-                joined[joined.count - 1] = last
+        // Chain the hops that are linked by a station: fixes that came back
+        // briefly, in about one place, before going quiet again. Short and
+        // slow hops are chained along with the rest, because a ride is not
+        // broken up by two stations happening to be close together.
+        var chains: [[Hop]] = []
+        for hop in hops {
+            if let last = chains.last?.last, linked(last, hop, in: groups) {
+                chains[chains.count - 1].append(hop)
             } else {
-                joined.append(ride)
+                chains.append([hop])
             }
         }
-        return joined
+
+        var rides: [Stretch] = []
+        for chain in chains {
+            guard let head = chain.first, let tail = chain.last else { continue }
+            guard rode(chain, steps: steps) else { continue }
+            var ride = Stretch(travel: .riding, start: head.from.timestamp,
+                               end: tail.to.timestamp)
+            // The platform belongs to the ride. On an elevated line the
+            // fixes keep coming while somebody stands waiting, and left out
+            // of the ride that wait is a walk that went nowhere, drawn as a
+            // circle of street by every station. Only the still part is
+            // taken, so the walk to the station is left alone.
+            ride.start = stoodStill(before: head.from, in: groups[head.before])
+            if tail.before + 1 < groups.count {
+                ride.end = stoodStill(after: tail.to, in: groups[tail.before + 1])
+            }
+            rides.append(ride)
+        }
+        return rides
+    }
+
+    /// One silence: where the fixes stopped, and where they picked up.
+    private struct Hop {
+        /// Index of the group of fixes this silence follows.
+        var before: Int
+        var from: LocationSample
+        var to: LocationSample
+        var metres: Double
+        var seconds: Double
+        var conclusive: Bool
+        var real: Bool
+    }
+
+    /// Whether the fixes between two silences look like a station.
+    private func linked(_ first: Hop, _ second: Hop, in groups: [[LocationSample]]) -> Bool {
+        let between = second.from.timestamp - first.to.timestamp
+        guard between >= 0, between <= configuration.stationStop else { return false }
+        let group = groups.indices.contains(second.before) ? groups[second.before] : []
+        guard let arrived = group.first, let left = group.last else { return true }
+        // How far they ended up from where they appeared, not how far the
+        // fixes wandered getting there. Underground the fixes wander a long
+        // way without anybody moving — a hundred metres each way, every
+        // fifteen seconds — so adding up the steps between them says more
+        // about the ceiling than about the person. Changing platforms ends
+        // a hundred metres from where it started; walking out of the
+        // station and down the road does not.
+        return Geo.distance(arrived.coordinate, left.coordinate)
+            <= configuration.stationMove
+    }
+
+    /// Whether a chain of silences was a ride.
+    ///
+    /// One conclusive hop carries the whole chain, which is the point of
+    /// chaining: a ride that starts with eight hundred metres under the
+    /// river does not become a walk because the next two stations are
+    /// three hundred metres apart.
+    ///
+    /// With no single hop conclusive, the chain is judged as a whole. A
+    /// real ride between close stations gives hops of a few hundred metres
+    /// with a minute or two of nothing between them, and no one of those is
+    /// evidence; a dozen of them in a row, covering a mile at a pace nobody
+    /// holds on foot, with the great majority of the time showing no fixes
+    /// at all, is not something walking explains.
+    private func rode(_ chain: [Hop], steps: [Steps]) -> Bool {
+        guard let head = chain.first, let tail = chain.last else { return false }
+        if chain.contains(where: { $0.conclusive }) { return true }
+        guard chain.count >= configuration.stopsInAChain else { return false }
+        guard chain.contains(where: { $0.real }) else { return false }
+
+        let metres = chain.reduce(0.0) { $0 + $1.metres }
+        guard metres >= configuration.rideGoesAtLeast else { return false }
+        let seconds = tail.to.timestamp - head.from.timestamp
+        guard seconds > 0, metres / seconds > configuration.chainPace else { return false }
+
+        // Going somewhere, rather than going round.
+        let across = Geo.distance(head.from.coordinate, tail.to.coordinate)
+        guard across / metres >= configuration.straightEnough else { return false }
+
+        // Mostly silence, or it is somebody out in the open losing the
+        // signal now and then rather than somebody underground.
+        let quiet = chain.reduce(0.0) { $0 + $1.seconds }
+        guard quiet / seconds >= configuration.silentShare else { return false }
+
+        // The pedometer settles it where it can: a passenger takes no
+        // steps, and somebody running takes thousands.
+        let counted = steps.filter { $0.start < tail.to.timestamp && $0.end > head.from.timestamp }
+        if !counted.isEmpty {
+            let taken = counted.reduce(0) { $0 + $1.steps }
+            let over = counted.reduce(0.0) {
+                $0 + max(0, min($1.end, tail.to.timestamp) - max($1.start, head.from.timestamp))
+            }
+            if over > 0, Double(taken) / over >= configuration.walkingCadence { return false }
+        }
+        return true
+    }
+
+    /// Where a still spell against the end of a group of fixes began.
+    ///
+    /// Walks backwards from the last fix for as long as the fixes stay in
+    /// about the same place, so that a wait on the platform joins the ride
+    /// while the walk to the station does not.
+    private func stoodStill(before last: LocationSample, in group: [LocationSample]) -> Double {
+        var at = last.timestamp
+        for sample in group.reversed() {
+            let span = last.timestamp - sample.timestamp
+            guard span <= configuration.platformWait else { break }
+            // Too short to tell standing from a slow step; the trim either
+            // side of a ride covers that much on its own.
+            guard span >= configuration.quietFor else { continue }
+            guard stillOver(span, moved: Geo.distance(sample.coordinate, last.coordinate))
+            else { break }
+            at = sample.timestamp
+        }
+        return at
+    }
+
+    /// Where a still spell against the start of a group of fixes ended.
+    private func stoodStill(after first: LocationSample, in group: [LocationSample]) -> Double {
+        var at = first.timestamp
+        for sample in group {
+            let span = sample.timestamp - first.timestamp
+            guard span <= configuration.platformWait else { break }
+            guard span >= configuration.quietFor else { continue }
+            guard stillOver(span, moved: Geo.distance(sample.coordinate, first.coordinate))
+            else { break }
+            at = sample.timestamp
+        }
+        return at
+    }
+
+    private func stillOver(_ span: Double, moved: Double) -> Bool {
+        guard span > 0 else { return false }
+        return moved <= configuration.sameSpot && moved / span <= configuration.stillPace
+    }
+
+    /// Two fixes in about the same place, allowing for what each of them
+    /// claimed to be sure of.
+    private func sameSpot(_ a: LocationSample, _ b: LocationSample) -> Bool {
+        let allowed = configuration.sameSpot
+            + max(0, a.horizontalAccuracy) + max(0, b.horizontalAccuracy)
+        return Geo.distance(a.coordinate, b.coordinate) <= allowed
     }
 
     /// The speed to judge by: the phone's own if it gave one, otherwise
@@ -448,12 +697,20 @@ public struct TravelJudge: Sendable {
             let covered = told.contains { $0.start < fast.end && $0.end > fast.start }
             if !covered { rides.append(fast) }
         }
+        // Except where the speed is past arguing with. An elevated train
+        // runs in full sight of the sky, so the fixes never stop and there
+        // is no silence to read; what there is instead is half an hour at
+        // fifteen metres a second while the phone says walking. Core Motion
+        // is believed up to the point where no person could be doing it.
+        for fast in readSustainedSpeed(samples, over: configuration.impossiblePace) {
+            rides.append(fast)
+        }
         // A move nobody could have walked is not an opinion to be weighed
         // against Core Motion's, so this one is added whatever the phone
         // said. On the subway the phone says walking, or says nothing
         // confidently for half an hour, and either way the fixes show a
         // mile covered between one group and the next.
-        rides.append(contentsOf: readImpossibleJumps(samples))
+        rides.append(contentsOf: readImpossibleJumps(samples, steps: steps))
         rides.sort { $0.start < $1.start }
 
         var result: [Stretch] = []
@@ -482,6 +739,28 @@ public struct TravelJudge: Sendable {
         // is no reason to throw a year of walking off the map. Outside the
         // hours Core Motion covers, sustained speed has already taken the
         // rides out, and what is left is somebody walking.
+        // A sliver of not-knowing against a ride belongs to the ride.
+        //
+        // Getting off a train leaves a few seconds that nothing accounts
+        // for: the jump evidence ends at the first fix of the last station,
+        // while whatever Core Motion was saying runs to the end of it. Left
+        // as its own stretch, that sliver stands between the ride and the
+        // walk — and then the walk no longer looks as though it begins at a
+        // ride, so the seconds that are genuinely unknowable at that
+        // boundary are not dropped, and the station is drawn as a short
+        // length of street. It is at most `blurAtTheEdges` long, which is
+        // precisely the ground already held to be unknowable there.
+        result = result.indices.map { index in
+            var stretch = result[index]
+            guard stretch.travel == .unclear,
+                  stretch.seconds <= configuration.blurAtTheEdges else { return stretch }
+            let rideBefore = index > 0 && result[index - 1].travel == .riding
+            let rideAfter = index + 1 < result.count && result[index + 1].travel == .riding
+            guard rideBefore || rideAfter else { return stretch }
+            stretch.travel = .riding
+            return stretch
+        }
+
         let covered = told.map { ($0.start, $0.end) }
         result = result.map { stretch in
             guard stretch.travel == .unclear else { return stretch }

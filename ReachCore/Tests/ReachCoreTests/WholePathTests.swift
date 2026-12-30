@@ -50,9 +50,41 @@ final class WholePathTests: XCTestCase {
         /// `motion` is what Core Motion is reporting throughout, which on a
         /// real ride was never a confident `automotive` and was sometimes
         /// `walking`. Both readings have to end with the ride off the map.
+        ///
+        /// `hops` and `gaps` override `metresBetween` and `quietFor` per
+        /// hop, cycling, so a line of unevenly spaced stations can be
+        /// written down as it really is. `bearing` turns the line round,
+        /// which is how a return trip is made. `platform` is time standing
+        /// before the first hop; `delay` is a train held at station
+        /// `delayAt`. `elevated` keeps the fixes coming the whole way, for
+        /// a line that never goes under. An empty `motion` means Core
+        /// Motion had nothing to say at all, which is not the same as
+        /// saying it did not know.
         case subway(stations: Int, metresBetween: Double = 800,
                     quietFor: Double = 45, atStation: Double = 15,
-                    motion: [MotionKind] = [.stationary, .unknown])
+                    motion: [MotionKind] = [.stationary, .unknown],
+                    hops: [Double] = [], gaps: [Double] = [],
+                    bearing: Double = 0, platform: Double = 0,
+                    delayAt: Int = -1, delay: Double = 0,
+                    elevated: Bool = false)
+        /// Running, with the signal lost and found again.
+        ///
+        /// The case that must not be read as a train: somebody moving
+        /// faster than walking, with repeated holes in the track. What
+        /// tells them apart is the pedometer, which counts a runner's
+        /// steps and none of a passenger's.
+        case run(blocks: Int, dropEvery: Double = 60, dropFor: Double = 40,
+                 pace: Double = 3.5, steps: Bool = true)
+        /// One wild fix, far away, in the middle of an ordinary walk.
+        case badFix(metres: Double, accuracy: Double = 65)
+        /// Travel the phone declines to name: fixes arriving the whole way,
+        /// at a speed, with Core Motion reporting whatever `kind` says.
+        ///
+        /// A city bus at eleven miles an hour, with the phone calling it
+        /// stationary, is the case nothing else here can see: too slow for
+        /// the speed rule, too continuous for the silence rule, and named
+        /// as neither walking nor driving.
+        case unnamed(blocks: Int, speed: Double = 5, kind: MotionKind = .stationary)
     }
 
     struct Journey {
@@ -108,6 +140,11 @@ final class WholePathTests: XCTestCase {
 
     /// Turns a list of phases into fixes and motion events, walking on from
     /// wherever the previous phase finished.
+    func journeyForDiag(_ phases: [Phase], from seed: GeoCoordinate,
+                        in network: StreetNetwork) throws -> Journey {
+        try journey(phases, from: seed, in: network)
+    }
+
     private func journey(_ phases: [Phase], from seed: GeoCoordinate,
                          in network: StreetNetwork, random: UInt64 = 7,
                          openEnded: Bool = false) throws -> Journey {
@@ -200,36 +237,124 @@ final class WholePathTests: XCTestCase {
             case .asleep(let seconds):
                 time += seconds
             case .subway(let stations, let metresBetween, let quiet, let atStation,
-                         let motion):
-                let began = time
+                         let motion, let hops, let gaps, let bearing,
+                         let platform, let delayAt, let delay, let elevated):
+                // Waiting on the platform before the first train.
+                if platform > 0 {
+                    var waited = 0.0
+                    while waited < platform {
+                        waited += 10
+                        time += 10
+                        made.samples.append(fix(time, at, 45, 0, spread: 2))
+                    }
+                    if !motion.isEmpty {
+                        made.spells.append(GapWitness.Spell(
+                            kind: .stationary, start: time - platform, seconds: platform))
+                    }
+                }
                 var line = [at]
+                let north = cos(bearing * .pi / 180), east = sin(bearing * .pi / 180)
                 for stop in 0..<stations {
-                    // The hop: nothing recorded at all.
-                    time += quiet
-                    at = GeoCoordinate(
-                        latitude: at.latitude + metresBetween / StreetNetwork.metresPerDegree,
-                        longitude: at.longitude)
+                    let metres = hops.isEmpty ? metresBetween : hops[stop % hops.count]
+                    let silence = gaps.isEmpty ? quiet : gaps[stop % gaps.count]
+                    let was = at
+                    let next = GeoCoordinate(
+                        latitude: at.latitude
+                            + metres * north / StreetNetwork.metresPerDegree,
+                        longitude: at.longitude
+                            + metres * east
+                            / (StreetNetwork.metresPerDegree
+                               * cos(at.latitude * .pi / 180)))
+                    if elevated {
+                        // In plain sight of the sky the whole way: the fixes
+                        // never stop, so there is no silence to read and
+                        // only the speed is left to go on.
+                        let steps = max(1, Int(silence / 5))
+                        for tick in 1...steps {
+                            time += silence / Double(steps)
+                            let share = Double(tick) / Double(steps)
+                            at = GeoCoordinate(
+                                latitude: was.latitude
+                                    + (next.latitude - was.latitude) * share,
+                                longitude: was.longitude
+                                    + (next.longitude - was.longitude) * share)
+                            made.samples.append(
+                                fix(time, at, 25, metres / silence, spread: 1))
+                        }
+                    } else {
+                        // The hop: nothing recorded at all.
+                        time += silence
+                        at = next
+                    }
                     line.append(at)
                     // At the station: a handful of fixes, standing still,
                     // reported with the doubt of a phone that has just come
-                    // up out of the ground.
+                    // up out of the ground. A held train stands there
+                    // longer, doors open, still reporting.
+                    let standing = atStation + (stop == delayAt ? delay : 0)
                     var waited = 0.0
-                    while waited < atStation {
+                    while waited < standing {
                         waited += 5
                         time += 5
-                        made.samples.append(fix(time, at, 45, 0, spread: 2))
+                        made.samples.append(fix(time, at, elevated ? 25 : 45, 0, spread: 2))
                     }
                     // Core Motion's account of the ride, as it really came:
                     // never a confident vehicle, and whatever it did say
-                    // covering the whole of it.
-                    let kind = motion[stop % motion.count]
-                    made.spells.append(GapWitness.Spell(
-                        kind: kind, start: time - quiet - atStation,
-                        seconds: quiet + atStation))
+                    // covering the whole of it. An empty list is a phone
+                    // that was never asked.
+                    if !motion.isEmpty {
+                        let kind = motion[stop % motion.count]
+                        made.spells.append(GapWitness.Spell(
+                            kind: kind, start: time - silence - standing,
+                            seconds: silence + standing))
+                    }
                 }
-                _ = began
                 for point in Scenarios.densify(line, everyMetres: 20)
                 where made.ridden.last != point { made.ridden.append(point) }
+            case .run(let blocks, let dropEvery, let dropFor, let pace, let counted):
+                let path = try run(from: at, blocks: blocks, in: network)
+                let began = time
+                var since = 0.0
+                for (index, point) in path.enumerated() {
+                    if index > 0 {
+                        let step = Geo.distance(path[index - 1], point) / pace
+                        time += step
+                        since += step
+                    }
+                    made.samples.append(fix(time, point, 12, pace))
+                    at = point
+                    if since >= dropEvery, index < path.count - 2 {
+                        time += dropFor
+                        since = 0
+                    }
+                }
+                made.walks.append(path)
+                if counted {
+                    // A runner's cadence, which is the plainest thing there
+                    // is to tell them from somebody sitting on a train.
+                    made.steps.append(TravelJudge.Steps(start: began, end: time,
+                                                        steps: Int((time - began) * 2.8)))
+                }
+                made.spells.append(GapWitness.Spell(kind: .walking, start: began,
+                                                    seconds: time - began))
+            case .unnamed(let blocks, let speed, let kind):
+                let path = try run(from: at, blocks: blocks, in: network)
+                let began = time
+                travel(path, speed: speed, accuracy: 14, kind: kind,
+                       stopEvery: 0, stopFor: 0)
+                _ = began
+                for point in path where made.ridden.last != point { made.ridden.append(point) }
+            case .badFix(let metres, let accuracy):
+                // One fix from nowhere, then straight back to the walk. No
+                // time passes to speak of, so nothing could have gone
+                // anywhere, and nothing may be read into it.
+                time += 2
+                made.samples.append(LocationSample(
+                    timestamp: time,
+                    latitude: at.latitude + metres / StreetNetwork.metresPerDegree,
+                    longitude: at.longitude,
+                    horizontalAccuracy: accuracy, speed: -1, course: -1))
+                time += 2
             case .drift(let seconds, let metres, let accuracy):
                 // Indoors: the position wanders across the road and back.
                 let from = time
@@ -721,4 +846,283 @@ final class WholePathTests: XCTestCase {
         XCTAssertEqual(pieces.recovered, whole.recovered, accuracy: 0.02,
             "and the walk comes out the same as when it arrived in one record")
     }
+
+    // MARK: The subway, in all the shapes it really comes in
+
+    /// What Core Motion was saying throughout. On a real ride it was never
+    /// a confident `automotive`, and an empty list is the case where it was
+    /// never asked about the ride at all — which is not the same as its
+    /// having said it did not know, and is the harder of the two, because
+    /// time nobody asked about is otherwise taken to be walking.
+    private var readings: [(String, [MotionKind])] {
+        [("automotive", [.automotive]), ("stationary", [.stationary]),
+         ("unknown", [.unknown]), ("walking", [.walking]), ("missing", [])]
+    }
+
+    /// Checks a journey that has a train in the middle of it.
+    ///
+    /// Three things are required of every one of them: no circle of street
+    /// drawn at a station, nothing lit that only the train went past, and
+    /// the real walking either side kept.
+    private func rideCase(_ name: String, _ phases: [Phase],
+                          in network: StreetNetwork,
+                          keeping: Double = 0.95) throws {
+        let made = try journey(phases, from: seed, in: network)
+        let r = lit(made, in: network)
+        report(name, r)
+        XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
+            "\(name): a street was lit that nobody walked")
+        XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1,
+            "\(name): a street was lit that only the train went past")
+        XCTAssertEqual(r.pieces, made.walks.count,
+            "\(name): the map should show the walks and nothing else")
+        XCTAssertGreaterThanOrEqual(r.recovered, keeping,
+            "\(name): too little of the real walking survived")
+    }
+
+    /// Stations three hundred to seven hundred metres apart, with half a
+    /// minute to two minutes of nothing between them.
+    ///
+    /// This is the ordinary case and the one the first rule could not see.
+    /// Hop by hop, four hundred metres in ninety seconds is four and a half
+    /// metres a second, which is nothing a single hop can call a train.
+    func testStationsCloseTogether() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("close stations, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 6, motion: motion,
+                        hops: [270, 420, 700, 310, 560, 380],
+                        gaps: [30, 55, 120, 40, 95, 60]),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    /// A long hop under the river among short ones.
+    ///
+    /// The point of chaining: one conclusive hop carries the stations
+    /// either side of it, and a slow hop in the middle does not cut the
+    /// ride in two and leave each half to argue its own case.
+    func testALongHopUnderTheRiver() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("under the river, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 5, motion: motion,
+                        hops: [300, 2500, 340, 480, 290],
+                        gaps: [50, 190, 60, 75, 45]),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    /// Fifteen stops, which is most of a line.
+    func testALongRide() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("fifteen stops, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 15, metresBetween: 400, quietFor: 70,
+                        motion: motion),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    /// Six stops, which is the fewest worth calling a ride.
+    func testASixStopRide() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("six stops, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 6, metresBetween: 450, quietFor: 80,
+                        motion: motion),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    /// Out and back, with the walk at the far end in between.
+    func testAReturnTrip() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("return trip, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 5, metresBetween: 500, quietFor: 70,
+                        motion: motion, platform: 180),
+                .walk(blocks: 8),
+                .subway(stations: 5, metresBetween: 500, quietFor: 70,
+                        motion: motion, bearing: 180, platform: 240),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    /// Changing trains: a few minutes on foot inside the station, between
+    /// two rides that are one journey.
+    ///
+    /// The walking here is real and is not on any street, so it must not be
+    /// drawn, and it must not break the ride into two rides either.
+    func testATransfer() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("transfer, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 4, metresBetween: 520, quietFor: 70, motion: motion),
+                .drift(seconds: 150, metres: 120, accuracy: 45),
+                .subway(stations: 4, metresBetween: 520, quietFor: 70,
+                        motion: motion, bearing: 90),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    /// A train held at a station for ten minutes.
+    func testATenMinuteDelay() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("ten-minute delay, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 6, metresBetween: 480, quietFor: 70,
+                        motion: motion, delayAt: 3, delay: 600),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    /// An elevated line, where the fixes never stop.
+    ///
+    /// Nothing in the silence rules can see this one: there is no silence.
+    /// What there is instead is twenty minutes at fourteen metres a second
+    /// while the phone says walking, and no person does that.
+    func testAnElevatedTrain() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            try rideCase("elevated, motion \(said)", [
+                .walk(blocks: 8),
+                .subway(stations: 6, metresBetween: 1000, quietFor: 70,
+                        motion: motion, elevated: true),
+                .walk(blocks: 8),
+            ], in: network)
+        }
+    }
+
+    // MARK: And the things that are not trains
+
+    /// A walk along the street a subway line runs under.
+    ///
+    /// Nothing about being above a railway makes a walk a ride, and with
+    /// the fixes arriving there is no silence to misread. Here to say so.
+    func testAWalkAlongASubwayLine() throws {
+        let network = try network()
+        for (said, motion) in readings {
+            let made = try journey([.walk(blocks: 10, stopEvery: 120, stopFor: 25)],
+                                   from: seed, in: network)
+            _ = motion
+            let r = lit(made, in: network)
+            report("walk along the line, motion \(said)", r)
+            XCTAssertGreaterThanOrEqual(r.recovered, 0.95,
+                "a walk over a subway line is still a walk")
+            XCTAssertEqual(r.wrongMetres, 0, accuracy: 1)
+            break
+        }
+    }
+
+    /// A run with the signal lost and found again.
+    ///
+    /// The closest thing to a train that is not one: repeated holes in the
+    /// track, and a pace between walking and driving. The pedometer is what
+    /// settles it, and the second half of this says what happens when there
+    /// is no pedometer to ask.
+    func testARunWithDropouts() throws {
+        let network = try network()
+        let counted = try journey([.run(blocks: 10)], from: seed, in: network)
+        let r = lit(counted, in: network)
+        report("run with dropouts, steps counted", r)
+        XCTAssertGreaterThanOrEqual(r.recovered, 0.95,
+            "a run is not a train and must stay on the map")
+        XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1)
+
+        let uncounted = try journey([.run(blocks: 10, steps: false)],
+                                    from: seed, in: network)
+        let u = lit(uncounted, in: network)
+        report("run with dropouts, no steps", u)
+        XCTAssertGreaterThanOrEqual(u.recovered, 0.95,
+            "and must stay on the map with no pedometer either")
+    }
+
+    /// A walk, a bus the phone would not name, and a walk.
+    ///
+    /// Standing still with walking either side of it is part of the walk,
+    /// and that is what rescues a walk from being cut up at every crossing.
+    /// But it was decided on the shape of the day alone, without ever
+    /// asking the fixes whether anybody had moved — so an unnamed stretch
+    /// in the middle of two walks was folded in whatever had happened
+    /// during it, and the bus route was painted as walked street.
+    func testAnUnnamedRideBetweenTwoWalksIsNotFoldedIn() throws {
+        let network = try network()
+        for kind in [MotionKind.stationary, .unknown] {
+            let made = try journey([.walk(blocks: 6),
+                                    .unnamed(blocks: 5, kind: kind),
+                                    .walk(blocks: 6)],
+                                   from: seed, in: network)
+            let r = lit(made, in: network)
+            report("unnamed ride between two walks, motion \(kind)", r)
+            XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
+                "the route of the ride must not be painted as a walk")
+            XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(r.recovered, 0.95,
+                "and both real walks have to survive it")
+
+            // Asserted on the judgement itself, not only on what ends up
+            // lit. With the movement check taken out, the ride here is
+            // folded into the walk and the day comes out as one unbroken
+            // walk — and yet nothing wrong is drawn, because the matcher
+            // declines the route on its own account. Two rules have to fail
+            // before a bus route is painted, and a measure that can only
+            // see the second of them cannot show the first one working.
+            let judged = TravelJudge().judge(made.samples, spells: made.spells,
+                                             steps: made.steps)
+            XCTAssertEqual(judged.filter { $0.travel == .onFoot }.count, 2,
+                "the two walks stay two walks")
+            XCTAssertTrue(judged.contains { $0.travel == .unclear },
+                "and the ride between them is left unclaimed")
+        }
+    }
+
+    /// A genuine stop in the middle of a walk, which must still be folded.
+    ///
+    /// The other half of the same rule: the fixes have to be allowed to say
+    /// that nobody moved, including when they are reported from a hundred
+    /// metres away, which is what standing inside a building looks like.
+    func testALongStopInAWalkIsStillOneWalk() throws {
+        let network = try network()
+        let made = try journey([.walk(blocks: 5),
+                                .drift(seconds: 900, metres: 30, accuracy: 85),
+                                .walk(blocks: 5)],
+                               from: seed, in: network)
+        let r = lit(made, in: network)
+        report("fifteen minutes indoors mid-walk", r)
+        XCTAssertGreaterThanOrEqual(r.recovered, 0.95,
+            "a quarter of an hour indoors must not break the walk in two")
+        XCTAssertEqual(r.wrongMetres, 0, accuracy: 1)
+    }
+
+    /// One wild fix in the middle of an ordinary walk.
+    ///
+    /// A single fix a kilometre away is a jump out and a jump back in no
+    /// time at all. Neither may be read as travel: it is made of doubt, and
+    /// no time passed for anybody to go anywhere in.
+    func testOneBadFixInAWalk() throws {
+        let network = try network()
+        let made = try journey([.walk(blocks: 5), .badFix(metres: 900), .walk(blocks: 5)],
+                               from: seed, in: network)
+        let r = lit(made, in: network)
+        report("one bad fix mid-walk", r)
+        XCTAssertGreaterThanOrEqual(r.recovered, 0.95,
+            "a bad fix must not take the walk with it")
+        XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1)
+    }
+
 }

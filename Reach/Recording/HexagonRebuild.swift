@@ -18,7 +18,10 @@ import ReachCore
 struct HexagonRebuild {
     /// Raised whenever the walking rules change, which is what makes the
     /// old summary wrong.
-    static let rulesVersion = 1
+    /// 2: the subway, for the same reason the snapping rules moved to 7.
+    /// The hexagons were counted from stretches the judge has since stopped
+    /// calling walking, and they are what the percentages are made of.
+    static let rulesVersion = 2
     private static let key = "reach.cells.rebuiltFor"
 
     let store: RecordingStore

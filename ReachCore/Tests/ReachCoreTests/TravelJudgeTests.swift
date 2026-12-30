@@ -293,6 +293,127 @@ final class TravelJudgeTests: XCTestCase {
         XCTAssertEqual(ride?.end ?? 0, 600, accuracy: 2)
         XCTAssertEqual(walk?.start ?? 0, 600, accuracy: 2)
     }
+
+    // MARK: Reading a chain of hops
+
+    /// Fixes at one station: a handful in about one place, coarse.
+    private func station(at place: GeoCoordinate, from: Double,
+                         seconds: Double = 15) -> [LocationSample] {
+        var out: [LocationSample] = []
+        var waited = 0.0
+        while waited < seconds {
+            waited += 5
+            out.append(LocationSample(timestamp: from + waited,
+                                      latitude: place.latitude,
+                                      longitude: place.longitude,
+                                      horizontalAccuracy: 45, speed: 0, course: -1))
+        }
+        return out
+    }
+
+    /// A line of stations `metres` apart on the given bearings, with
+    /// `silence` seconds of nothing between each.
+    private func line(from start: GeoCoordinate, bearings: [Double],
+                      metres: Double, silence: Double) -> [LocationSample] {
+        var samples = station(at: start, from: 1_000)
+        var at = start
+        var time = samples.last?.timestamp ?? 1_000
+        for bearing in bearings {
+            time += silence
+            at = GeoCoordinate(
+                latitude: at.latitude
+                    + metres * cos(bearing * .pi / 180) / StreetNetwork.metresPerDegree,
+                longitude: at.longitude
+                    + metres * sin(bearing * .pi / 180)
+                    / (StreetNetwork.metresPerDegree * cos(at.latitude * .pi / 180)))
+            let group = station(at: at, from: time)
+            samples += group
+            time = group.last?.timestamp ?? time
+        }
+        return samples
+    }
+
+    private let somewhere = GeoCoordinate(latitude: 40.6815, longitude: -73.9771)
+
+    /// Six stations four hundred metres apart, ninety seconds between.
+    ///
+    /// Four hundred metres in ninety seconds is four and a half metres a
+    /// second: too slow for the single-hop rule, which wants six, and far
+    /// too fast to be walked six times over. No one hop here is evidence of
+    /// anything; the chain of them is.
+    func testAChainOfSlowHopsIsARide() {
+        let samples = line(from: somewhere, bearings: Array(repeating: 0, count: 6),
+                           metres: 400, silence: 90)
+        let rides = judge.readImpossibleJumps(samples)
+        XCTAssertEqual(rides.count, 1, "one ride, not six and not none")
+        XCTAssertEqual(rides.first?.start ?? 0, 1_015, accuracy: 20)
+        XCTAssertEqual(rides.first?.end ?? 0, samples.last?.timestamp ?? 0, accuracy: 20)
+    }
+
+    /// Stations two hundred and seventy metres apart, two minutes apart.
+    ///
+    /// Two and a quarter metres a second, which is inside a brisk walk. The
+    /// chain is not called a ride on pace alone and must not be — this is
+    /// the limit of what the evidence carries, and it is recorded here so
+    /// that it is a decision rather than an accident.
+    func testAChainTooSlowToJudgeIsNotARide() {
+        let samples = line(from: somewhere, bearings: Array(repeating: 0, count: 6),
+                           metres: 270, silence: 120)
+        XCTAssertTrue(judge.readImpossibleJumps(samples).isEmpty,
+                      "walking pace is walking pace, however often the signal goes")
+    }
+
+    /// Going back and forth over one neighbourhood, losing the signal.
+    ///
+    /// Every number a ride is judged on is met except the last: the pace is
+    /// there, the silence is there, there are six hops of it. What is not
+    /// there is anywhere to have gone. Half an hour of this is somebody in
+    /// and out of buildings, not a train.
+    func testAChainThatGoesNowhereIsNotARide() {
+        let samples = line(from: somewhere, bearings: [0, 180, 0, 180, 0, 180],
+                           metres: 400, silence: 90)
+        XCTAssertTrue(judge.readImpossibleJumps(samples).isEmpty,
+                      "a chain of hops that ends where it started is not a ride")
+    }
+
+    /// And the same chain, with the pedometer saying somebody was walking.
+    func testStepsOverrideAChainOfHops() {
+        let samples = line(from: somewhere, bearings: Array(repeating: 0, count: 6),
+                           metres: 400, silence: 90)
+        XCTAssertEqual(judge.readImpossibleJumps(samples).count, 1)
+        let walked = [TravelJudge.Steps(start: 1_000,
+                                        end: samples.last?.timestamp ?? 0,
+                                        steps: 1_400)]
+        XCTAssertTrue(judge.readImpossibleJumps(samples, steps: walked).isEmpty,
+                      "a passenger takes no steps, and this one took plenty")
+    }
+
+    /// One conclusive hop carries the short ones either side of it.
+    func testOneLongHopCarriesTheChain() {
+        // Short, slow hops that could not stand on their own.
+        let samples = line(from: somewhere, bearings: [0, 0, 0],
+                           metres: 300, silence: 110)
+        let slow = judge.readImpossibleJumps(samples)
+        XCTAssertTrue(slow.isEmpty, "three slow hops are not enough on their own")
+        // The same, with a mile under the river in the middle of it.
+        let withRiver = line(from: somewhere, bearings: [0, 0, 0, 0],
+                             metres: 300, silence: 110)
+        let cut = withRiver.count / 2
+        let spliced = Array(withRiver[..<cut]) + withRiver[cut...].map {
+            LocationSample(timestamp: $0.timestamp + 150,
+                           latitude: $0.latitude + 1_600 / StreetNetwork.metresPerDegree,
+                           longitude: $0.longitude,
+                           horizontalAccuracy: $0.horizontalAccuracy,
+                           speed: $0.speed, course: $0.course)
+        }
+        let rides = judge.readImpossibleJumps(spliced)
+        XCTAssertEqual(rides.count, 1, "one ride over the whole of it")
+        XCTAssertEqual(rides.first?.start ?? 0, 1_015, accuracy: 20,
+                       "including the slow hops before the long one")
+        XCTAssertEqual(rides.first?.end ?? 0, spliced.last?.timestamp ?? 0, accuracy: 20,
+                       "and the ones after it")
+    }
+
 }
 
 /// Item 10, as a property of the rebuild: a street only ever driven goes

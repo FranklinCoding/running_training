@@ -182,6 +182,13 @@ struct EnamelApp: View {
             // shapes it is not drawing is an app iOS closes first — which,
             // for a walking app, means losing the rest of the walk. All of
             // it is read back or worked out again in a few seconds.
+            .task(id: scenePhase == .active) {
+                // Back on screen. Said here rather than wherever snapping
+                // next happens to start, because the flag means "they have
+                // left", and only their return should clear it.
+                guard scenePhase == .active else { return }
+                SnapEngine.cameBack()
+            }
             .task(id: scenePhase == .background) {
                 guard scenePhase == .background else { return }
                 // Written down before anything is torn down, and again when
@@ -197,7 +204,7 @@ struct EnamelApp: View {
                 // to stop. This does not enter the actor, so it cannot
                 // queue behind the run it is trying to stop — which is what
                 // made leaving the app take seconds.
-                SnapEngine.standDown()
+                let exit = SnapEngine.standDown()
                 AppServices.shared.store.log(
                     "left", "Left the app; letting the map go", battery: nil,
                     important: true)
@@ -225,10 +232,13 @@ struct EnamelApp: View {
                 // the number worth knowing the next time the app is ended
                 // on the way out.
                 Task { @MainActor in
-                    await engine.release()
+                    let letGo = await engine.release(onExit: exit)
                     AppServices.shared.store.log(
-                        "left", String(format: "Snapping let go %.1f s after leaving",
-                                       Date().timeIntervalSince(leftAt)),
+                        "left",
+                        letGo
+                            ? String(format: "Snapping let go %.1f s after leaving",
+                                     Date().timeIntervalSince(leftAt))
+                            : "Snapping kept; back on screen before it had its turn",
                         battery: nil, important: true)
                 }
             }

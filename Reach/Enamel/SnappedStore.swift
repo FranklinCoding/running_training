@@ -27,7 +27,10 @@ final class SnappedStore: @unchecked Sendable {
     /// Raised to 6 when riding stopped counting. Every walk is matched
     /// again from the stored fixes, so a street that was only ever driven
     /// goes dark while a street also walked stays lit.
-    static let rulesVersion = 6
+    /// 7: the subway. A phone that already ran the judge without it has
+    /// stations drawn as circles of street, and those are in the saved
+    /// file, so the file goes and every walk is matched again.
+    static let rulesVersion = 7
 
     /// How long after its last fix a walk counts as over.
     ///

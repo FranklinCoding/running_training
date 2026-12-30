@@ -58,11 +58,26 @@ actor SnapEngine {
     /// run and written once when somebody leaves the app.
     private static let gate = NSLock()
     nonisolated(unsafe) private static var standingDown = false
+    /// Which departure we are on. The release that a departure asks for may
+    /// arrive long after it, because it has to wait its turn at the actor,
+    /// and by then somebody may have come back and be looking at the map.
+    /// Counting the departures is how a late release recognises that it is
+    /// answering a question nobody is asking any more.
+    nonisolated(unsafe) private static var exits = 0
 
-    /// Tells whatever is running to stop. Returns immediately.
-    nonisolated static func standDown() { gate.withLock { standingDown = true } }
+    /// Tells whatever is running to stop. Returns immediately, and returns
+    /// which departure this is, to be handed back to `release(onExit:)`.
+    @discardableResult
+    nonisolated static func standDown() -> Int {
+        gate.withLock { standingDown = true; exits &+= 1; return exits }
+    }
+    /// The app is back on screen. Only this clears the flag: a run that was
+    /// already queued when somebody left must not clear it by starting.
+    nonisolated static func cameBack() { gate.withLock { standingDown = false } }
     nonisolated static var isStandingDown: Bool { gate.withLock { standingDown } }
-    private nonisolated static func carryOn() { gate.withLock { standingDown = false } }
+    nonisolated static func stillAway(onExit exit: Int) -> Bool {
+        gate.withLock { standingDown && exits == exit }
+    }
 
     /// Asks for a stretch of already-settled time to be judged again.
     ///
@@ -156,7 +171,6 @@ actor SnapEngine {
                  guessed: @Sendable () async -> [MapMatcher.Run] = { [] },
                  now: Date = Date()) async -> SnappedWalking? {
         // Starting at all means the app is in front again.
-        Self.carryOn()
         guard let network = CityNetwork.load() else { return nil }
         // Which generation of the engine this run belongs to. Reading the
         // record and the fixes happens on the main actor, and an actor
@@ -320,6 +334,24 @@ actor SnapEngine {
     /// Counted up on every release, so a run that is already under way
     /// can tell that it is now working for nobody.
     private var releases = 0
+
+    /// Release, but only if the departure that asked for it is still the
+    /// current one and nobody has come back.
+    ///
+    /// The check has to happen here rather than before the call, because
+    /// the wait is the whole problem: this may sit behind a match for ten
+    /// seconds, and ten seconds is long enough to leave, return, and have
+    /// the map drawn again. Tearing it down then would blank the map of
+    /// somebody who is looking at it.
+    @discardableResult
+    func release(onExit exit: Int) -> Bool {
+        guard Self.stillAway(onExit: exit) else {
+            Self.log.notice("late release ignored; back on screen")
+            return false
+        }
+        release()
+        return true
+    }
 
     func release(keepingNetwork: Bool = false) {
         releases &+= 1
