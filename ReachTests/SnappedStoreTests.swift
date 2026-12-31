@@ -413,6 +413,41 @@ final class LettingGoTests: XCTestCase {
     /// actor. The app can go to the background in either gap, so the run
     /// has to check that it still belongs to anybody before it keeps what
     /// it built — or the memory the release gave back comes straight back.
+    /// Leaving the app must not leave the street network behind.
+    ///
+    /// A run that started while somebody was looking at the map and
+    /// finished after they had gone took the "dataset changed" branch,
+    /// which kept the network on purpose — right for a test-mode swap
+    /// under a live map, wrong on the way out. Measured: a hundred
+    /// megabytes two minutes after leaving, with forty-three of them a
+    /// city nobody was drawing.
+    func testLeavingDoesNotKeepTheStreetNetwork() throws {
+        let engine = try source("Reach/Enamel/SnapEngine.swift")
+        XCTAssertTrue(engine.contains("release(keepingNetwork: !Self.isStandingDown)"),
+                      "the network is kept only while the app is still on screen")
+        XCTAssertFalse(engine.contains("release(keepingNetwork: true)"),
+                       "nothing may keep it unconditionally")
+    }
+
+    /// A relaunch in the background must not read a year of hexagons.
+    func testTheStoredHexagonsAreNotReadAtLaunch() throws {
+        let services = try source("Reach/App/AppServices.swift")
+        XCTAssertFalse(services.contains("CoverageModel(cells:"),
+                       "AppServices must not read the cells to build the overlay")
+        XCTAssertTrue(services.contains("CoverageModel(read:"),
+                      "it hands over a way to read them instead")
+        let app = try source("Reach/Enamel/EnamelApp.swift")
+        XCTAssertTrue(app.contains("coverage.ready()"),
+                      "and something on screen asks for them")
+        // The one that matters: the ask has to sit behind the guard that
+        // keeps this work out of a background relaunch.
+        let guardAt = try XCTUnwrap(
+            app.range(of: "guard scenePhase != .background else { return }")).lowerBound
+        let readyAt = try XCTUnwrap(app.range(of: "coverage.ready()")).lowerBound
+        XCTAssertLessThan(guardAt, readyAt,
+                          "the hexagons are read after the background guard, not before")
+    }
+
     func testASnapThatOutlivesItsReleaseKeepsNothing() throws {
         let engine = try source("Reach/Enamel/SnapEngine.swift")
         XCTAssertTrue(engine.contains("let generation = releases"),
@@ -424,7 +459,10 @@ final class LettingGoTests: XCTestCase {
         // generation before doing that would count itself out on its own
         // tidying up and never show anything — a blank map on every cold
         // launch, which is exactly what it did the first time.
-        let swap = try XCTUnwrap(engine.range(of: "release(keepingNetwork: true)")).lowerBound
+        // `keepingNetwork` is no longer always true — a swap that happens
+        // because the app was left must let the street network go — so
+        // this looks for the call rather than one spelling of it.
+        let swap = try XCTUnwrap(engine.range(of: "release(keepingNetwork:")).lowerBound
         let noted = try XCTUnwrap(engine.range(of: "let generation = releases")).lowerBound
         XCTAssertLessThan(swap, noted,
                           "the generation must be noted after the dataset swap, not before")

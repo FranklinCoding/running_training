@@ -232,12 +232,31 @@ public struct TravelJudge: Sendable {
         public var travel: Travel
         public var start: Double
         public var end: Double
+        /// Which rule decided this, in words.
+        ///
+        /// Carried so that the judging can be read back rather than
+        /// guessed at. Fourteen rules run over a day in a fixed order,
+        /// each able to overturn the last, and when the answer on the map
+        /// is wrong the useful question is not what it decided but which
+        /// rule decided it.
+        public var because: String = ""
         public var seconds: Double { max(0, end - start) }
 
-        public init(travel: Travel, start: Double, end: Double) {
+        public init(travel: Travel, start: Double, end: Double,
+                    because: String = "") {
             self.travel = travel
             self.start = start
             self.end = end
+            self.because = because
+        }
+
+        /// Equality is the verdict and the times. The wording is an
+        /// explanation of a decision, not part of it, and two stretches
+        /// that say the same thing about the same minutes are the same
+        /// however they came to it.
+        public static func == (one: Stretch, other: Stretch) -> Bool {
+            one.travel == other.travel && one.start == other.start
+                && one.end == other.end
         }
     }
 
@@ -269,7 +288,9 @@ public struct TravelJudge: Sendable {
                 guard index == sorted.count - 1, let lastFix, lastFix > spell.start else { continue }
                 end = lastFix
             }
-            ordered.append(Stretch(travel: travel(of: spell.kind), start: spell.start, end: end))
+            ordered.append(Stretch(travel: travel(of: spell.kind), start: spell.start,
+                                   end: end,
+                                   because: "Core Motion said \(spell.kind)"))
         }
         // An unfinished spell cannot reach past one that starts after it.
         for index in ordered.indices.dropLast() where ordered[index].end > ordered[index + 1].start {
@@ -335,6 +356,7 @@ public struct TravelJudge: Sendable {
                   result[index - 1].travel == .riding,
                   result[index + 1].travel == .riding else { continue }
             result[index].travel = .riding
+            result[index].because = "a stop short enough to be traffic, inside a ride"
         }
         return result
     }
@@ -373,6 +395,10 @@ public struct TravelJudge: Sendable {
                     || keptWalking(result[index], samples: samples, steps: steps)
             else { continue }
             result[index].travel = .onFoot
+            result[index].because = stayedPut(result[index], samples: samples)
+                ? "a pause in a walk, and the fixes say nobody moved"
+                : "Core Motion would not name it, but the fixes kept coming "
+                    + "at a walking pace"
         }
         return result
     }
@@ -603,7 +629,9 @@ public struct TravelJudge: Sendable {
                 // to come out as one ride lasting the whole silence, and it
                 // took the walk at the far end of it with it.
                 if until - began >= configuration.sustainedFor {
-                    fast.append(Stretch(travel: .riding, start: began, end: until))
+                    fast.append(Stretch(travel: .riding, start: began, end: until,
+                                        because: "held above "
+                                            + "\(Int(bar)) m/s for long enough"))
                 }
                 runStart = nil
                 lastFast = nil
@@ -611,7 +639,8 @@ public struct TravelJudge: Sendable {
         }
         if let began = runStart, let until = lastFast,
            until - began >= configuration.sustainedFor {
-            fast.append(Stretch(travel: .riding, start: began, end: until))
+            fast.append(Stretch(travel: .riding, start: began, end: until,
+                                because: "held above \(Int(bar)) m/s for long enough"))
         }
         return fast
     }
@@ -705,14 +734,22 @@ public struct TravelJudge: Sendable {
                 // the walk either side of it stays a walk.
                 for hop in chain where hop.conclusive {
                     rides.append(Stretch(travel: .riding, start: hop.from.timestamp,
-                                         end: hop.to.timestamp))
+                                         end: hop.to.timestamp,
+                                         because: "one move nobody could have made on "
+                                            + "foot, in a stretch that is otherwise "
+                                            + "walking: a bad fix"))
                 }
                 continue
             case .yes:
                 break
             }
             var ride = Stretch(travel: .riding, start: head.from.timestamp,
-                               end: tail.to.timestamp)
+                               end: tail.to.timestamp,
+                               because: chain.count == 1
+                                ? "the fixes stopped and picked up again somewhere "
+                                    + "nobody could have walked to in the time"
+                                : "\(chain.count) silences in a row, covering ground "
+                                    + "at a pace nobody holds on foot")
             // The platform belongs to the ride. On an elevated line the
             // fixes keep coming while somebody stands waiting, and left out
             // of the ride that wait is a walk that went nowhere, drawn as a
@@ -944,13 +981,17 @@ public struct TravelJudge: Sendable {
                 else { continue }
                 guard wentSomewhere(from: from, to: to, samples: samples) else { continue }
                 if from > at {
-                    result.append(Stretch(travel: .riding, start: at, end: from))
+                    result.append(Stretch(travel: .riding, start: at, end: from,
+                                          because: stretch.because))
                 }
-                result.append(Stretch(travel: .onFoot, start: from, end: to))
+                result.append(Stretch(travel: .onFoot, start: from, end: to,
+                                      because: "the pedometer counted steps at a "
+                                        + "walking cadence inside a ride"))
                 at = to
             }
             if at < stretch.end {
-                result.append(Stretch(travel: .riding, start: at, end: stretch.end))
+                result.append(Stretch(travel: .riding, start: at, end: stretch.end,
+                                      because: stretch.because))
             }
         }
         return result
@@ -1068,11 +1109,18 @@ public struct TravelJudge: Sendable {
         let finish = last.timestamp
         for ride in rides where ride.end > at {
             let from = max(ride.start, at)
-            if from > at { result.append(Stretch(travel: .unclear, start: at, end: from)) }
-            result.append(Stretch(travel: .riding, start: from, end: min(ride.end, finish)))
+            if from > at {
+                result.append(Stretch(travel: .unclear, start: at, end: from,
+                                      because: "nothing claimed this time"))
+            }
+            result.append(Stretch(travel: .riding, start: from, end: min(ride.end, finish),
+                                  because: ride.because))
             at = min(ride.end, finish)
         }
-        if at < finish { result.append(Stretch(travel: .unclear, start: at, end: finish)) }
+        if at < finish {
+            result.append(Stretch(travel: .unclear, start: at, end: finish,
+                                  because: "nothing claimed this time"))
+        }
 
         // Before anything else is marked: the parts of a ride the pedometer
         // says were walked, handed back.
@@ -1112,6 +1160,8 @@ public struct TravelJudge: Sendable {
             let rideAfter = index + 1 < result.count && result[index + 1].travel == .riding
             guard rideBefore || rideAfter else { return stretch }
             stretch.travel = .riding
+            stretch.because = "a few seconds of not knowing against a ride, "
+                + "which belong to the ride"
             return stretch
         }
 
@@ -1122,6 +1172,8 @@ public struct TravelJudge: Sendable {
             guard !anyoneAsked else { return stretch }
             var known = stretch
             known.travel = .onFoot
+            known.because = "Core Motion was never asked about this time, and "
+                + "speed ruled out a ride"
             return known
         }
         // And last: a short group of fixes against a ride, which only
@@ -1168,6 +1220,8 @@ public struct TravelJudge: Sendable {
             }
             guard !movedOnFoot(result[index], samples: usable, steps: steps) else { continue }
             result[index].travel = .unclear
+            result[index].because = "a short group of fixes against a ride, with "
+                + "no sign that anybody was on their feet"
         }
         return result
     }
@@ -1239,13 +1293,18 @@ public struct TravelJudge: Sendable {
             for piece in known.sorted(by: { $0.start < $1.start })
             where piece.end > stretch.start && piece.start < stretch.end {
                 let from = max(piece.start, at)
-                if from > at { result.append(Stretch(travel: .unclear, start: at, end: from)) }
+                if from > at {
+                    result.append(Stretch(travel: .unclear, start: at, end: from,
+                                          because: stretch.because))
+                }
                 result.append(Stretch(travel: travel, start: from,
-                                      end: min(piece.end, stretch.end)))
+                                      end: min(piece.end, stretch.end),
+                                      because: piece.because))
                 at = min(piece.end, stretch.end)
             }
             if at < stretch.end {
-                result.append(Stretch(travel: .unclear, start: at, end: stretch.end))
+                result.append(Stretch(travel: .unclear, start: at, end: stretch.end,
+                                      because: stretch.because))
             }
         }
         return result

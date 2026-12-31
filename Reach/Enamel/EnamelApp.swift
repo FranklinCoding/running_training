@@ -28,6 +28,9 @@ struct EnamelApp: View {
 
     @State private var section = EnamelSection.map
     @State private var showingSettings = false
+    #if DEBUG
+    @State private var showingWhy = false
+    #endif
     /// The quiet door to the gap questions. No notification, no prompt and
     /// no badge: it waits in the page about you to be opened.
     @State private var showingFixGaps = false
@@ -98,6 +101,11 @@ struct EnamelApp: View {
                                    walkedMetres: snapped.metresWalked,
                                    close: { showingSettings = false })
             }
+            #if DEBUG
+            .sheet(isPresented: $showingWhy) {
+                NavigationStack { WhyScreen() }
+            }
+            #endif
             .sheet(isPresented: $showingFixGaps) {
                 EnamelFixGapsScreen(
                     model: FixGapsModel(gaps: gapsNow),
@@ -120,6 +128,11 @@ struct EnamelApp: View {
                 // to the background has just given back, which is the one
                 // moment the app can least afford to be holding them.
                 guard scenePhase != .background else { return }
+                // The first thing on screen is the first thing that needs
+                // the stored hexagons, and this task is the gate: it does
+                // not run in the background, so a relaunch for a location
+                // event never reaches it.
+                coverage.ready()
                 recount()
                 // Before anything slow: copy what the phone remembers
                 // about the gaps. iOS forgets after about a week, so this
@@ -169,7 +182,14 @@ struct EnamelApp: View {
                 // what the kept evidence says about each gap. The snapping
                 // engine does the part that needs the street network,
                 // because it is the only thing that should ever hold it.
+                // Both of these reach the street network, so neither may
+                // start once the app has been left. The task is cancelled
+                // when the scene phase changes, but cancellation is only
+                // noticed where something looks for it, and the work
+                // below is a long synchronous search that does not.
+                guard !Task.isCancelled, scenePhase != .background else { return }
                 await EnamelSettingsHost.decideTheGaps()
+                guard !Task.isCancelled, scenePhase != .background else { return }
                 // And the lines of answers already given, laid out in
                 // walking order. Nothing happens once they all are.
                 await EnamelSettingsHost.relineYourAnswers(gapsNow)
@@ -205,6 +225,10 @@ struct EnamelApp: View {
                 // left", and only their return should clear it.
                 guard scenePhase == .active else { return }
                 SnapEngine.cameBack()
+                MemoryWatch.Stalls.shared.start()
+                AppServices.shared.store.log(
+                    "back", "On screen at \(MemoryWatch.said)", battery: nil,
+                    important: true)
             }
             .task(id: scenePhase == .background) {
                 guard scenePhase == .background else { return }
@@ -222,9 +246,14 @@ struct EnamelApp: View {
                 // queue behind the run it is trying to stop — which is what
                 // made leaving the app take seconds.
                 let exit = SnapEngine.standDown()
+                // The footprint goes in the line, because the question
+                // the log could never answer was how much the app was
+                // holding when iOS looked at it. A jetsam snapshot shows
+                // Reach suspended with hundreds of megabytes and no way
+                // to tell which screen left them there.
                 AppServices.shared.store.log(
-                    "left", "Left the app; letting the map go", battery: nil,
-                    important: true)
+                    "left", "Left the app at \(MemoryWatch.said); letting the map go",
+                    battery: nil, important: true)
                 clearing = Clearing(openings: [])
                 snapped = .nothing
                 shownDataset = nil
@@ -253,10 +282,31 @@ struct EnamelApp: View {
                     AppServices.shared.store.log(
                         "left",
                         letGo
-                            ? String(format: "Snapping let go %.1f s after leaving",
-                                     Date().timeIntervalSince(leftAt))
+                            ? String(format: "Snapping let go %.1f s after leaving, at %@",
+                                     Date().timeIntervalSince(leftAt), MemoryWatch.said)
                             : "Snapping kept; back on screen before it had its turn",
                         battery: nil, important: true)
+                }
+                // What it settles at. Letting go is not instant — MapKit
+                // gives its tiles back on its own schedule — so one
+                // reading at the moment of leaving says little. The later
+                // marks only arrive while something is keeping the app
+                // awake, which while recording is the location session
+                // and otherwise is iOS's few seconds of grace; a mark
+                // that is missing from the log is itself the answer.
+                Task { @MainActor in
+                    for mark in [5.0, 30.0, 120.0] {
+                        try? await Task.sleep(for: .seconds(mark - (mark == 5 ? 0 : 
+                            mark == 30 ? 5 : 30)))
+                        guard scenePhase == .background else { return }
+                        AppServices.shared.store.log(
+                            "left", String(format: "%.0f s after leaving: %@",
+                                           mark, MemoryWatch.said),
+                            battery: nil, important: true)
+                        #if DEBUG
+                        MemoryRun.mark("\(Int(mark)) s after leaving")
+                        #endif
+                    }
                 }
             }
             #if DEBUG
@@ -283,6 +333,19 @@ struct EnamelApp: View {
                         chosenBorough = named
                     }
                 case "settings": showingSettings = true
+                case "memory":
+                    // Debug only: walks the app through the points memory
+                    // is worth measuring at and prints each one.
+                    MemoryWatch.Stalls.shared.start()
+                    MemoryRun.mark("launched")
+                    Task { @MainActor in
+                        await MemoryRun.run { showingFixGaps = true }
+                    }
+                case "why":
+                    // Straight to the "Why?" screen, so it can be
+                    // photographed without tapping down three levels of a
+                    // Form on a simulator. Debug only, like the screen.
+                    showingWhy = true
                 case "fixGaps":
                     section = .you
                     showingFixGaps = true
@@ -393,6 +456,20 @@ struct EnamelApp: View {
     @ViewBuilder
     private var content: some View {
         switch section {
+        case .map where scenePhase == .background:
+            // No map while the app is away.
+            //
+            // Clearing the overlays was not enough. MKMapView holds its
+            // own tiles, its renderers and a good deal of Metal besides,
+            // and none of that is given back while the view is still in
+            // the hierarchy — measured at seventy megabytes that survived
+            // every release the app does on the way out, and an app
+            // holding seventy megabytes it is not drawing is the one iOS
+            // closes first. Taking the view away gives it back. It is
+            // rebuilt on return from the same state as any other
+            // relaunch of the screen, which is where this screen already
+            // comes from after the app has been in the background.
+            Color.clear
         case .map:
             EnamelMapScreen(section: $section,
                             summary: summary,

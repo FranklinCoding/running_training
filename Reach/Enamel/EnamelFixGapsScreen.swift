@@ -33,7 +33,7 @@ final class FixGapsModel {
     /// could see, and the row stayed on screen with its Undo button.
     var revision = 0
 
-    private let gaps: GapKeeper
+    let gaps: GapKeeper
 
     init(gaps: GapKeeper) {
         self.gaps = gaps
@@ -351,8 +351,17 @@ struct FixOneWalkView: View {
     @State private var snapping = false
     @Environment(\.dismiss) private var dismiss
 
+    /// The gaps of this walk that are still waiting on an answer.
+    ///
+    /// Worked out once, when the screen opens, and not again while it is
+    /// open: answering one has to leave the others where they are, or the
+    /// list would shuffle under the counter as you work down it. Coming
+    /// back to a walk you half answered starts at the first gap you have
+    /// not reached yet, instead of making you walk past the ones you have.
+    @State private var asking: [GapKeeper.Question] = []
+
     private var question: GapKeeper.Question? {
-        at < walk.questions.count ? walk.questions[at] : nil
+        at < asking.count ? asking[at] : nil
     }
 
     var body: some View {
@@ -372,12 +381,16 @@ struct FixOneWalkView: View {
             }
         }
         .background(palette.canvas)
+        .task {
+            guard asking.isEmpty else { return }
+            asking = Self.stillToAsk(of: walk, open: model.gaps.openQuestions())
+        }
         #if DEBUG
         // Debug only: so a picture can be taken of the drawing step without
         // a Simulator to tap in.
         .task {
             guard UserDefaults.standard.bool(forKey: "openDrawing"),
-                  let question = walk.questions.first else { return }
+                  let question = asking.first ?? walk.questions.first else { return }
             try? await Task.sleep(for: .seconds(1))
             startDrawing(question)
         }
@@ -386,8 +399,18 @@ struct FixOneWalkView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    /// The gaps of a walk that have not been answered yet.
+    ///
+    /// All of them if every one has been answered, so that arriving at a
+    /// finished walk shows the walk rather than an empty screen.
+    static func stillToAsk(of walk: GapKeeper.Walk,
+                           open: Set<String>) -> [GapKeeper.Question] {
+        let waiting = walk.questions.filter { open.contains($0.id) }
+        return waiting.isEmpty ? walk.questions : waiting
+    }
+
     private var counter: some View {
-        Text("GAP \(at + 1) OF \(walk.questions.count)")
+        Text("GAP \(at + 1) OF \(asking.count)")
             .font(ReachFont.label(direction, size: 11))
             .tracking(2.0)
             .foregroundStyle(palette.inkDim)
@@ -456,9 +479,20 @@ struct FixOneWalkView: View {
                     .foregroundStyle(palette.inkDim)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("No route to suggest here.")
-                    .font(ReachFont.body(14))
-                    .foregroundStyle(palette.ink)
+                if offer?.mayDraw == false {
+                    Text("Reach thinks this was a ride.")
+                        .font(ReachFont.body(14))
+                        .foregroundStyle(palette.support)
+                    Text("No route is suggested across a ride, but you can "
+                         + "still draw one if you walked it.")
+                        .font(ReachFont.body(12))
+                        .foregroundStyle(palette.inkDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("No route to suggest here.")
+                        .font(ReachFont.body(14))
+                        .foregroundStyle(palette.ink)
+                }
                 Text(offer?.reason ?? "nothing was kept about this time")
                     .font(ReachFont.body(12))
                     .foregroundStyle(palette.inkDim)
@@ -491,9 +525,13 @@ struct FixOneWalkView: View {
                     signButton("ANOTHER ROUTE") { model.showAnother(question) }
                 }
             }
-            if offer?.mayDraw ?? true {
-                signButton("DRAW IT MYSELF") { startDrawing(question) }
-            }
+            // Always offered, even where Reach believes this was a ride.
+            // It is still only a belief, and the person was there: a gap
+            // the judge reads as a train is sometimes the walk home from
+            // the station with the phone in a pocket. What Reach will not
+            // do is *suggest* a route across a ride, because a suggestion
+            // it got wrong is one tap from being on the map.
+            signButton("DRAW IT MYSELF") { startDrawing(question) }
             HStack(spacing: 8) {
                 signButton("NO") {
                     model.no(question)
@@ -530,6 +568,13 @@ struct FixOneWalkView: View {
                 .disabled(taps.isEmpty || snapping)
                 .opacity(taps.isEmpty ? 0.45 : 1)
                 signButton("START AGAIN") {
+                    // The search in progress is cancelled with the taps.
+                    // Without this the line came back: a snap still
+                    // running answers with a route through corners that
+                    // have just been cleared, and it lands a moment after
+                    // the screen goes blank.
+                    snapNumber += 1
+                    snapping = false
                     taps = []
                     drawn = nil
                 }
@@ -594,6 +639,10 @@ struct FixOneWalkView: View {
     }
 
     private func stopDrawing() {
+        // Cancels the search as well as the taps, so a snap still running
+        // cannot hand back a line after the drawing has been put away.
+        snapNumber += 1
+        snapping = false
         drawing = false
         streets = []
         taps = []

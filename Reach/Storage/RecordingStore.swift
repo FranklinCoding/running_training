@@ -69,6 +69,22 @@ final class RecordingStore {
     /// safe on disk. This asks for the hour or so either side of one gap
     /// instead of a week of everything, so a question about last month
     /// costs the same as a question about this morning.
+    /// The day of the newest fix on record, if there is one.
+    ///
+    /// One row read, newest first, rather than a scan: a year of
+    /// recording is tens of thousands of batches and this is asked on the
+    /// way into a screen.
+    func lastRecordedDay() -> Date? {
+        if let newest = pending.map(\.timestamp).max() {
+            return Calendar.current.startOfDay(for: Date(timeIntervalSince1970: newest))
+        }
+        var descriptor = FetchDescriptor<PointBatch>(
+            sortBy: [SortDescriptor(\.end, order: .reverse)])
+        descriptor.fetchLimit = 1
+        guard let last = (try? context.fetch(descriptor))?.first else { return nil }
+        return Calendar.current.startOfDay(for: last.end)
+    }
+
     func payloads(from: Date, to: Date) -> (stored: [Data], unsaved: [LocationSample]) {
         let descriptor = FetchDescriptor<PointBatch>(
             predicate: #Predicate { $0.end >= from && $0.start <= to },

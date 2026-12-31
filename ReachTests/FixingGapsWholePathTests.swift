@@ -182,6 +182,37 @@ final class FixingGapsWholePathTests: XCTestCase {
         XCTAssertTrue(offers[0].mayDraw, "a walked gap may always be drawn by hand")
     }
 
+    // MARK: Coming back to a walk you half answered
+
+    /// Reopening a walk shows the gaps still waiting, not the ones done.
+    @MainActor
+    func testAPartlyAnsweredWalkOnlyAsksWhatIsLeft() throws {
+        let questions = (1...4).map { number in
+            GapKeeper.Question(
+                id: "gap-\(number)",
+                start: Date(timeIntervalSince1970: Double(number) * 600),
+                end: Date(timeIntervalSince1970: Double(number) * 600 + 200),
+                gap: Gap(before: LocationSample(timestamp: 0, latitude: 40.68,
+                                                longitude: -73.97,
+                                                horizontalAccuracy: 10, speed: -1, course: -1),
+                         after: LocationSample(timestamp: 200, latitude: 40.681,
+                                               longitude: -73.971,
+                                               horizontalAccuracy: 10, speed: -1, course: -1)),
+                witness: GapWitness(start: 0, end: 200), from: GeoCoordinate(latitude: 40.68, longitude: -73.97),
+                to: GeoCoordinate(latitude: 40.681, longitude: -73.971))
+        }
+        let walk = GapKeeper.Walk(questions: questions)
+
+        let left = FixOneWalkView.stillToAsk(of: walk, open: ["gap-2", "gap-4"])
+        XCTAssertEqual(left.map { $0.id }, ["gap-2", "gap-4"],
+                       "the two already answered are not asked again")
+
+        // And a walk with nothing left shows its gaps rather than an empty
+        // screen, so arriving at a finished walk still shows the walk.
+        let done = FixOneWalkView.stillToAsk(of: walk, open: [])
+        XCTAssertEqual(done.count, 4)
+    }
+
     /// An old gap with a ride in it is still refused a walking route.
     ///
     /// The half of the first item that is easy to lose. Reading an old gap
@@ -216,8 +247,14 @@ final class FixingGapsWholePathTests: XCTestCase {
             rides: rides).first)
         XCTAssertTrue(offer.routes.isEmpty,
                       "no walking route may be offered across a ride")
+        // `mayDraw` is false, and that now decides what is *said* rather
+        // than what is allowed: the screen reads "Reach thinks this was a
+        // ride" and still offers to draw it. A gap the judge reads as a
+        // train is sometimes the walk home from the station, and the
+        // person was there. What stays refused is the suggestion, because
+        // a suggestion Reach got wrong is one tap from being on the map.
         XCTAssertFalse(offer.mayDraw,
-                       "and it may not be drawn by hand either")
+                       "the screen has to be told this looked like a ride")
     }
 
     /// A gap of today's is asked about too, which is the control for the

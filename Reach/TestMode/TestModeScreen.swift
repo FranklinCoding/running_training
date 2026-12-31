@@ -47,6 +47,18 @@ struct TestModeScreen: View {
 
             Section {
                 NavigationLink {
+                    WhyScreen()
+                } label: {
+                    Label("Why?", systemImage: "questionmark.circle")
+                }
+            } footer: {
+                Text("Pick a day of the real recording and see each stretch as "
+                     + "walking, a ride or unclear, with the rule that decided it. "
+                     + "Reads only; nothing leaves the phone.")
+            }
+
+            Section {
+                NavigationLink {
                     DesignPreviewScreen()
                 } label: {
                     Label("Design directions", systemImage: "paintpalette")

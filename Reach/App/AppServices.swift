@@ -36,7 +36,10 @@ final class AppServices {
         store = RecordingStore(context: container.mainContext)
         gaps = GapKeeper(store: store)
         activity = ActivityHistory(store: store)
-        coverage = CoverageModel(cells: store.allCells())
+        // Not read here. See `CoverageModel.ready()`: a background
+        // relaunch has no map to draw and must not pay for one.
+        let cellStore = store
+        coverage = CoverageModel(read: { cellStore.allCells() })
         permissions = Permissions()
         recorder = LocationRecorder(store: store, coverage: coverage)
         recorder.history = activity

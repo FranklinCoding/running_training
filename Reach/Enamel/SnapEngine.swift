@@ -319,7 +319,18 @@ actor SnapEngine {
         // must give its own work away too, rather than quietly reloading
         // the street map and the cache into an app that is meant to be
         // holding neither.
-        if dataset != self.dataset { release(keepingNetwork: true) }
+        // Keeping the street network is right when the dataset was
+        // swapped under a map somebody is looking at: the next run needs
+        // it back immediately. It is wrong when the dataset changed
+        // because the app was left, and that is the same branch — so a
+        // run that started before somebody left, and reached here after,
+        // released everything *except* the forty-three megabytes of city
+        // it had just mapped, and the app sat in the background holding
+        // it. Measured: a hundred megabytes two minutes after leaving,
+        // where letting go properly leaves thirty.
+        if dataset != self.dataset {
+            release(keepingNetwork: !Self.isStandingDown)
+        }
         // Noted after that, not before: swapping datasets is a release
         // too, and a run that counted itself out because of its own
         // tidying up would never show anything at all.
