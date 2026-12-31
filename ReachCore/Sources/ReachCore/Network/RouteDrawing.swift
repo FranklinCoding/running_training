@@ -15,6 +15,22 @@ public struct DrawnRoute: Sendable, Equatable {
     }
 }
 
+/// What came of trying to turn a row of taps into a route.
+///
+/// A reason rather than a silence. Each of these needs saying in different
+/// words on the screen, and until there was something to say them from,
+/// every one of them looked to the person tapping like nothing happening.
+public enum DrawnOutcome: Sendable {
+    /// A route, with how many taps along the way landed on nothing.
+    case line(DrawnRoute, missed: Int)
+    /// Taps that found no street near them, and not enough that did.
+    case missedTheStreets(Int)
+    /// Two corners with no walkable way between them.
+    case doesNotJoinUp
+    /// Fewer than two corners so far.
+    case needsMoreTaps
+}
+
 extension RouteGuesser {
     /// How far from a tap a street may be and still be the street meant.
     ///
@@ -38,12 +54,29 @@ extension RouteGuesser {
     /// this must not produce: the whole point of snapping is that what
     /// gets counted is street somebody could have walked.
     public func draw(through taps: [GeoCoordinate]) -> DrawnRoute? {
+        guard case .line(let drawn, _) = drawing(through: taps) else { return nil }
+        return drawn
+    }
+
+    /// The same, with a reason when there is no line.
+    ///
+    /// Nil told the screen nothing, so a tap on a park and two corners with
+    /// no walkable way between them produced the same silence, and somebody
+    /// tapping carefully on a river had no way of knowing why nothing
+    /// happened. Each of these is something to say out loud.
+    public func drawing(through taps: [GeoCoordinate]) -> DrawnOutcome {
         var anchors: [(node: Int32, place: GeoCoordinate)] = []
+        var missed = 0
         for tap in taps {
-            guard let found = nearestJunction(to: tap) else { continue }
+            guard let found = nearestJunction(to: tap) else {
+                missed += 1
+                continue
+            }
             if anchors.last?.node != found.node { anchors.append(found) }
         }
-        guard anchors.count >= 2 else { return nil }
+        guard anchors.count >= 2 else {
+            return missed > 0 ? .missedTheStreets(missed) : .needsMoreTaps
+        }
 
         var route: [Int32] = []
         for (from, to) in zip(anchors, anchors.dropFirst()) {
@@ -52,18 +85,19 @@ extension RouteGuesser {
             // the finger having wandered off, not a detour.
             let crow = Geo.distance(from.place, to.place)
             guard let leg = shortest(from: from.node, to: to.node,
-                                     ceiling: max(400, crow * 4)) else { return nil }
+                                     ceiling: max(400, crow * 4)) else {
+                return .doesNotJoinUp
+            }
             for edge in leg where route.last != edge { route.append(edge) }
         }
-        guard !route.isEmpty else { return nil }
+        guard !route.isEmpty else { return .needsMoreTaps }
 
-        var shape: [GeoCoordinate] = []
-        for edge in route {
-            for point in network.points(of: edge) where shape.last != point {
-                shape.append(point)
-            }
-        }
-        return DrawnRoute(route: route, shape: shape, metres: length(of: route))
+        // In the direction the finger went, not the direction the streets
+        // were surveyed in. Appended raw, every other block came out back
+        // to front and the line zigzagged down the avenue.
+        let shape = network.shape(of: route, startingNear: anchors.first?.place)
+        return .line(DrawnRoute(route: route, shape: shape, metres: length(of: route)),
+                     missed: missed)
     }
 
     /// Whole streets rather than parts of them: a route somebody drew was

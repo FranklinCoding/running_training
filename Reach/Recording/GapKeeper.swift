@@ -259,7 +259,7 @@ final class GapKeeper {
     // MARK: Asking you about the gaps
 
     /// One gap, with whatever there is to say about it.
-    struct Question: Identifiable {
+    struct Question: Identifiable, Sendable {
         var id: String
         var start: Date
         var end: Date
@@ -276,7 +276,7 @@ final class GapKeeper {
     /// not four. Gaps are of the same walk when there is no more than an
     /// hour between the end of one and the start of the next, which is the
     /// same rest a walk is allowed elsewhere.
-    struct Walk: Identifiable {
+    struct Walk: Identifiable, Sendable {
         var id: String { questions.first?.id ?? "none" }
         var questions: [Question]
         var start: Date { questions.first?.start ?? .distantPast }
@@ -284,31 +284,205 @@ final class GapKeeper {
     }
 
     /// Longest break between two gaps that still makes them one walk.
-    static let sameWalkWithin: TimeInterval = 3_600
+    nonisolated static let sameWalkWithin: TimeInterval = 3_600
+
+    /// How much recorded time either side of a gap is read back with it.
+    ///
+    /// Enough for the judge to see a ride that began before the gap and
+    /// ended after it, which is what rules out offering a walking route
+    /// across one. Three quarters of an hour covers any subway journey in
+    /// the city and most drives; beyond that the cost of reading it starts
+    /// to matter and the evidence stops being about this gap.
+    static let readAround: TimeInterval = 2_700
+
+    // MARK: Working the questions out away from the main thread
+
+    /// Everything a run of nearby gaps is judged from, as plain values.
+    ///
+    /// Gathered on the main actor, because that is where SwiftData lives,
+    /// and then handed over whole: the decoding of the fixes, the finding
+    /// of each gap and the judging of the rides around them all happen off
+    /// the thread that draws. Opening the screen used to decode a week of
+    /// fixes and judge the whole of it where the map is drawn, which is a
+    /// visible stall before the first question appears.
+    ///
+    /// Gaps are gathered in runs rather than one at a time because the
+    /// gaps of one walk are minutes apart and their windows are the better
+    /// part of an hour wide, so read separately they are four copies of the
+    /// same fixes, decoded four times and judged four times.
+    struct Evidence: Sendable {
+        /// One gap, and what was written down about it at the time.
+        struct Waiting: Sendable {
+            var id: String
+            var start: Double
+            var end: Double
+            var witness: GapWitness
+            var postponed: Bool = false
+            /// The route somebody already answered with, for relining it.
+            var route: [Int32] = []
+        }
+
+        /// The recorded fixes and history around a run of gaps.
+        struct Slice: Sendable {
+            var gaps: [Waiting] = []
+            var payloads: [Data] = []
+            var unsaved: [LocationSample] = []
+            var spells: [GapWitness.Spell] = []
+            var steps: [TravelJudge.Steps] = []
+        }
+
+        var slices: [Slice] = []
+        var isEmpty: Bool { slices.allSatisfy { $0.gaps.isEmpty } }
+        var count: Int { slices.reduce(0) { $0 + $1.gaps.count } }
+    }
+
+    /// The evidence for the gaps still waiting on an answer.
+    ///
+    /// Every one of them, however old. The questions used to be built by
+    /// re-finding the gaps in the last six and a half days of fixes, so a
+    /// gap that aged past the week Core Motion remembers simply disappeared
+    /// from the screen — even though the record and the fixes either side
+    /// of it were both still on disk, and the record is the only copy of
+    /// the evidence there will ever be. Now each record is read back on its
+    /// own terms, out of the hour or so around it.
+    func evidenceForQuestions() -> Evidence {
+        evidence(for: existing().filter { $0.isWaitingOnYou })
+    }
+
+    /// The evidence for answers already given, so their lines can be laid
+    /// out again without asking about them a second time.
+    func evidenceForRelining() -> Evidence {
+        evidence(for: existing().filter { $0.isYours && !$0.chosenRoute.isEmpty })
+    }
+
+    private func evidence(for records: [GapRecord]) -> Evidence {
+        let ordered = records.sorted { $0.start < $1.start }
+        var runs: [[GapRecord]] = []
+        for record in ordered {
+            if let last = runs.last?.last,
+               record.start.timeIntervalSince(last.end) <= Self.readAround {
+                runs[runs.count - 1].append(record)
+            } else {
+                runs.append([record])
+            }
+        }
+
+        var slices: [Evidence.Slice] = []
+        for run in runs {
+            guard let first = run.first, let last = run.max(by: { $0.end < $1.end })
+            else { continue }
+            let from = first.start.addingTimeInterval(-Self.readAround)
+            let to = last.end.addingTimeInterval(Self.readAround)
+            let (payloads, unsaved) = store.payloads(from: from, to: to)
+            guard !payloads.isEmpty || !unsaved.isEmpty else { continue }
+            let gaps = run.compactMap { record -> Evidence.Waiting? in
+                guard let reading = record.reading() else { return nil }
+                return Evidence.Waiting(id: record.id,
+                                        start: record.start.timeIntervalSince1970,
+                                        end: record.end.timeIntervalSince1970,
+                                        witness: reading,
+                                        postponed: record.postponedAt != nil,
+                                        route: record.chosenRoute)
+            }
+            guard !gaps.isEmpty else { continue }
+            slices.append(Evidence.Slice(gaps: gaps, payloads: payloads, unsaved: unsaved,
+                                         spells: history?.spells(from: from, to: to) ?? [],
+                                         steps: history?.steps(from: from, to: to) ?? []))
+        }
+        return Evidence(slices: slices)
+    }
+
+    /// The questions, and the rides that must not be offered a route
+    /// across, worked out from the evidence. Pure, and nowhere near the
+    /// main actor.
+    nonisolated static func askable(from evidence: Evidence)
+        -> (walks: [Walk], rides: [TravelJudge.Stretch]) {
+        var questions: [Question] = []
+        var postponed = Set<String>()
+        var rides: [TravelJudge.Stretch] = []
+        for slice in evidence.slices {
+            let samples = fixes(in: slice)
+            guard !samples.isEmpty else { continue }
+            // The rides around these gaps, read from their own fixes. Core
+            // Motion alone cannot rule a train out — underground it reports
+            // stationary or walking — so the judge is asked, and it is
+            // given the step counts as well, which is what lets it find
+            // the same rides the map found.
+            rides += TravelJudge()
+                .judge(samples, spells: slice.spells, steps: slice.steps)
+                .filter { $0.travel == .riding }
+            for waiting in slice.gaps {
+                guard let ends = endsOfGap(waiting, in: samples) else { continue }
+                let gap = Gap(before: ends.before, after: ends.after)
+                if waiting.postponed { postponed.insert(waiting.id) }
+                questions.append(Question(
+                    id: waiting.id,
+                    start: Date(timeIntervalSince1970: waiting.start),
+                    end: Date(timeIntervalSince1970: waiting.end),
+                    gap: gap, witness: waiting.witness,
+                    from: gap.before.coordinate, to: gap.after.coordinate))
+            }
+        }
+        // Postponed ones go last: saying "not now" should move a question
+        // out of the way, not delete it.
+        let waiting = questions.filter { !postponed.contains($0.id) }
+        let later = questions.filter { postponed.contains($0.id) }
+        rides.sort { $0.start < $1.start }
+        return (group(waiting) + group(later), rides)
+    }
+
+    /// The stored route of each answer, with where its walk began, for
+    /// laying the line out again in walking order.
+    nonisolated static func answeredRoutes(from evidence: Evidence)
+        -> [(id: String, route: [Int32], from: GeoCoordinate)] {
+        var found: [(String, [Int32], GeoCoordinate)] = []
+        for slice in evidence.slices {
+            let samples = fixes(in: slice)
+            for waiting in slice.gaps where !waiting.route.isEmpty {
+                guard let ends = endsOfGap(waiting, in: samples) else { continue }
+                found.append((waiting.id, waiting.route, ends.before.coordinate))
+            }
+        }
+        return found
+    }
+
+    private nonisolated static func fixes(in slice: Evidence.Slice) -> [LocationSample] {
+        var samples: [LocationSample] = []
+        for payload in slice.payloads {
+            samples.append(contentsOf: (try? PointCodec.decode(payload)) ?? [])
+        }
+        samples.append(contentsOf: slice.unsaved)
+        return samples.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    /// The last fix before a gap and the first one after it.
+    ///
+    /// Both have to be close to the times written down, or this is not the
+    /// gap the record is about: fixes get thinned out and a batch can be
+    /// missing, and bracketing a two-minute silence with fixes an hour
+    /// apart would put a question on the screen about a journey nobody
+    /// made.
+    private nonisolated static func endsOfGap(_ waiting: Evidence.Waiting,
+                                              in samples: [LocationSample])
+        -> (before: LocationSample, after: LocationSample)? {
+        guard let before = samples.last(where: { $0.timestamp <= waiting.start + 1 }),
+              let after = samples.first(where: { $0.timestamp >= waiting.end - 1 }),
+              abs(before.timestamp - waiting.start) <= 120,
+              abs(after.timestamp - waiting.end) <= 120,
+              after.timestamp > before.timestamp else { return nil }
+        return (before, after)
+    }
 
     /// The gaps still waiting on an answer, grouped by walk, oldest first.
     ///
-    /// Postponed ones go last: saying "not now" should move a question out
-    /// of the way, not delete it.
+    /// On the main actor, and so only for tests and for callers with
+    /// nothing else to do: the screen goes through `evidenceForQuestions`
+    /// and `askable` so that none of this runs where the map is drawn.
     func walksToFix() -> [Walk] {
-        let samples = store.samples(since: Date(timeIntervalSinceNow: -MotionWitness.remembers))
-        let byID = Dictionary(GapFinder.gaps(in: samples, spells: spellsAround(samples))
-                                .map { ($0.id, $0) },
-                              uniquingKeysWith: { a, _ in a })
-        var questions: [Question] = []
-        for record in existing() where record.isWaitingOnYou {
-            guard let gap = byID[record.id], let reading = record.reading() else { continue }
-            questions.append(Question(id: record.id, start: record.start, end: record.end,
-                                      gap: gap, witness: reading,
-                                      from: gap.before.coordinate, to: gap.after.coordinate))
-        }
-        let postponed = Set(existing().filter { $0.postponedAt != nil }.map(\.id))
-        let waiting = questions.filter { !postponed.contains($0.id) }
-        let later = questions.filter { postponed.contains($0.id) }
-        return group(waiting) + group(later)
+        Self.askable(from: evidenceForQuestions()).walks
     }
 
-    private func group(_ questions: [Question]) -> [Walk] {
+    private nonisolated static func group(_ questions: [Question]) -> [Walk] {
         var walks: [Walk] = []
         for question in questions.sorted(by: { $0.start < $1.start }) {
             if var last = walks.last,
@@ -373,6 +547,56 @@ final class GapKeeper {
     func yourAnswers() -> [GapRecord] {
         existing().filter { $0.isYours }.sorted { ($0.confirmedAt ?? .distantPast)
             > ($1.confirmedAt ?? .distantPast) }
+    }
+
+    /// The gaps still waiting on an answer, by name.
+    ///
+    /// Cheap, and nothing like `walksToFix`: it reads the records and
+    /// nothing else. The screen needs it to drop a walk from the list the
+    /// moment it is answered, which must not cost a search of the street
+    /// network.
+    func openQuestions() -> Set<String> {
+        Set(existing().filter { $0.isWaitingOnYou }.map(\.id))
+    }
+
+    /// The gaps you said you did not walk, newest first.
+    ///
+    /// Kept in sight rather than silently dropped. "No" is an answer, and
+    /// an answer somebody gave by mistake has to be takeable back — the
+    /// same `undo` as a confirmed route, because dismissing is stored the
+    /// same way: the question is still there, with its evidence, and all
+    /// that changes is whether it is asked.
+    func notWalked() -> [GapRecord] {
+        existing().filter { $0.dismissed }.sorted { $0.start > $1.start }
+    }
+
+    /// Lays the lines of answers already given out again, in walking
+    /// order, leaving the answers themselves alone.
+    ///
+    /// Shapes written before routes were laid out in walking order ran up a
+    /// block, jumped back to where it started and ran up the next, so a
+    /// confirmed route was drawn as a zigzag. What was confirmed is not in
+    /// doubt and is not touched: only the line is written again.
+    func keepRelined(_ lines: [(id: String, shape: [GeoCoordinate])]) {
+        guard !lines.isEmpty else { return }
+        let byID = Dictionary(existing().map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var repaired = 0
+        for line in lines {
+            guard let record = byID[line.id], line.shape.count > 1 else { continue }
+            let was = record.drawnShape() ?? []
+            guard Self.differs(was, line.shape) else { continue }
+            record.shape = try? JSONEncoder().encode(line.shape)
+            repaired += 1
+        }
+        guard repaired > 0 else { return }
+        store.save()
+        store.log("gaps", "Drew \(repaired) of your route"
+                  + (repaired == 1 ? "" : "s") + " the right way round", battery: nil)
+    }
+
+    private static func differs(_ a: [GeoCoordinate], _ b: [GeoCoordinate]) -> Bool {
+        guard a.count == b.count else { return true }
+        return zip(a, b).contains { Geo.distance($0, $1) > 0.5 }
     }
 
     /// How much walking you have added by hand, in metres.

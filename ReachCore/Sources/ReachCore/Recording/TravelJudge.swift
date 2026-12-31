@@ -166,6 +166,29 @@ public struct TravelJudge: Sendable {
         public var walkingCadence: Double = 1.0
         /// A walk has to last this long to be worth drawing at all.
         public var shortestWalk: Double = 45
+        /// The longest a fix may be missing from a stretch that is being
+        /// read as continuous walking.
+        ///
+        /// This is what keeps a train out. Core Motion saying "unknown"
+        /// over a walk and over a subway hop look alike in the labels; what
+        /// does not look alike is the fixes. Walking, they arrive the whole
+        /// way. Underground they stop, and a silence of half a minute in
+        /// the middle of what claims to be a minute's walking means the
+        /// person was somewhere the sky is not.
+        public var fixesKeepComing: Double = 30
+        /// How long a window progress is measured over.
+        ///
+        /// Long enough that a fix's own error is small beside the ground
+        /// covered in it — half a minute of walking is forty metres and a
+        /// fix is out by ten — and short enough that turning a corner
+        /// costs only the corner.
+        public var progressWindow: Double = 30
+        /// The shortest stretch of unnamed walking worth keeping.
+        ///
+        /// Shorter than this and the stretch is a label changing its mind
+        /// rather than a walk, and the folds either side of it already join
+        /// the walking back together.
+        public var unnamedWalkLasts: Double = 30
 
         public init() {}
     }
@@ -262,7 +285,7 @@ public struct TravelJudge: Sendable {
         // rides with a third between them, so the blocks are run together
         // again before the next fold reads the sides of anything.
         stretches = mergeNeighbours(stretches)
-        stretches = foldPausesIntoWalks(stretches, samples: samples)
+        stretches = foldPausesIntoWalks(stretches, samples: samples, steps: steps)
         stretches = mergeNeighbours(stretches)
         stretches = dropBriefWalksInsideRides(stretches, samples: samples, steps: steps)
         return join(stretches)
@@ -329,17 +352,120 @@ public struct TravelJudge: Sendable {
     /// claimed accuracy allowed on top, because standing in a shop doorway
     /// is reported from a hundred metres away and still means standing.
     private func foldPausesIntoWalks(_ stretches: [Stretch],
-                                     samples: [LocationSample]) -> [Stretch] {
+                                     samples: [LocationSample],
+                                     steps: [Steps] = []) -> [Stretch] {
         var result = stretches
         for index in 1..<max(1, result.count - 1) where index + 1 < result.count {
             guard result[index].travel == .unclear,
                   result[index].seconds <= configuration.pauseInAWalk,
                   result[index - 1].travel == .onFoot,
                   result[index + 1].travel == .onFoot else { continue }
-            guard stayedPut(result[index], samples: samples) else { continue }
+            // Either nobody moved — a crossing, a shop window — or they
+            // moved on their feet the whole way. Both are the walk.
+            guard stayedPut(result[index], samples: samples)
+                    || keptWalking(result[index], samples: samples, steps: steps)
+            else { continue }
             result[index].travel = .onFoot
         }
         return result
+    }
+
+    /// Whether a stretch Core Motion declined to name was somebody walking
+    /// straight through it.
+    ///
+    /// Requiring a stop to have been a stop was right for the thing it was
+    /// written for — a bus between two walks must not become part of the
+    /// walk — and wrong for how often Core Motion simply does not know. It
+    /// reports "unknown" for minutes at a time, and it is slow to leave
+    /// "stationary" after somebody sets off: the label lags the legs. Both
+    /// land in the middle of a walk with walking on either side, both used
+    /// to fail `stayedPut` precisely because the person was walking, and
+    /// what was taken off the map was the walking itself.
+    ///
+    /// So the fixes are asked instead of the label, and they answer three
+    /// questions a vehicle cannot. Did they keep arriving — a train has no
+    /// sky and a car on a motorway has no stops. Did the ground go by at a
+    /// pace somebody walks, measured both overall and as a line rather than
+    /// a scatter. And where the pedometer counted anything at all, does it
+    /// agree — a passenger takes no steps, and that is the one piece of
+    /// evidence a bus in slow traffic cannot imitate.
+    private func keptWalking(_ stretch: Stretch, samples: [LocationSample],
+                             steps: [Steps]) -> Bool {
+        guard stretch.seconds >= configuration.unnamedWalkLasts else { return false }
+        let inside = samples
+            .filter { $0.timestamp >= stretch.start && $0.timestamp <= stretch.end
+                      && $0.horizontalAccuracy >= 0 }
+            .sorted { $0.timestamp < $1.timestamp }
+        guard let first = inside.first, let last = inside.last, inside.count >= 3
+        else { return false }
+
+        // Fixes the whole way, and the whole of the stretch covered by
+        // them. A walk with a hole in it is not this case: it is a gap, and
+        // what happened in it is for the gap evidence to say.
+        guard first.timestamp - stretch.start <= configuration.fixesKeepComing,
+              stretch.end - last.timestamp <= configuration.fixesKeepComing
+        else { return false }
+        for (a, b) in zip(inside, inside.dropFirst())
+        where b.timestamp - a.timestamp > configuration.fixesKeepComing {
+            return false
+        }
+
+        // Where the pedometer has anything to say, it settles it. Silence
+        // from it is not evidence either way: a phone in a bag on a bus
+        // counts nothing and so does a phone on a table.
+        let counted = steps.filter { $0.start < stretch.end && $0.end > stretch.start }
+        if !counted.isEmpty {
+            let taken = counted.reduce(0) { $0 + $1.steps }
+            let over = counted.reduce(0.0) {
+                $0 + max(0, min($1.end, stretch.end) - max($1.start, stretch.start))
+            }
+            if over > 0 {
+                let cadence = Double(taken) / over
+                guard cadence >= configuration.walkingCadence else { return false }
+            }
+        }
+
+        // At a pace somebody walks, and having got somewhere further off
+        // than the fixes' own error. Neither is measured the obvious way.
+        //
+        // Not the distance between one fix and the next added up: at a fix
+        // every few seconds, each one a few metres out, the jitter is
+        // larger than the step, and a walk measured that way comes out at
+        // four metres a second. Not the straight line from the first fix to
+        // the last either, because a walk round a block ends where it
+        // began — which is why requiring straightness, which is the right
+        // test for a platform, threw away three minutes of real walking
+        // here. What is left is progress over windows long enough for the
+        // jitter to cancel and short enough for a corner not to.
+        let extent = inside.map { Geo.distance(first.coordinate, $0.coordinate) }.max() ?? 0
+        let doubt = (max(0, first.horizontalAccuracy) + max(0, last.horizontalAccuracy))
+            * configuration.accuracyIsOptimistic
+        guard extent >= configuration.shortWalkGoesAtLeast, extent > doubt else {
+            return false
+        }
+        return configuration.walkingPace.contains(progress(along: inside))
+    }
+
+    /// Ground covered per second, measured over windows rather than fix by
+    /// fix, so the error in each fix cancels instead of accumulating.
+    private func progress(along inside: [LocationSample]) -> Double {
+        guard let first = inside.first, let last = inside.last else { return 0 }
+        let seconds = max(1, last.timestamp - first.timestamp)
+        // Never fewer than three windows. A window longer than the stretch
+        // it is measuring turns this back into the straight line from the
+        // first fix to the last — and a vehicle that goes round a block and
+        // comes back then reads as having gone nowhere, which is how a bus
+        // at five metres a second passed as somebody walking.
+        let window = max(1, min(configuration.progressWindow, seconds / 3))
+        var covered = 0.0
+        var anchor = first
+        for sample in inside.dropFirst() {
+            guard sample.timestamp - anchor.timestamp >= window else { continue }
+            covered += Geo.distance(anchor.coordinate, sample.coordinate)
+            anchor = sample
+        }
+        covered += Geo.distance(anchor.coordinate, last.coordinate)
+        return covered / seconds
     }
 
     /// Whether the fixes around a stop say nobody moved.

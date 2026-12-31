@@ -219,7 +219,7 @@ final class TestModeController {
             }
 
             await ingest(kept, pacing: .instant, report: report)
-            writeGapRecords()
+            writeGapRecords(cuts: cuts)
         }
     }
 
@@ -230,13 +230,24 @@ final class TestModeController {
     /// through the same filter every other fix does, and one of them being
     /// dropped moves the gap by a second — enough for a name worked out
     /// beforehand to point at nothing.
-    private func writeGapRecords() {
+    private func writeGapRecords(cuts: [(start: Double, end: Double, metres: Double)] = []) {
         let samples = store.samples(since: Date(timeIntervalSinceNow: -MotionWitness.remembers))
         let encoder = JSONEncoder()
         for gap in GapFinder.gaps(in: samples) {
-            // What a pedometer would have counted over ground of this size,
-            // allowing for the fact that nobody walks the straight line.
-            let metres = gap.crow * 1.2
+            // What a pedometer would have counted: the ground the cut
+            // actually covered, which was measured when it was made.
+            //
+            // Not the straight line between the two ends with a fifth added
+            // on. A walk that turns a corner covers half as much again as
+            // the line across it, and a walk that goes round a block covers
+            // several times it — so a witness worked out that way described
+            // somebody who had walked a fraction of the distance in the time,
+            // at a pace nobody walks, and the suggester refused every route
+            // for it. Which is correct of the suggester, and left the screen
+            // with nothing to show.
+            let measured = cuts.min { abs($0.start - gap.start) < abs($1.start - gap.start) }
+            let metres = (measured.map { abs($0.start - gap.start) <= 5 ? $0.metres : nil }
+                          ?? nil) ?? gap.crow * 1.2
             let witness = GapWitness(
                 start: gap.start, end: gap.end,
                 steps: Int(metres * 1.38), metres: metres,

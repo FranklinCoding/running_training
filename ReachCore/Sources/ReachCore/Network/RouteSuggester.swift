@@ -128,9 +128,15 @@ extension RouteGuesser {
         }
 
         let top = Array(offered.prefix(RouteGuesser.mostSuggestions))
+        // No unit here. This is written where there is no way to know
+        // whether the person reads miles or kilometres, and it ended up
+        // under a route length shown in feet: "Route 1 of 3 · 1033 FT"
+        // above "3 routes fit the 328 m the steps say". The distance is
+        // handed over as `pacedMetres` instead, for the screen to put in
+        // the units everything else on it uses.
         let reason = top.count == 1
-            ? "one route fits the \(Int(paced.rounded())) m the steps say"
-            : "\(top.count) routes fit the \(Int(paced.rounded())) m the steps say"
+            ? "one route fits what the steps say"
+            : "\(top.count) routes fit what the steps say"
         return RouteSuggestion(routes: top.map { $0.route }, lengths: top.map { $0.length },
                                reason: reason, mayDraw: true, pacedMetres: paced)
     }

@@ -61,6 +61,24 @@ final class RecordingStore {
             + pending.filter { $0.timestamp >= date.timeIntervalSince1970 }
     }
 
+    /// The stored fixes around one stretch of time, undecoded.
+    ///
+    /// A read, and the one that makes an old gap answerable: the questions
+    /// used to be built from the last six and a half days of fixes, so a
+    /// gap older than that had nothing to show even though its evidence was
+    /// safe on disk. This asks for the hour or so either side of one gap
+    /// instead of a week of everything, so a question about last month
+    /// costs the same as a question about this morning.
+    func payloads(from: Date, to: Date) -> (stored: [Data], unsaved: [LocationSample]) {
+        let descriptor = FetchDescriptor<PointBatch>(
+            predicate: #Predicate { $0.end >= from && $0.start <= to },
+            sortBy: [SortDescriptor(\.start)])
+        let batches = (try? context.fetch(descriptor)) ?? []
+        let after = from.timeIntervalSince1970, before = to.timeIntervalSince1970
+        return (batches.map(\.payload),
+                pending.filter { $0.timestamp >= after && $0.timestamp <= before })
+    }
+
     /// The stored fixes as they sit on disk, undecoded, with the ones not
     /// yet written.
     ///

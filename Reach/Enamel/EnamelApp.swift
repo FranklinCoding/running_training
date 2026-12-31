@@ -170,6 +170,9 @@ struct EnamelApp: View {
                 // engine does the part that needs the street network,
                 // because it is the only thing that should ever hold it.
                 await EnamelSettingsHost.decideTheGaps()
+                // And the lines of answers already given, laid out in
+                // walking order. Nothing happens once they all are.
+                await EnamelSettingsHost.relineYourAnswers(gapsNow)
             }
             // While a walk is happening and the app is being looked at, the
             // map keeps up with it by the clock. New ground alone is not
@@ -331,9 +334,8 @@ struct EnamelApp: View {
     /// could be given and then quietly ignored — the one thing the feature
     /// promises not to do.
     @MainActor
-    static func guessedStretches(realData: Bool) async -> [MapMatcher.Run] {
-        guard realData else { return [] }
-        return AppServices.shared.gaps.decidedStretches()
+    static func guessedStretches(from gaps: GapKeeper) async -> [MapMatcher.Run] {
+        gaps.decidedStretches()
     }
 
     /// Counting is one pass over the stored cells, which is cheap next to
@@ -348,7 +350,16 @@ struct EnamelApp: View {
     @MainActor
     private func reconsiderAfterAnswers() async {
         await routes.reload()
-        await engine.reconsider(from: .distantPast)
+        // Not `reconsider`, which throws every matched walk away and does
+        // the whole history again to show one added route. An answer is
+        // laid over the walking rather than mixed into it, so all that has
+        // to go is the cached picture — and then the snapping is asked for
+        // a new one here and now. It used to be left to the four-second
+        // loop that runs while recording, so with recording off nothing
+        // happened at all: an answer was stored, counted for nothing on
+        // screen, and appeared at the next launch.
+        await engine.answersChanged()
+        await snapInBackground()
         recount()
     }
 
@@ -448,11 +459,7 @@ struct EnamelApp: View {
         guard scenePhase == .active else { return }
         let runningFor = dataset
         guard queue.begin(dataset: runningFor) else { return }
-        #if DEBUG
-        let isLive = !testMode.isOn
-        #else
-        let isLive = true
-        #endif
+        let keeper = gapsNow
 
         #if DEBUG
         let context = testMode.isOn ? testMode.store.context : self.context
@@ -482,10 +489,12 @@ struct EnamelApp: View {
                 await AppServices.shared.activity.steps(from: from, to: to)
             },
             guessed: {
-                // Never over test data: a guess about a real walk drawn on
-                // top of a generated one is a picture of neither, and it
-                // would be counted into the test figures as well.
-                await Self.guessedStretches(realData: isLive)
+                // Whichever history is on screen. A guess about a real walk
+                // drawn over a generated one would be a picture of neither,
+                // so the answers come from the same store the fixes do —
+                // which is also what lets the whole path be tested, and
+                // photographed, over generated walks.
+                await Self.guessedStretches(from: keeper)
             })
 
         // If the data changed underneath — test mode switched on or off, a
@@ -767,6 +776,31 @@ struct EnamelSettingsHost: View {
         }
         guard !Task.isCancelled, !decided.isEmpty else { return }
         gaps.record(decided)
+    }
+
+    /// Draws the routes you already answered the right way round.
+    ///
+    /// Routes were stored as the streets in them, laid end to end in the
+    /// direction each street happened to be surveyed in, so roughly half of
+    /// them ran backwards and the line zigzagged. The answer — which
+    /// streets you said you walked — was never in question and is not
+    /// touched; only the line is written again, out of the route that was
+    /// already stored. Once per launch, and nothing at all once the shapes
+    /// are right, because a line that already matches is left alone.
+    @MainActor
+    static func relineYourAnswers(_ gaps: GapKeeper) async {
+        let evidence = gaps.evidenceForRelining()
+        guard !evidence.isEmpty else { return }
+        let work = Task.detached {
+            SnapEngine.relined(GapKeeper.answeredRoutes(from: evidence))
+        }
+        let lines = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        guard !Task.isCancelled, !lines.isEmpty else { return }
+        gaps.keepRelined(lines)
     }
 
     /// How much of what you are looking at was never actually recorded.

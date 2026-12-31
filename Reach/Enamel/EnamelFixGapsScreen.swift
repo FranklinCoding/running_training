@@ -25,6 +25,13 @@ final class FixGapsModel {
     /// Which of a gap's offered routes is on screen.
     var showing: [String: Int] = [:]
     var answered = 0
+    /// Bumped whenever an answer is given or taken back.
+    ///
+    /// The two lists below are read out of SwiftData rather than held here,
+    /// so nothing about them is observable: taking back the only answer
+    /// there was left `answered` at zero, nothing changed as far as SwiftUI
+    /// could see, and the row stayed on screen with its Undo button.
+    var revision = 0
 
     private let gaps: GapKeeper
 
@@ -32,27 +39,35 @@ final class FixGapsModel {
         self.gaps = gaps
     }
 
+    /// Reads the gaps, works out what to offer, and puts it on screen.
+    ///
+    /// Everything slow happens off the main thread. What stays here is the
+    /// fetching, because SwiftData lives here, and only bytes and plain
+    /// values cross over: decoding a window of fixes per gap, finding the
+    /// gap in it, judging the rides around it and searching the street
+    /// network for routes all happen elsewhere. Done on this thread — as it
+    /// was — opening the screen decoded days of fixes and judged the whole
+    /// of them where the map is drawn.
     func load() async {
         loading = true
         defer { loading = false }
-        walks = gaps.walksToFix()
-        let pending = walks.flatMap { walk in
-            walk.questions.map { (id: $0.id, gap: $0.gap, witness: $0.witness) }
-        }
-        guard !pending.isEmpty else { return }
-        // The rides the judge found, so that nothing is offered across one.
-        // Core Motion cannot be trusted to rule a train out on its own: it
-        // reports stationary or walking underground, which is exactly how
-        // the subway went unnoticed for so long.
-        let rides = ridesNow()
-        let found = await Task.detached { SnapEngine.offers(for: pending, rides: rides) }.value
-        offers = Dictionary(found.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-    }
-
-    private func ridesNow() -> [TravelJudge.Stretch] {
-        let (samples, spells) = gaps.samplesAndSpells()
-        guard !samples.isEmpty else { return [] }
-        return TravelJudge().judge(samples, spells: spells).filter { $0.travel == .riding }
+        let evidence = gaps.evidenceForQuestions()
+        let found = await Task.detached {
+            // The rides the judge found, so that nothing is offered across
+            // one. Core Motion cannot be trusted to rule a train out on its
+            // own: it reports stationary or walking underground, which is
+            // exactly how the subway went unnoticed for so long. The judge
+            // is given the step counts too, so it finds the same rides here
+            // that the map found.
+            let (walks, rides) = GapKeeper.askable(from: evidence)
+            let pending = walks.flatMap { walk in
+                walk.questions.map { (id: $0.id, gap: $0.gap, witness: $0.witness) }
+            }
+            guard !pending.isEmpty else { return (walks, [SnapEngine.Offer]()) }
+            return (walks, SnapEngine.offers(for: pending, rides: rides))
+        }.value
+        walks = found.0
+        offers = Dictionary(found.1.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
     func offer(for question: GapKeeper.Question) -> SnapEngine.Offer? {
@@ -76,31 +91,56 @@ final class FixGapsModel {
                             shape: offer.shapes[index], metres: offer.lengths[index],
                             runs: offer.runs[index], drawn: false)
         answered += 1
+        revision += 1
     }
 
-    func keep(drawn: (route: [Int32], shape: [GeoCoordinate], metres: Double,
-                      runs: [SnapEngine.StoredRun]),
-              for question: GapKeeper.Question) {
+    func keep(drawn: SnapEngine.Drawing, for question: GapKeeper.Question) {
+        guard drawn.isLine else { return }
         gaps.keepYourAnswer(id: question.id, route: drawn.route, shape: drawn.shape,
                             metres: drawn.metres, runs: drawn.runs, drawn: true)
         answered += 1
+        revision += 1
     }
 
     func no(_ question: GapKeeper.Question) {
         gaps.keepNo(id: question.id)
         answered += 1
+        revision += 1
     }
 
     func notNow(_ question: GapKeeper.Question) {
         gaps.keepNotNow(id: question.id)
+        revision += 1
     }
 
+    /// Takes an answer back — a confirmed route or a "no" alike — and asks
+    /// the question again.
+    ///
+    /// Reloading is the point: the gap is waiting again, so it belongs back
+    /// in the list of walks to fix, and leaving the list as it was would
+    /// mean the undo appeared to do nothing until the screen was closed and
+    /// opened.
     func undo(_ record: GapRecord) {
         gaps.undo(id: record.id)
         answered = max(0, answered - 1)
+        revision += 1
+        Task { await load() }
+    }
+
+    /// How many of a walk's gaps are still unanswered.
+    ///
+    /// Read through `revision` so the list moves when an answer is given.
+    /// Without it a walk that had just been confirmed stayed in the list of
+    /// walks to fix while also appearing under ADDED BY YOU, which reads as
+    /// the answer not having been taken.
+    func stillWaiting(in walk: GapKeeper.Walk) -> Int {
+        _ = revision
+        let open = gaps.openQuestions()
+        return walk.questions.filter { open.contains($0.id) }.count
     }
 
     func yourAnswers() -> [GapRecord] { gaps.yourAnswers() }
+    func notWalked() -> [GapRecord] { gaps.notWalked() }
     var yourMetres: Double { gaps.yourMetres }
 }
 
@@ -121,18 +161,26 @@ struct EnamelFixGapsScreen: View {
                     preamble
                     if model.loading {
                         waiting
-                    } else if model.walks.isEmpty {
+                    } else if model.walks.allSatisfy({ model.stillWaiting(in: $0) == 0 }) {
                         nothingToFix
                     } else {
                         ForEach(Array(model.walks.enumerated()), id: \.element.id) {
                             index, walk in
-                            NavigationLink(value: index) {
-                                walkPlate(walk)
+                            // Answered walks drop out, while the numbering
+                            // stays the same: what is pushed is an index
+                            // into `walks`, so the list may hide a row but
+                            // must not renumber the rest.
+                            let left = model.stillWaiting(in: walk)
+                            if left > 0 {
+                                NavigationLink(value: index) {
+                                    walkPlate(walk, left: left)
+                                }
+                                .buttonStyle(SignPress())
                             }
-                            .buttonStyle(SignPress())
                         }
                     }
                     yoursSoFar
+                    notWalked
                 }
                 .padding(.bottom, 32)
             }
@@ -193,7 +241,7 @@ struct EnamelFixGapsScreen: View {
         .padding(.horizontal, 16)
     }
 
-    private func walkPlate(_ walk: GapKeeper.Walk) -> some View {
+    private func walkPlate(_ walk: GapKeeper.Walk, left: Int) -> some View {
         EnamelPlate {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -201,8 +249,7 @@ struct EnamelFixGapsScreen: View {
                         .font(ReachFont.label(direction, size: 12))
                         .tracking(1.4)
                         .foregroundStyle(palette.inkOnSurface)
-                    Text("\(walk.questions.count) gap"
-                         + (walk.questions.count == 1 ? "" : "s"))
+                    Text("\(left) gap" + (left == 1 ? "" : "s"))
                         .font(ReachFont.body(13))
                         .foregroundStyle(palette.inkOnSurfaceDim)
                 }
@@ -220,42 +267,69 @@ struct EnamelFixGapsScreen: View {
 
     @ViewBuilder
     private var yoursSoFar: some View {
+        // Read so that SwiftUI knows this list depends on it; the records
+        // themselves come from SwiftData and are not observable here.
+        let _ = model.revision
         let yours = model.yourAnswers()
         if !yours.isEmpty {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("ADDED BY YOU")
-                    .font(ReachFont.label(direction, size: 11))
-                    .tracking(2.0)
-                    .foregroundStyle(palette.inkDim)
-                    .padding(.horizontal, 20)
-                ForEach(yours, id: \.id) { record in
-                    EnamelPlate {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(record.start.formatted(date: .abbreviated,
-                                                            time: .shortened))
-                                    .font(ReachFont.body(13))
-                                    .foregroundStyle(palette.inkOnSurface)
-                                Text(Figures.distance(metres: record.metres ?? 0)
-                                     + (record.drawnByHand ? " · you drew it"
-                                                           : " · you confirmed it"))
-                                    .font(ReachFont.body(12))
-                                    .foregroundStyle(palette.inkOnSurfaceDim)
-                            }
-                            Spacer()
-                            Button("Undo") { model.undo(record) }
-                                .font(ReachFont.label(direction, size: 11))
-                                .tracking(1.2)
-                                .foregroundStyle(palette.signature)
-                        }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 14)
-                    }
-                    .padding(.horizontal, 16)
-                }
+            answerList("ADDED BY YOU", yours) { record in
+                Figures.distance(metres: record.metres ?? 0)
+                    + (record.drawnByHand ? " · you drew it" : " · you confirmed it")
             }
-            .padding(.top, 28)
         }
+    }
+
+    /// The gaps you said you did not walk.
+    ///
+    /// Kept in sight, and takeable back. "No" is an answer like any other
+    /// and somebody who taps it by mistake — it sits next to NOT NOW —
+    /// otherwise has no way of ever being asked again.
+    @ViewBuilder
+    private var notWalked: some View {
+        let _ = model.revision
+        let dismissed = model.notWalked()
+        if !dismissed.isEmpty {
+            answerList("NOT WALKED", dismissed) { _ in "you said you didn't walk it" }
+        }
+    }
+
+    private func answerList(_ title: String, _ records: [GapRecord],
+                            describe: @escaping (GapRecord) -> String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(ReachFont.label(direction, size: 11))
+                .tracking(2.0)
+                .foregroundStyle(palette.inkDim)
+                .padding(.horizontal, 20)
+            ForEach(records, id: \.id) { record in
+                EnamelPlate {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(record.start.formatted(date: .abbreviated,
+                                                        time: .shortened))
+                                .font(ReachFont.body(13))
+                                .foregroundStyle(palette.inkOnSurface)
+                            Text(describe(record))
+                                .font(ReachFont.body(12))
+                                .foregroundStyle(palette.inkOnSurfaceDim)
+                        }
+                        Spacer()
+                        Button("Undo") { model.undo(record) }
+                            .font(ReachFont.label(direction, size: 11))
+                            .tracking(1.2)
+                            // Not `signature`, which is the plate's own
+                            // green: an Undo written in it is an invisible
+                            // button on a dark green row, which is the same
+                            // fault the YES label had.
+                            .foregroundStyle(palette.support)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .padding(.top, 28)
     }
 }
 
@@ -268,8 +342,11 @@ struct FixOneWalkView: View {
     @State private var at = 0
     @State private var drawing = false
     @State private var taps: [GeoCoordinate] = []
-    @State private var drawn: (route: [Int32], shape: [GeoCoordinate], metres: Double,
-                               runs: [SnapEngine.StoredRun])?
+    @State private var drawn: SnapEngine.Drawing?
+    /// Which snap this is. A tap while the last one is still searching
+    /// makes the answer it comes back with a line through corners that are
+    /// no longer the corners tapped, so it is thrown away.
+    @State private var snapNumber = 0
     @State private var streets: [[GeoCoordinate]] = []
     @State private var snapping = false
     @Environment(\.dismiss) private var dismiss
@@ -329,6 +406,12 @@ struct FixOneWalkView: View {
                        taps.append(place)
                        Task { await snap() }
                    } : nil)
+            // A new map when the mode changes, rather than the same one
+            // re-dressed. Switching to drawing left the offered route
+            // dotted across the screen while somebody tapped their own
+            // line over the top of it; tying the view's identity to the
+            // mode means the overlays of one mode cannot outlive it.
+            .id(drawing)
             .frame(height: 320)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .padding(.horizontal, 16)
@@ -350,19 +433,25 @@ struct FixOneWalkView: View {
                 .font(ReachFont.body(13))
                 .foregroundStyle(palette.inkDim)
             if drawing {
-                Text(drawn.map { "Your line follows "
-                        + Figures.distance(metres: $0.metres) + " of street." }
-                     ?? "Tap along the streets you walked. The line snaps to them.")
+                Text(drawingSays)
                     .font(ReachFont.body(14))
                     .foregroundStyle(palette.ink)
                     .fixedSize(horizontal: false, vertical: true)
+                if let trouble = drawn?.trouble {
+                    Text(trouble)
+                        .font(ReachFont.body(12))
+                        .foregroundStyle(palette.support)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else if let offer, !offer.routes.isEmpty {
                 let index = model.shownRoute(for: question)
                 Text("Route \(index + 1) of \(offer.routes.count) · "
                      + Figures.distance(metres: offer.lengths[index]))
                     .font(ReachFont.body(14))
                     .foregroundStyle(palette.ink)
-                Text(offer.reason)
+                Text(offer.reason
+                     + (offer.pacedMetres.map {
+                         " · " + Figures.distance(metres: $0) } ?? ""))
                     .font(ReachFont.body(12))
                     .foregroundStyle(palette.inkDim)
                     .fixedSize(horizontal: false, vertical: true)
@@ -424,20 +513,28 @@ struct FixOneWalkView: View {
     private func drawingButtons(for question: GapKeeper.Question) -> some View {
         VStack(spacing: 8) {
             signButton(snapping ? "SNAPPING…" : "KEEP THIS LINE", strong: true) {
-                guard let drawn else { return }
+                guard let drawn, drawn.isLine else { return }
                 model.keep(drawn: drawn, for: question)
                 stopDrawing()
                 next()
             }
-            .disabled(drawn == nil || snapping)
-            .opacity(drawn == nil ? 0.45 : 1)
+            .disabled(!(drawn?.isLine ?? false) || snapping)
+            .opacity((drawn?.isLine ?? false) ? 1 : 0.45)
             HStack(spacing: 8) {
+                signButton("UNDO LAST TAP") {
+                    guard !taps.isEmpty else { return }
+                    taps.removeLast()
+                    drawn = nil
+                    Task { await snap() }
+                }
+                .disabled(taps.isEmpty || snapping)
+                .opacity(taps.isEmpty ? 0.45 : 1)
                 signButton("START AGAIN") {
                     taps = []
                     drawn = nil
                 }
-                signButton("CANCEL") { stopDrawing() }
             }
+            signButton("CANCEL") { stopDrawing() }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
@@ -503,12 +600,48 @@ struct FixOneWalkView: View {
         drawn = nil
     }
 
+    /// Snaps the taps so far, and ignores an answer that has been overtaken.
+    ///
+    /// Searching the street network takes long enough for a second tap to
+    /// arrive while the first search is running, and the two come back in
+    /// whichever order they finish. The older answer is a line through
+    /// corners that are no longer the corners tapped, and letting it land
+    /// made the line jump back a tap.
     private func snap() async {
-        guard taps.count >= 2 else { return }
+        guard !taps.isEmpty else {
+            drawn = nil
+            return
+        }
+        snapNumber += 1
+        let mine = snapNumber
         snapping = true
-        defer { snapping = false }
         let points = taps
-        drawn = await Task.detached { SnapEngine.drawn(through: points) }.value
+        let found = await Task.detached { SnapEngine.drawing(through: points) }.value
+        guard mine == snapNumber else { return }
+        snapping = false
+        drawn = found
+    }
+
+    /// What to say while somebody is drawing.
+    private var drawingSays: String {
+        if let drawn, drawn.isLine {
+            var said = "Your line follows " + Figures.distance(metres: drawn.metres)
+                + " of street."
+            if drawn.missed > 0 {
+                said += drawn.missed == 1
+                    ? " One tap wasn't on a street and was left out."
+                    : " \(drawn.missed) taps weren't on streets and were left out."
+            }
+            return said
+        }
+        if taps.isEmpty {
+            return "Tap the street corners you walked past, in order. "
+                + "The line snaps to the streets between them."
+        }
+        if taps.count == 1 {
+            return "One corner so far. Tap the next one."
+        }
+        return "Tap the street corners you walked past, in order."
     }
 }
 

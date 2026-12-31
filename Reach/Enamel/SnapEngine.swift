@@ -90,6 +90,19 @@ actor SnapEngine {
         reconsiderFrom = min(reconsiderFrom ?? when, when)
     }
 
+    /// An answer about a gap has been given or taken back.
+    ///
+    /// Not a `reconsider`, which throws the matched walking away and does
+    /// every fix again: an answer is added on top of the walking rather
+    /// than mixed into it — `walking` lays the confirmed stretches over a
+    /// copy of the explored ground every run — so none of that work needs
+    /// repeating to show one. What does have to go is the cached answer,
+    /// because a quiet moment with no new fix returns it unchanged, and
+    /// that is exactly the moment somebody closes the Fix gaps screen in.
+    func answersChanged() {
+        shown = nil
+    }
+
     nonisolated static func guesses(for pending: [(id: String, gap: Gap, witness: GapWitness)])
         -> [(id: String, guess: RouteGuess, metres: Double, shape: [GeoCoordinate],
              runs: [StoredRun])] {
@@ -147,7 +160,8 @@ actor SnapEngine {
             var shapes: [[GeoCoordinate]] = []
             var runs: [[StoredRun]] = []
             for route in suggestion.routes {
-                shapes.append(line(of: route, in: network))
+                shapes.append(line(of: route, in: network,
+                                   from: item.gap.before.coordinate))
                 runs.append(guesser.runs(for: route, gap: item.gap, confident: true)
                     .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
                                      confidence: $0.confidence) })
@@ -160,17 +174,64 @@ actor SnapEngine {
         return offers
     }
 
-    /// Turns a line somebody drew with a finger into a route along real
-    /// streets, with everything needed to keep it.
-    nonisolated static func drawn(through taps: [GeoCoordinate])
-        -> (route: [Int32], shape: [GeoCoordinate], metres: Double, runs: [StoredRun])? {
-        guard taps.count >= 2, let network = CityNetwork.load() else { return nil }
+    /// A line somebody drew with a finger, snapped to real streets, with
+    /// everything needed to keep it — or why there is no line.
+    struct Drawing: Sendable {
+        var route: [Int32] = []
+        var shape: [GeoCoordinate] = []
+        var metres: Double = 0
+        var runs: [StoredRun] = []
+        /// What to tell them, when there is nothing to show.
+        var trouble: String?
+        /// Taps that landed on no street, even where a line came out.
+        var missed = 0
+        var isLine: Bool { !route.isEmpty && shape.count > 1 }
+    }
+
+    nonisolated static func drawing(through taps: [GeoCoordinate]) -> Drawing {
+        guard !taps.isEmpty else { return Drawing() }
+        guard let network = CityNetwork.load() else {
+            return Drawing(trouble: "the street map could not be opened")
+        }
         let guesser = RouteGuesser(network: network)
-        guard let drawn = guesser.draw(through: taps) else { return nil }
-        let runs = guesser.runs(forDrawn: drawn.route)
-            .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
-                             confidence: $0.confidence) }
-        return (drawn.route, drawn.shape, drawn.metres, runs)
+        switch guesser.drawing(through: taps) {
+        case .line(let drawn, let missed):
+            let runs = guesser.runs(forDrawn: drawn.route)
+                .map { StoredRun(edge: $0.edge, from: $0.from, to: $0.to,
+                                 confidence: $0.confidence) }
+            return Drawing(route: drawn.route, shape: drawn.shape, metres: drawn.metres,
+                           runs: runs, missed: missed)
+        case .missedTheStreets(let missed):
+            return Drawing(trouble: missed == 1
+                ? "That tap wasn't on a street. Tap the corners you walked past."
+                : "Those taps weren't on streets. Tap the corners you walked past.",
+                           missed: missed)
+        case .doesNotJoinUp:
+            return Drawing(trouble: "No walkable route joins those corners. "
+                           + "Try tapping the corners in between.")
+        case .needsMoreTaps:
+            return Drawing(trouble: taps.count > 1
+                ? "Those taps are all on the same corner. Tap another one."
+                : nil)
+        }
+    }
+
+    /// Lines laid out again, in walking order, for routes that were stored
+    /// before `shape(of:)` existed.
+    ///
+    /// The answer itself is not touched: the streets somebody confirmed or
+    /// drew are exactly the streets they confirmed or drew, and only the
+    /// drawing of them was wrong. So this takes the stored route and hands
+    /// back a line, and nothing else about the record changes.
+    nonisolated static func relined(
+        _ stored: [(id: String, route: [Int32], from: GeoCoordinate)]
+    ) -> [(id: String, shape: [GeoCoordinate])] {
+        guard !stored.isEmpty, let network = CityNetwork.load() else { return [] }
+        return stored.compactMap { item in
+            let shape = network.shape(of: item.route, startingNear: item.from)
+            guard shape.count > 1 else { return nil }
+            return (item.id, shape)
+        }
     }
 
     /// The streets near a point, as lines, so a drawing screen can show
@@ -181,15 +242,17 @@ actor SnapEngine {
         return network.edges(near: centre, radius: radius).map { network.points(of: $0) }
     }
 
-    private nonisolated static func line(of route: [Int32],
-                                         in network: StreetNetwork) -> [GeoCoordinate] {
-        var shape: [GeoCoordinate] = []
-        for edge in route {
-            for point in network.points(of: edge) where shape.last != point {
-                shape.append(point)
-            }
-        }
-        return shape
+    /// A route as one line, in the direction it was walked.
+    ///
+    /// `from` is where the fixes stopped, which is the end the walk started
+    /// at. Without it a route of a single street may be laid out either way
+    /// round, and with the streets appended raw — as this did — every block
+    /// stored in the opposite direction from the way it was walked came out
+    /// reversed, so the line ran up a block, jumped back, and ran up the
+    /// next.
+    nonisolated static func line(of route: [Int32], in network: StreetNetwork,
+                                 from start: GeoCoordinate? = nil) -> [GeoCoordinate] {
+        network.shape(of: route, startingNear: start)
     }
 
     /// One gap, worked out while the network is open.
@@ -201,14 +264,11 @@ actor SnapEngine {
         let guess = guesser.guess(item.gap, witness: item.witness)
         let metres = guess.routes.first.map { guesser.length(of: $0) } ?? 0
         // The line is taken now, while the network is open, so that
-        // drawing it later needs nothing but the stored coordinates.
+        // drawing it later needs nothing but the stored coordinates — and
+        // in walking order, so it is a line rather than a zigzag.
         var shape: [GeoCoordinate] = []
         if let best = guess.routes.first {
-            for edge in best {
-                for point in network.points(of: edge) where shape.last != point {
-                    shape.append(point)
-                }
-            }
+            shape = line(of: best, in: network, from: item.gap.before.coordinate)
         }
         // The stretches are worked out now, while the network is
         // open and the gap's own ends are known, and stored. Drawing

@@ -582,6 +582,75 @@ public struct StreetNetwork: Sendable {
         return result
     }
 
+    /// A route's geometry as a single line, in the direction it was walked.
+    ///
+    /// `points(of:)` always runs from an edge's own `from` to its `to`,
+    /// which is the direction the street was surveyed in and has nothing to
+    /// do with the direction anybody walked. Roughly half the streets in
+    /// any route are therefore stored back to front, and simply appending
+    /// them one after another gives a line that runs up a block, jumps back
+    /// to where that block started, and runs up the next — a zigzag on the
+    /// map, and a stored shape whose length is far longer than the streets
+    /// it claims.
+    ///
+    /// So the route is walked node by node instead: each street is entered
+    /// at the junction the one before it left, and its points are turned
+    /// round when that junction is its `to`.
+    ///
+    /// `startingNear` settles the one case the route cannot settle by
+    /// itself — a route of a single street, which may be walked either way
+    /// — and is otherwise unused. Where it is not given, the street's own
+    /// direction stands.
+    public func shape(of route: [Int32], startingNear: GeoCoordinate? = nil)
+        -> [GeoCoordinate] {
+        guard let first = route.first, first >= 0, Int(first) < edges.count else { return [] }
+        var at = entry(to: first, before: route.count > 1 ? route[1] : nil,
+                       startingNear: startingNear)
+        var shape: [GeoCoordinate] = []
+        for edge in route {
+            guard edge >= 0, Int(edge) < edges.count else { continue }
+            let e = edges[Int(edge)]
+            var points = self.points(of: edge)
+            // A route whose streets do not actually join — which should not
+            // happen, and does if an older stored route is replayed against
+            // a rebuilt network — is laid out by whichever end carries on
+            // from the line so far, so it still comes out as one line.
+            let forwards: Bool
+            if at == e.from {
+                forwards = true
+            } else if at == e.to {
+                forwards = false
+            } else if let last = shape.last, let head = points.first, let tail = points.last {
+                forwards = Geo.distance(last, head) <= Geo.distance(last, tail)
+            } else {
+                forwards = true
+            }
+            if !forwards { points.reverse() }
+            for point in points where shape.last != point { shape.append(point) }
+            at = forwards ? e.to : e.from
+        }
+        return shape
+    }
+
+    /// Which junction a route is entered at.
+    private func entry(to edge: Int32, before next: Int32?,
+                       startingNear: GeoCoordinate?) -> Int32 {
+        let e = edges[Int(edge)]
+        if let next, next >= 0, Int(next) < edges.count {
+            let n = edges[Int(next)]
+            let joins = (n.from, n.to)
+            let tailJoins = e.to == joins.0 || e.to == joins.1
+            let headJoins = e.from == joins.0 || e.from == joins.1
+            // Left by the end the next street starts from, so entered by
+            // the other one.
+            if tailJoins && !headJoins { return e.from }
+            if headJoins && !tailJoins { return e.to }
+        }
+        guard let startingNear else { return e.from }
+        return Geo.distance(nodes[Int(e.from)], startingNear)
+            <= Geo.distance(nodes[Int(e.to)], startingNear) ? e.from : e.to
+    }
+
     /// The stretches of street that bound a block.
     public func boundary(of block: Int) -> [Int32] {
         var offset = Int(blocks[block].offset)

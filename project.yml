@@ -44,6 +44,17 @@ targets:
         CODE_SIGN_STYLE: Automatic
         ENABLE_PREVIEWS: YES
 
+  ReachUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - ReachUITests
+    dependencies:
+      - target: Reach
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+
   ReachTests:
     type: bundle.unit-test
     platform: iOS
@@ -57,11 +68,22 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
 
 schemes:
+  ReachPictures:
+    build:
+      targets:
+        Reach: all
+        ReachUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - ReachUITests
+
   Reach:
     build:
       targets:
         Reach: all
         ReachTests: [test]
+        ReachUITests: [test]
     test:
       config: Debug
       targets:

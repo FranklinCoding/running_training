@@ -99,6 +99,17 @@ final class WholePathTests: XCTestCase {
         /// the speed rule, too continuous for the silence rule, and named
         /// as neither walking nor driving.
         case unnamed(blocks: Int, speed: Double = 5, kind: MotionKind = .stationary)
+        /// Real walking that Core Motion fails to name.
+        ///
+        /// The fixes arrive the whole way at a walking pace, and the phone
+        /// reports "unknown" — which it does for minutes at a time — or is
+        /// still reporting "stationary" long after somebody set off, because
+        /// the label lags the legs. Either way this is somebody walking down
+        /// a street, and it is the walking itself that used to be dropped:
+        /// a pause was only folded into a walk if nobody had moved during
+        /// it, and nobody had moved was exactly what was false here.
+        case unlabelled(seconds: Double, kind: MotionKind = .unknown,
+                        steps: Bool = true)
     }
 
     struct Journey {
@@ -362,6 +373,29 @@ final class WholePathTests: XCTestCase {
                        stopEvery: 0, stopFor: 0)
                 _ = began
                 for point in path where made.ridden.last != point { made.ridden.append(point) }
+            case .unlabelled(let seconds, let kind, let counted):
+                // Enough blocks to be walking for that long, then as much
+                // of them as the time allows.
+                let blocks = max(2, Int((seconds * 1.35 / 60).rounded(.up)))
+                let path = try run(from: at, blocks: blocks, in: network)
+                let from = time
+                var walked: [GeoCoordinate] = []
+                for (index, point) in path.enumerated() {
+                    if index > 0 {
+                        time += Geo.distance(path[index - 1], point) / 1.35
+                    }
+                    made.samples.append(fix(time, point, 9, 1.35))
+                    at = point
+                    walked.append(point)
+                    if time - from >= seconds { break }
+                }
+                made.walks.append(walked)
+                made.spells.append(GapWitness.Spell(kind: kind, start: from,
+                                                    seconds: time - from))
+                if counted {
+                    made.steps.append(TravelJudge.Steps(start: from, end: time,
+                                                        steps: Int((time - from) * 1.8)))
+                }
             case .platform(let seconds, let accuracy, let spread, let kind):
                 let from = time
                 var waited = 0.0
@@ -570,6 +604,63 @@ final class WholePathTests: XCTestCase {
                 XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
                     "no street may be lit that was not walked")
                 XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1)
+            }
+        }
+    }
+
+    /// Walking that Core Motion declines to name, between two walks.
+    ///
+    /// One to five minutes of it, reported as "unknown" or as "stationary"
+    /// long after the person set off, with and without the pedometer. Every
+    /// one of these is somebody walking down a street with the fixes
+    /// arriving the whole way, and the rule that a pause only counts as
+    /// walking if nobody moved during it threw the moving part away — so the
+    /// middle of the walk went missing and the two ends were left as
+    /// separate walks, each trimmed at its new edges.
+    func testWalkingCoreMotionWillNotName() throws {
+        let network = try network()
+        for minutes in [1.0, 2.0, 3.0, 5.0] {
+            for kind in [MotionKind.unknown, .stationary] {
+                for counted in [true, false] {
+                    let made = try journey([.walk(blocks: 3),
+                                            .unlabelled(seconds: minutes * 60,
+                                                        kind: kind, steps: counted),
+                                            .walk(blocks: 3)],
+                                           from: seed, in: network)
+                    let r = lit(made, in: network)
+                    report("\(Int(minutes)) min of \(kind.rawValue)"
+                           + (counted ? " with steps" : " without steps"), r)
+                    XCTAssertGreaterThanOrEqual(r.recovered, 0.95,
+                        "\(Int(minutes)) min of walking called \(kind.rawValue) "
+                        + "has to stay on the map")
+                    XCTAssertEqual(r.wrongMetres, 0, accuracy: 1,
+                        "no street may be lit that was not walked")
+                    XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1)
+                    XCTAssertEqual(r.spots, 0)
+                }
+            }
+        }
+    }
+
+    /// And the thing that must not come back with it: a vehicle the phone
+    /// also declines to name, between two walks.
+    ///
+    /// A city bus at eleven miles an hour called "stationary" has the same
+    /// label and the same continuous fixes as the case above. What it does
+    /// not have is a walking pace or a pedometer, and that is what has to
+    /// carry the distinction.
+    func testAVehicleCoreMotionWillNotNameStaysOff() throws {
+        let network = try network()
+        for speed in [5.0, 8.0, 11.0] {
+            for kind in [MotionKind.stationary, .unknown] {
+                let made = try journey([.walk(blocks: 3),
+                                        .unnamed(blocks: 6, speed: speed, kind: kind),
+                                        .walk(blocks: 3)],
+                                       from: seed, in: network)
+                let r = lit(made, in: network)
+                report("unnamed \(Int(speed)) m/s as \(kind.rawValue)", r)
+                XCTAssertEqual(r.rideOnlyMetres, 0, accuracy: 1,
+                    "a vehicle the phone would not name may not light a street")
             }
         }
     }
