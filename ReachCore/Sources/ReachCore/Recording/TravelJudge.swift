@@ -175,6 +175,13 @@ public struct TravelJudge: Sendable {
         /// way. Underground they stop, and a silence of half a minute in
         /// the middle of what claims to be a minute's walking means the
         /// person was somewhere the sky is not.
+        /// How much of a chain's time has to be hops that are possible on
+        /// foot before an impossible one is treated as a bad fix.
+        ///
+        /// Half. Below that the walking is the exception rather than the
+        /// rule, and a ride with one slow hop in it stays a ride.
+        public var mostlyWalked: Double = 0.5
+
         public var fixesKeepComing: Double = 30
         /// How long a window progress is measured over.
         ///
@@ -689,7 +696,21 @@ public struct TravelJudge: Sendable {
         var rides: [Stretch] = []
         for chain in chains {
             guard let head = chain.first, let tail = chain.last else { continue }
-            guard rode(chain, steps: steps) else { continue }
+            switch rode(chain, steps: steps) {
+            case .no:
+                continue
+            case .onlyTheWildOnes:
+                // A walk with a bad fix in it. The fix itself is still a
+                // move nobody made, so the moment it sits in comes out;
+                // the walk either side of it stays a walk.
+                for hop in chain where hop.conclusive {
+                    rides.append(Stretch(travel: .riding, start: hop.from.timestamp,
+                                         end: hop.to.timestamp))
+                }
+                continue
+            case .yes:
+                break
+            }
             var ride = Stretch(travel: .riding, start: head.from.timestamp,
                                end: tail.to.timestamp)
             // The platform belongs to the ride. On an elevated line the
@@ -737,50 +758,91 @@ public struct TravelJudge: Sendable {
             <= configuration.stationMove
     }
 
+    /// What a chain of silences was.
+    private enum Rode {
+        /// Not a ride. Every hop in it is left alone.
+        case no
+        /// A ride, from the start of the first hop to the end of the last.
+        case yes
+        /// A walk with one or more impossible moves in it. The impossible
+        /// moves come out — nobody made them — and the rest stays walking.
+        case onlyTheWildOnes
+    }
+
     /// Whether a chain of silences was a ride.
     ///
-    /// One conclusive hop carries the whole chain, which is the point of
-    /// chaining: a ride that starts with eight hundred metres under the
-    /// river does not become a walk because the next two stations are
-    /// three hundred metres apart.
+    /// A chain is judged as a whole. A real ride between close stations
+    /// gives hops of a few hundred metres with a minute or two of nothing
+    /// between them, and no one of those is evidence; a dozen of them in a
+    /// row, covering a mile at a pace nobody holds on foot, with the great
+    /// majority of the time showing no fixes at all, is not something
+    /// walking explains.
     ///
-    /// With no single hop conclusive, the chain is judged as a whole. A
-    /// real ride between close stations gives hops of a few hundred metres
-    /// with a minute or two of nothing between them, and no one of those is
-    /// evidence; a dozen of them in a row, covering a mile at a pace nobody
-    /// holds on foot, with the great majority of the time showing no fixes
-    /// at all, is not something walking explains.
-    private func rode(_ chain: [Hop], steps: [Steps]) -> Bool {
-        guard let head = chain.first, let tail = chain.last else { return false }
-        if chain.contains(where: { $0.conclusive }) { return true }
-        guard chain.count >= configuration.stopsInAChain else { return false }
-        guard chain.contains(where: { $0.real }) else { return false }
-
-        let metres = chain.reduce(0.0) { $0 + $1.metres }
-        guard metres >= configuration.rideGoesAtLeast else { return false }
+    /// A hop nobody could have walked used to carry the whole chain on its
+    /// own, and that is what erased a real walk. An old walk recorded in
+    /// pieces — a minute of fixes, then several minutes of nothing, for
+    /// half an hour — is a chain of hops by this reading, because each
+    /// piece is short enough to look like a station platform. Let the app
+    /// surface once in the middle of it and be handed a cell tower a mile
+    /// away, and that single fix is a mile in forty seconds: conclusive,
+    /// and in the old rule enough to call the entire half hour a train.
+    ///
+    /// So a conclusive hop now proves itself and nothing more. If the hops
+    /// around it carry most of the time and all of them go at a walking
+    /// pace, the walk is the explanation and the wild hop is a bad fix.
+    private func rode(_ chain: [Hop], steps: [Steps]) -> Rode {
+        guard let head = chain.first, let tail = chain.last else { return .no }
+        guard chain.contains(where: { $0.real }) else { return .no }
         let seconds = tail.to.timestamp - head.from.timestamp
-        guard seconds > 0, metres / seconds > configuration.chainPace else { return false }
+        guard seconds > 0 else { return .no }
+        let wild = chain.contains { $0.conclusive }
+        let metres = chain.reduce(0.0) { $0 + $1.metres }
 
-        // Going somewhere, rather than going round.
-        let across = Geo.distance(head.from.coordinate, tail.to.coordinate)
-        guard across / metres >= configuration.straightEnough else { return false }
-
-        // Mostly silence, or it is somebody out in the open losing the
-        // signal now and then rather than somebody underground.
-        let quiet = chain.reduce(0.0) { $0 + $1.seconds }
-        guard quiet / seconds >= configuration.silentShare else { return false }
-
-        // The pedometer settles it where it can: a passenger takes no
-        // steps, and somebody running takes thousands.
+        // The pedometer settles it where it can, and it settles it first:
+        // a passenger takes no steps. Asked only at the end, as it was, it
+        // never got a say about the cases a single hop had already
+        // decided — which were the ones that needed it.
         let counted = steps.filter { $0.start < tail.to.timestamp && $0.end > head.from.timestamp }
         if !counted.isEmpty {
             let taken = counted.reduce(0) { $0 + $1.steps }
             let over = counted.reduce(0.0) {
                 $0 + max(0, min($1.end, tail.to.timestamp) - max($1.start, head.from.timestamp))
             }
-            if over > 0, Double(taken) / over >= configuration.walkingCadence { return false }
+            if over > 0, Double(taken) / over >= configuration.walkingCadence {
+                return wild ? .onlyTheWildOnes : .no
+            }
         }
-        return true
+
+        // The hops that are not impossible on their own. If they cover most
+        // of the time and every one of them goes no faster than somebody
+        // walks, then what happened over this stretch was walking, and a
+        // single impossible move in the middle of it is a bad fix rather
+        // than a train.
+        if wild {
+            let steady = chain.filter { !$0.conclusive }
+            let held = steady.reduce(0.0) { $0 + $1.seconds }
+            let allOnFoot = steady.allSatisfy {
+                $0.metres / $0.seconds <= configuration.walkingPace.upperBound
+            }
+            if !steady.isEmpty, allOnFoot, held / seconds >= configuration.mostlyWalked {
+                return .onlyTheWildOnes
+            }
+            return .yes
+        }
+
+        guard chain.count >= configuration.stopsInAChain else { return .no }
+        guard metres >= configuration.rideGoesAtLeast else { return .no }
+        guard metres / seconds > configuration.chainPace else { return .no }
+
+        // Going somewhere, rather than going round.
+        let across = Geo.distance(head.from.coordinate, tail.to.coordinate)
+        guard across / metres >= configuration.straightEnough else { return .no }
+
+        // Mostly silence, or it is somebody out in the open losing the
+        // signal now and then rather than somebody underground.
+        let quiet = chain.reduce(0.0) { $0 + $1.seconds }
+        guard quiet / seconds >= configuration.silentShare else { return .no }
+        return .yes
     }
 
     /// Where a still spell against the end of a group of fixes began.

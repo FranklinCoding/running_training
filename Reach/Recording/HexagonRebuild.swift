@@ -21,7 +21,7 @@ struct HexagonRebuild {
     /// 2: the subway, for the same reason the snapping rules moved to 7.
     /// The hexagons were counted from stretches the judge has since stopped
     /// calling walking, and they are what the percentages are made of.
-    static let rulesVersion = 4
+    static let rulesVersion = 5
     private static let key = "reach.cells.rebuiltFor"
 
     let store: RecordingStore

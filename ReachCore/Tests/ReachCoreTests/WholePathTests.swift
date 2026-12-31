@@ -110,6 +110,58 @@ final class WholePathTests: XCTestCase {
         /// it, and nobody had moved was exactly what was false here.
         case unlabelled(seconds: Double, kind: MotionKind = .unknown,
                         steps: Bool = true)
+        /// What the pedometer had to say about a broken-up walk.
+        enum StepRecord {
+            /// Counted the whole way, silences included, as a phone that
+            /// kept its motion coprocessor running does.
+            case full
+            /// Counted only while the app was awake. The silences show
+            /// nothing, which is not the same as showing nobody moved.
+            case whileAwake
+            /// Records exist and say nobody took a step. That is a
+            /// passenger, and it has to stay a passenger.
+            case zero
+            /// No pedometer at all: no permission, or old enough that iOS
+            /// has forgotten. Absence of evidence.
+            case none
+        }
+
+        /// A vehicle moving slowly enough that its speed proves nothing.
+        ///
+        /// Fixes arriving the whole way at one to three metres a second,
+        /// which is a walking pace, with the phone declining to name it.
+        /// Only the pedometer can tell this from a walk.
+        /// `spread` scales how far each fix wanders from the truth. One
+        /// is this harness's ordinary street noise; a fifth of that is a
+        /// clean outdoor fix, which is the harder case, because noise is
+        /// what makes a slow vehicle look fast.
+        case crawl(blocks: Int = 3, speed: Double = 2.0,
+                   kind: MotionKind = .unknown,
+                   steps: StepRecord = .zero,
+                   spread: Double = 1)
+
+        /// A real walk the phone only recorded in pieces.
+        ///
+        /// Half an hour on foot, written down as a minute or two of fixes
+        /// at a time with several minutes of nothing in between — which is
+        /// what an old walk looks like from before background recording was
+        /// fixed, and what a phone does when it is holding the app down.
+        /// The ground covered during the silences was walked, so lighting
+        /// it is not an error; the pieces that were recorded are the part
+        /// that has to survive.
+        ///
+        /// `strayEvery` puts one fix in the wrong place at the start of
+        /// every so many pieces: a cell-tower location, or one held over
+        /// from where the phone last knew it was. That is the fix that
+        /// looks, to a rule reading distance over time, exactly like a
+        /// train leaving a station.
+        case brokenWalk(metres: Double = 2_700,
+                        piece: ClosedRange<Double> = 60...180,
+                        silence: ClosedRange<Double> = 180...1200,
+                        accuracy: ClosedRange<Double> = 10...100,
+                        steps: StepRecord = .full,
+                        motion: MotionKind? = .walking,
+                        strayEvery: Int = 0, strayMetres: Double = 450)
     }
 
     struct Journey {
@@ -129,6 +181,16 @@ final class WholePathTests: XCTestCase {
         var walked: [GeoCoordinate] { walks.flatMap { $0 } }
         /// The ground covered in a vehicle.
         var ridden: [GeoCoordinate] = []
+        /// Ground genuinely covered on foot that the phone never recorded.
+        ///
+        /// Held apart from `walks` because the two ask different questions.
+        /// Nothing here can be recovered — there are no fixes to recover it
+        /// from — so counting it as truth would cap a broken-up walk at the
+        /// share that happened to be recorded. But it was walked, so a
+        /// matcher that bridges a silence and lights the street somebody
+        /// really did walk down has not lit a wrong street, and must not be
+        /// charged for one.
+        var alsoWalked: [[GeoCoordinate]] = []
     }
 
     private func isRoadway(_ edge: Int32, _ network: StreetNetwork) -> Bool {
@@ -160,6 +222,50 @@ final class WholePathTests: XCTestCase {
         // one-block phase, which is exactly the length a short ride or an
         // unseen hop needs to be.
         guard path.count >= 2 else { throw XCTSkip("no run near the seed") }
+        return Scenarios.densify(path, everyMetres: 8)
+    }
+
+    /// A walkable path of roughly `metres`, for the phases that need a
+    /// walk of half an hour rather than a few blocks.
+    ///
+    /// `run(from:blocks:)` takes the first unvisited turning each time and
+    /// comes to a stop after a few hundred metres, boxed in by streets it
+    /// has already used. Routing between waypoints gives a path that keeps
+    /// going, and keeps going along streets that join up.
+    private func longRun(from seed: GeoCoordinate, metres: Double,
+                         in network: StreetNetwork) throws -> [GeoCoordinate] {
+        let guesser = RouteGuesser(network: network)
+        var path: [GeoCoordinate] = []
+        var at = seed
+        var bearing = 0.0
+        var covered = 0.0
+        var legs = 0
+        while covered < metres, legs < 12 {
+            legs += 1
+            let step = (metres / 4) / StreetNetwork.metresPerDegree
+            // Several bearings, because not every direction from a given
+            // corner has a walkable route of that length: one side may be
+            // the park, or the far side of a parkway.
+            var drawn: DrawnRoute?
+            for turn in stride(from: 0.0, to: .pi * 2, by: .pi / 4) {
+                let heading = bearing + turn
+                let next = GeoCoordinate(
+                    latitude: at.latitude + step * cos(heading),
+                    longitude: at.longitude + step * sin(heading)
+                        / cos(at.latitude * .pi / 180))
+                if let found = guesser.draw(through: [at, next]), found.shape.count > 1 {
+                    drawn = found
+                    bearing = heading + .pi / 2
+                    break
+                }
+            }
+            guard let drawn else { break }
+            for point in drawn.shape where path.last != point { path.append(point) }
+            at = drawn.shape.last ?? at
+            covered = 0
+            for (a, b) in zip(path, path.dropFirst()) { covered += Geo.distance(a, b) }
+        }
+        guard path.count >= 2 else { throw XCTSkip("no long run near the seed") }
         return Scenarios.densify(path, everyMetres: 8)
     }
 
@@ -396,6 +502,98 @@ final class WholePathTests: XCTestCase {
                     made.steps.append(TravelJudge.Steps(start: from, end: time,
                                                         steps: Int((time - from) * 1.8)))
                 }
+            case .crawl(let blocks, let speed, let kind, let record, let spread):
+                let path = try run(from: at, blocks: blocks, in: network)
+                let from = time
+                for (step, point) in path.enumerated() {
+                    if step > 0 { time += Geo.distance(path[step - 1], point) / speed }
+                    made.samples.append(fix(time, point, 12, speed, spread: spread))
+                    at = point
+                }
+                made.spells.append(GapWitness.Spell(kind: kind, start: from,
+                                                    seconds: time - from))
+                for point in path where made.ridden.last != point { made.ridden.append(point) }
+                if record == .zero {
+                    made.steps.append(TravelJudge.Steps(start: from, end: time, steps: 0))
+                }
+            case .brokenWalk(let metres, let piece, let silence, let accuracy,
+                             let record, let motion, let strayEvery, let strayMetres):
+                let path = try longRun(from: at, metres: metres, in: network)
+                let began = time
+                var index = 0
+                var pieceNumber = 0
+                while index < path.count - 1 {
+                    // Awake: fixes every four seconds or so, at whatever
+                    // accuracy the phone could manage in that minute.
+                    let claimed = generator.nextDouble(in: accuracy)
+                    let wakeFor = generator.nextDouble(in: piece)
+                    let awokeAt = time
+                    var recorded: [GeoCoordinate] = []
+                    while index < path.count - 1, time - awokeAt < wakeFor {
+                        let point = path[index]
+                        made.samples.append(fix(time, point, claimed, 1.35))
+                        recorded.append(point)
+                        at = point
+                        index += 1
+                        if index < path.count {
+                            time += Geo.distance(path[index - 1], path[index]) / 1.35
+                        }
+                    }
+                    if recorded.count > 1 { made.walks.append(recorded) }
+                    if record == .whileAwake, time > awokeAt {
+                        made.steps.append(TravelJudge.Steps(
+                            start: awokeAt, end: time,
+                            steps: Int((time - awokeAt) * 1.8)))
+                    }
+                    guard index < path.count - 1 else { break }
+
+                    // Asleep: the walking carries on, and nothing is
+                    // written down about it.
+                    let quiet = generator.nextDouble(in: silence)
+                    let sleptAt = time
+                    // Except, now and then, one fix from somewhere else.
+                    // The app surfaces for a moment, iOS hands it the last
+                    // thing it knows — a cell tower, or a location held
+                    // over from before — and it goes back to sleep. Half a
+                    // minute and a mile and a half apart, which to a rule
+                    // reading distance over time is a train leaving a
+                    // station, and it is the only fix in its own group.
+                    if strayEvery > 0, pieceNumber % strayEvery == strayEvery - 1,
+                       index < path.count {
+                        let away = strayMetres / StreetNetwork.metresPerDegree
+                        made.samples.append(LocationSample(
+                            timestamp: time + 40,
+                            latitude: path[index].latitude + away,
+                            longitude: path[index].longitude,
+                            horizontalAccuracy: 10, speed: 0, course: -1))
+                    }
+                    var passed: [GeoCoordinate] = []
+                    while index < path.count - 1, time - sleptAt < quiet {
+                        passed.append(path[index])
+                        at = path[index]
+                        index += 1
+                        time += Geo.distance(path[index - 1], path[index]) / 1.35
+                    }
+                    // Whatever is left of the silence is time standing in
+                    // the street, not ground covered: a walk of a known
+                    // length cannot absorb twenty minutes of quiet.
+                    if time - sleptAt < quiet { time = sleptAt + quiet }
+                    if passed.count > 1 { made.alsoWalked.append(passed) }
+                    pieceNumber += 1
+                }
+                if let motion {
+                    made.spells.append(GapWitness.Spell(kind: motion, start: began,
+                                                        seconds: time - began))
+                }
+                switch record {
+                case .full:
+                    made.steps.append(TravelJudge.Steps(start: began, end: time,
+                                                        steps: Int((time - began) * 1.8)))
+                case .zero:
+                    made.steps.append(TravelJudge.Steps(start: began, end: time, steps: 0))
+                case .whileAwake, .none:
+                    break
+                }
             case .platform(let seconds, let accuracy, let spread, let kind):
                 let from = time
                 var waited = 0.0
@@ -497,7 +695,16 @@ final class WholePathTests: XCTestCase {
         let pieces = legs.count
         explored.add(legs)
 
-        let walkThick = Scenarios.densify(made.walked, everyMetres: 8)
+        // Densified a walk at a time. Strung together first — which is
+        // what `walked` does — the straight line from the end of one walk
+        // to the start of the next became ground that counted as walked,
+        // so a street lit between two walks was never charged as wrong.
+        // On a journey with a vehicle in the middle that line runs the
+        // length of the ride.
+        var walkThick: [GeoCoordinate] = []
+        for run in made.walks + made.alsoWalked {
+            walkThick += Scenarios.densify(run, everyMetres: 8)
+        }
         let rideThick = made.ridden.isEmpty ? [] : Scenarios.densify(made.ridden, everyMetres: 8)
 
         func near(_ point: GeoCoordinate, _ cloud: [GeoCoordinate]) -> Bool {
@@ -639,6 +846,119 @@ final class WholePathTests: XCTestCase {
                     XCTAssertEqual(r.spots, 0)
                 }
             }
+        }
+    }
+
+    // MARK: A walk the phone only recorded in pieces
+
+    /// The case from a real map: a walk of half an hour, recorded as a
+    /// minute here and two minutes there, that disappeared completely.
+    ///
+    /// Nothing about the recorded pieces says "vehicle" — they are fixes
+    /// eight metres apart at a walking pace. What condemns them is the
+    /// silence between them, read as a chain of hops between stations, and
+    /// in particular one hop that a single bad fix makes conclusive.
+    func testAWalkRecordedInPiecesSurvives() throws {
+        let network = try network()
+        for record in [Phase.StepRecord.full, .whileAwake, .zero, .none] {
+            for stray in [0, 3] {
+                let name = "broken walk, \(label(record)), "
+                    + (stray == 0 ? "no stray fix" : "a stray fix every \(stray) pieces")
+                let made = try journey([.walk(blocks: 2),
+                                        .brokenWalk(steps: record, strayEvery: stray,
+                                                    strayMetres: 1_500),
+                                        .walk(blocks: 2)],
+                                       from: seed, in: network)
+                let result = lit(made, in: network)
+                report(name, result)
+                XCTAssertEqual(result.rideOnlyMetres, 0, accuracy: 1,
+                               "\(name): no street anybody rode may be lit")
+                guard record != .zero else { continue }
+                XCTAssertGreaterThanOrEqual(result.recovered, 0.95,
+                                            "\(name): the recorded pieces have to stay")
+            }
+        }
+    }
+
+    /// Zero steps is a passenger, whatever the fixes look like.
+    ///
+    /// A bus crawling in traffic moves at a speed somebody could walk at,
+    /// the phone declines to name it, and the fixes arrive the whole way.
+    /// Everything `keptWalking` reads says walking except the pedometer,
+    /// so the pedometer has to be the thing that decides.
+    ///
+    /// Reported in two halves, because they have different answers. With
+    /// step records that say zero, the rule is sound. With no step records
+    /// at all, it is not — see the test below, which measures it rather
+    /// than asserting it.
+    func testACrawlingVehicleWithZeroStepsIsNotWalking() throws {
+        let network = try network()
+        for blocks in [3, 6, 10] {
+            for speed in [1.5, 2.2, 3.0] {
+                for kind in [MotionKind.unknown, .stationary] {
+                    let name = String(format: "crawling %.1f m/s as %@ over %d blocks, zero steps",
+                                      speed, "\(kind)", blocks)
+                    let made = try journey([.walk(blocks: 2),
+                                            .crawl(blocks: blocks, speed: speed, kind: kind,
+                                                   steps: .zero),
+                                            .walk(blocks: 2)],
+                                           from: seed, in: network)
+                    let result = lit(made, in: network)
+                    report(name, result)
+                    XCTAssertEqual(result.rideOnlyMetres, 0, accuracy: 1,
+                                   "\(name): zero steps is never walking")
+                }
+            }
+        }
+    }
+
+    /// The same vehicle with no pedometer records at all, measured.
+    ///
+    /// This one does not assert that the ride stays off the map, because
+    /// it does not. With nothing from the pedometer, the only things left
+    /// are the fixes, and a vehicle at one and a half metres a second
+    /// produces fixes indistinguishable from a brisk walk: they arrive the
+    /// whole way, they go somewhere, and they do it at a walking pace. A
+    /// short crawl escapes by accident — a three-block route doubles back,
+    /// so the ground covered per second comes out near three — but over
+    /// six or ten blocks the measure reads the vehicle's true pace and the
+    /// stretch is folded into the walk.
+    ///
+    /// Left as a measurement on purpose, to be decided rather than
+    /// guessed at: the fix is to refuse to fold a stretch this long with
+    /// no pedometer evidence behind it, and that would also throw away
+    /// real walking on a phone that grants location but not motion.
+    func testACrawlingVehicleWithNoStepDataIsMeasured() throws {
+        let network = try network()
+        var foldedIn = 0, total = 0
+        for blocks in [3, 6, 10] {
+            for speed in [1.5, 2.2, 3.0] {
+                for kind in [MotionKind.unknown, .stationary] {
+                    let name = String(format: "crawling %.1f m/s as %@ over %d blocks, no step data",
+                                      speed, "\(kind)", blocks)
+                    let made = try journey([.walk(blocks: 2),
+                                            .crawl(blocks: blocks, speed: speed, kind: kind,
+                                                   steps: .none),
+                                            .walk(blocks: 2)],
+                                           from: seed, in: network)
+                    let result = lit(made, in: network)
+                    report(name, result)
+                    total += 1
+                    if result.rideOnlyMetres > 1 { foldedIn += 1 }
+                }
+            }
+        }
+        print("PATH crawling with no step data: \(foldedIn) of \(total) cases lit "
+              + "street the vehicle drove along")
+        XCTAssertEqual(total, 18)
+    }
+
+    private func label(_ record: Phase.StepRecord) -> String {
+        switch record {
+        case .full: return "full steps"
+        case .whileAwake: return "steps only while awake"
+        case .zero: return "zero steps"
+        case .none: return "no step data"
         }
     }
 
